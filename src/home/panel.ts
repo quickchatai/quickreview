@@ -175,13 +175,14 @@ export class HomePanel implements Component {
   }
 
   /** The auto-review row, with the switch's key on the right where the home
-   * can switch it and the row says nothing there. */
+   * can switch it and the row says nothing there. A status not read offers
+   * no key: neither way is known to be the one (invariant 9). */
   private autoRow(): [string, string] {
     const [left, right] = this.autoLine();
     if (right !== "" || !this.m.canSwitch("autoReview")) return [left, right];
     const s = this.m.state.autoReview;
-    if (s.kind === "pending") return [left, right];
-    const on = s.kind === "known" && s.value.state !== "off";
+    if (s.kind !== "known") return [left, right];
+    const on = s.value.state !== "off";
     const key = this.host.focused() ? "a" : "alt+a";
     return [left, this.c("dim", `${key} ${on ? "switches it off" : "turns it on"}`)];
   }
@@ -572,8 +573,7 @@ export class HomePanel implements Component {
         ? [`${ago(r.at, this.m.now())} ago`]
         : []),
     ].join(" · ");
-    const count =
-      r.findings === null ? "findings on the pull request" : plural(r.findings, "finding");
+    const count = r.findings === null ? "findings not listed here" : plural(r.findings, "finding");
     const out = [
       this.row(
         w,

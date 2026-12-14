@@ -56,6 +56,21 @@ describe("chat.postMessage", () => {
     expect(f.calls).toHaveLength(1);
     expect(await p).toMatchObject({ ok: false, ambiguous: true });
   });
+  it("does not resend a create whose 2xx answer carries no boolean ok", async () => {
+    for (const payload of [{}, { ok: "true" }, { warning: "superfluous_charset" }]) {
+      const f = fakeFetch(() => ({ status: 200, payload }));
+      const p = build(f.fetchFn).postMessage({ channel: "C1", text: "one announcement" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.calls).toHaveLength(1);
+      expect(await p).toMatchObject({ ok: false, ambiguous: true });
+    }
+    // A 2xx answer that says ok:false is a definite refusal, retried as ever.
+    const refused = fakeFetch(() => ({ status: 200, payload: { ok: false, error: "x" } }));
+    const r = build(refused.fetchFn).postMessage({ channel: "C1", text: "one announcement" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refused.calls).toHaveLength(3);
+    expect(await r).toEqual({ ok: false, error: "x" });
+  });
   it("preserves ambiguity for callers after a lost create response", async () => {
     const fetchFn = (async () => {
       throw new Error("ECONNRESET");
@@ -163,6 +178,27 @@ describe("rate limits and retries", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toBe("internal_error");
     expect(logs).toContain("slack.api.dropped");
+  });
+
+  it("a post dropped on a final 429 makes the next queued post wait out its Retry-After", async () => {
+    const f = fakeFetch((_c, n) =>
+      n <= 3 ? { status: 429, headers: { "retry-after": "7" } } : {},
+    );
+    const api = build(f.fetchFn);
+    const first = api.postMessage({ channel: "C1", text: "rate limited" });
+    const second = api.postMessage({ channel: "C1", text: "next" });
+
+    // Attempts at 0 s, 7 s and 14 s, every one answered 429.
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(f.calls).toHaveLength(3);
+    expect(await first).toMatchObject({ ok: false, error: "rate_limited" });
+    // The third 429 asked for 7 s more: the next post waits for it, not
+    // just for post_min_interval_ms.
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(f.calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.calls).toHaveLength(4);
+    expect((await second).ok).toBe(true);
   });
 
   it("a dropped post does not wedge the queue for the next one", async () => {

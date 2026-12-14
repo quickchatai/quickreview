@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   OPENVIKING_DEFAULTS,
@@ -20,11 +20,13 @@ import { stubSessionHooks } from "../src/stubs.js";
 import {
   OpenVikingSupervisor,
   ProcSampler,
+  hostPageBytes,
   parseProcStat,
   probeHealth,
   type FetchLike,
   type SupervisedChild,
 } from "../src/openviking/index.js";
+import { foldChildLines, terminateChild } from "../src/openviking/supervisor.js";
 import { StateStore, buildStatusSnapshot } from "../src/state.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -40,6 +42,9 @@ class FakeChild extends EventEmitter implements SupervisedChild {
   killed: NodeJS.Signals[] = [];
   /** SIGTERM is ignored when true — the SIGKILL escalation path. */
   stubborn = false;
+  /** No signal produces an exit when true: a killed process the kernel has
+   * not reaped yet. */
+  unreaped = false;
 
   constructor(pid: number | undefined) {
     super();
@@ -48,6 +53,7 @@ class FakeChild extends EventEmitter implements SupervisedChild {
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     this.killed.push(signal);
+    if (this.unreaped) return true;
     if (signal === "SIGKILL" || !this.stubborn) this.exit(0, signal);
     return true;
   }
@@ -112,6 +118,7 @@ function harness(
     fetchFn?: FetchLike;
     exists?: (p: string) => boolean;
     onReady?: () => void;
+    bindHost?: string;
     /** Spawn n (0-based) fails the way Node reports it: no pid, then an
      * async `error` (and `close`) — never `exit`. */
     spawnFails?: (n: number) => boolean;
@@ -135,6 +142,7 @@ function harness(
     schedule: clock.schedule,
     ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
     ...(opts.onReady ? { onReady: opts.onReady } : {}),
+    ...(opts.bindHost ? { bindHost: opts.bindHost } : {}),
   });
   return { sup, clock, children, lines, spawns };
 }
@@ -173,6 +181,7 @@ describe("parseProcStat", () => {
     const sampler = new ProcSampler({
       readStat: () => line("ov", ticks, 0, 100_000),
       now: () => ms,
+      pageBytes: 4096,
     });
     const first = sampler.sample(7);
     expect(first?.rss_bytes).toBe(100_000 * 4096);
@@ -182,6 +191,60 @@ describe("parseProcStat", () => {
     ticks = 200;
     ms = 4000;
     expect(sampler.sample(7)?.cpu_pct).toBeCloseTo(50, 1);
+  });
+
+  // `rss` counts kernel pages, and a page is 16 KiB or 64 KiB on some arm64
+  // and ppc64 kernels.
+  // MUTATION: multiply rss by a fixed 4096 again — a 64 KiB-page host reads
+  // sixteen times low and this fails.
+  it("RSS is the page count times the kernel's page size, never an assumed 4 KiB", () => {
+    const sampler = new ProcSampler({ readStat: () => line("ov", 0, 0, 1000), pageBytes: 65_536 });
+    expect(sampler.sample(7)?.rss_bytes).toBe(1000 * 65_536);
+  });
+
+  it("the page size is the auxiliary vector's AT_PAGESZ; unreadable, 4 KiB", () => {
+    const le = endianness() === "LE";
+    const auxv = (pairs: Array<[number, number]>): Buffer => {
+      const b = Buffer.alloc(pairs.length * 16);
+      pairs.forEach(([type, value], i) => {
+        if (le) {
+          b.writeBigUInt64LE(BigInt(type), i * 16);
+          b.writeBigUInt64LE(BigInt(value), i * 16 + 8);
+        } else {
+          b.writeBigUInt64BE(BigInt(type), i * 16);
+          b.writeBigUInt64BE(BigInt(value), i * 16 + 8);
+        }
+      });
+      return b;
+    };
+    // AT_HWCAP (16), then AT_PAGESZ (6), then AT_NULL (0)
+    expect(
+      hostPageBytes(() =>
+        auxv([
+          [16, 0xff],
+          [6, 16_384],
+          [0, 0],
+        ]),
+      ),
+    ).toBe(16_384);
+    // nothing after AT_NULL counts
+    expect(
+      hostPageBytes(() =>
+        auxv([
+          [0, 0],
+          [6, 65_536],
+        ]),
+      ),
+    ).toBe(4096);
+    expect(hostPageBytes(() => Buffer.alloc(0))).toBe(4096);
+    expect(
+      hostPageBytes(() => {
+        throw new Error("ENOENT");
+      }),
+    ).toBe(4096);
+    // This host's own answer is a positive power of two.
+    const mine = hostPageBytes();
+    expect(mine > 0 && (mine & (mine - 1)) === 0).toBe(true);
   });
 
   it("does not attribute a dead process's ticks to its replacement", () => {
@@ -279,6 +342,15 @@ describe("OpenVikingSupervisor", () => {
     expect(h.sup.status()).toMatchObject({ enabled: true, running: true, pid: 1000, ready: false });
   });
 
+  // MUTATION: log `this.cfg.host` instead of `this.bindHost` in spawnChild's
+  // start line — this fails.
+  it("logs the address the server binds, not the loopback address it is probed on", () => {
+    const h = harness({}, { bindHost: "0.0.0.0" });
+    h.sup.start();
+    expect(h.spawns[0]!.args).toContain("0.0.0.0");
+    expect(h.lines).toContain("openviking: server started (pid 1000) on 0.0.0.0:1933");
+  });
+
   it("start() never blocks on readiness — the daemon boots memory-less", () => {
     const h = harness();
     h.sup.start();
@@ -315,6 +387,19 @@ describe("OpenVikingSupervisor", () => {
     // The split line is reassembled rather than logged twice.
     expect(h.lines).toContain("openviking: INFO listening on 1933");
     expect(h.lines).toContain("openviking: WARN slow embed");
+  });
+
+  // MUTATION: decode each chunk alone (`String(chunk)`) in foldChildLines —
+  // the split character comes out as replacement characters and this fails.
+  it("reassembles a UTF-8 character whose bytes arrive in two chunks", () => {
+    const h = harness();
+    h.sup.start();
+    const out = h.children[0]!.stdout as unknown as EventEmitter;
+    const bytes = Buffer.from("INFO café ready\n", "utf8");
+    const cut = bytes.indexOf(0xc3) + 1; // between the two bytes of "é"
+    out.emit("data", bytes.subarray(0, cut));
+    out.emit("data", bytes.subarray(cut));
+    expect(h.lines).toContain("openviking: INFO café ready");
   });
 
   it("restarts on crash, walking the backoff ladder and never giving up", () => {
@@ -456,6 +541,47 @@ describe("OpenVikingSupervisor", () => {
       expect(h.children).toHaveLength(2);
     });
 
+    // MUTATION: clear `livenessStopping` when terminateChild resolves — the
+    // child still running after its SIGKILL is stopped, counted and reported
+    // again on the next failed probe, and this fails.
+    it("a child still running after its SIGKILL is not counted as a second liveness restart", async () => {
+      const h = live();
+      h.sup.start();
+      await h.sup.poll(); // answered once: it is serving
+      const stuck = h.children[0]!;
+      stuck.unreaped = true;
+      h.answer(false);
+      for (const t of [30_000, 60_000, 90_000, 120_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(stuck.killed).toEqual(["SIGTERM"]);
+      h.clock.fire(h.clock.delays.indexOf(5000)); // the grace window: SIGKILL
+      await new Promise((r) => setImmediate(r));
+      expect(stuck.killed).toEqual(["SIGTERM", "SIGKILL"]);
+      for (const t of [150_000, 180_000, 210_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(h.reported).toHaveLength(1);
+      expect(h.sup.status().liveness_restarts).toBe(1);
+      expect(stuck.killed).toEqual(["SIGTERM", "SIGKILL"]);
+      // Its exit walks the ladder, and the replacement is judged afresh.
+      stuck.exit(null, "SIGKILL");
+      expect(h.clock.fireLast()).toBe(1000);
+      expect(h.children).toHaveLength(2);
+      h.answer(true);
+      h.at(240_000);
+      await h.sup.poll();
+      h.answer(false);
+      for (const t of [270_000, 300_000, 330_000, 360_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(h.children[1]!.killed).toEqual(["SIGTERM"]);
+      expect(h.sup.status().liveness_restarts).toBe(2);
+    });
+
     it("a probe that answers resets the count", async () => {
       const h = live();
       h.sup.start();
@@ -536,6 +662,32 @@ describe("OpenVikingSupervisor", () => {
       version_drift: false,
     });
     expect(s.checked_at).toBeTruthy();
+  });
+
+  it("an async onReady that rejects is logged, not an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const on = (e: unknown): void => {
+      unhandled.push(e);
+    };
+    process.on("unhandledRejection", on);
+    try {
+      const h = harness(
+        {},
+        {
+          fetchFn: async (url) =>
+            url.endsWith("/health") ? jsonRes(200, { version: "0.4.15" }) : jsonRes(200, {}),
+          onReady: (() => Promise.reject(new Error("async hook blew up"))) as () => void,
+        },
+      );
+      h.sup.start();
+      await h.sup.poll();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(h.lines.some((l) => l.includes("onReady callback rejected"))).toBe(true);
+      expect(h.sup.status().ready).toBe(true);
+    } finally {
+      process.off("unhandledRejection", on);
+    }
   });
 
   // The daemon materializes the memory root when the server comes up. The
@@ -656,6 +808,32 @@ describe("OpenVikingSupervisor", () => {
     expect(h.sup.status()).toMatchObject({ running: false, ready: false, reachable: false });
   });
 
+  // MUTATION: drop the no-child return at the top of poll — the backoff poll
+  // installs the other listener's ready sample and fires onReady.
+  it("during a restart backoff, another listener on the port is not this server: no ready, no onReady", async () => {
+    let fired = 0;
+    const h = harness(
+      { restart_backoff_ms: [1000] },
+      {
+        fetchFn: async (url) =>
+          url.endsWith("/health") ? jsonRes(200, { version: "0.4.15" }) : jsonRes(200, {}),
+        onReady: () => {
+          fired += 1;
+        },
+      },
+    );
+    h.sup.start();
+    h.children[0]!.exit(1, null); // crashed; the respawn waits on the ladder
+    await h.sup.poll(); // something else answers the port meanwhile
+    expect(fired).toBe(0);
+    expect(h.sup.status()).toMatchObject({ running: false, reachable: false, ready: false });
+    expect(h.sup.status().checked_at).toBeUndefined();
+    h.clock.fireLast(); // the respawn
+    await h.sup.poll();
+    expect(fired).toBe(1);
+    expect(h.sup.status()).toMatchObject({ running: true, reachable: true, ready: true });
+  });
+
   it("flags version drift against the triple-mirrored pin", async () => {
     const h = harness(
       {},
@@ -742,6 +920,26 @@ describe("OpenVikingSupervisor", () => {
     stuck.clock.fire(stuck.clock.delays.indexOf(5000)); // the grace window
     await stopping;
     expect(stuck.children[0]!.killed).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
+  // A second stop() is the stop already in flight, not an early return.
+  // MUTATION: `if (this.stopping) return;` back at the top of stop() - this fails.
+  it("a second stop() resolves only once the first has finished", async () => {
+    const h = harness();
+    h.sup.start();
+    h.children[0]!.stubborn = true;
+    const first = h.sup.stop();
+    const second = h.sup.stop();
+    let secondDone = false;
+    void second.then(() => (secondDone = true));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondDone).toBe(false);
+    h.clock.fire(h.clock.delays.indexOf(5000));
+    await first;
+    await second;
+    expect(secondDone).toBe(true);
+    expect(h.children[0]!.killed).toEqual(["SIGTERM", "SIGKILL"]);
   });
 
   it("stopping cancels a pending restart — shutdown never resurrects the server", async () => {
@@ -865,5 +1063,31 @@ describe("status.json openviking block", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("supervised child output and termination edges", () => {
+  // MUTATION: drop the "end" handler in foldChildLines — the last line of a
+  // dying child (no newline) is lost and this fails. (7527d23eb93d)
+  it("says a final line with no newline when the stream ends", () => {
+    const child = new FakeChild(1);
+    const lines: string[] = [];
+    foldChildLines(child, (l) => lines.push(l));
+    child.say("stderr", "Traceback: boom");
+    expect(lines).toEqual([]);
+    (child.stderr as unknown as EventEmitter).emit("end");
+    expect(lines).toEqual(["Traceback: boom"]);
+  });
+
+  // MUTATION: ignore kill()'s return value in terminateChild — this waits for
+  // the grace timer and fails. (ab2704f52275)
+  it("resolves at once when SIGTERM could not be sent", async () => {
+    const child = new FakeChild(1);
+    child.kill = () => false;
+    let cancelled = false;
+    await terminateChild(child, () => () => {
+      cancelled = true;
+    });
+    expect(cancelled).toBe(true);
   });
 });

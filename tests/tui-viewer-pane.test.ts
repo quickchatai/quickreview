@@ -18,6 +18,7 @@ import type { Zone } from "../src/tui/mouse.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest } from "../src/tui/livecontrol.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { stateDirRunner } from "./helpers/live-state-runner.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "tui-viewer-pane-"));
@@ -130,8 +131,11 @@ function writeLogs(root: string, pr: number): void {
     writeFileSync(path, body);
   };
   const rows = Array.from({ length: 40 }, (_, i) =>
-    line(i + 3, { type: "message_start", role: "user", text: `transcript row ${i + 1} of #${pr}` }),
+    line(i + 5, { type: "message_start", role: "user", text: `transcript row ${i + 1} of #${pr}` }),
   ).join("");
+  // The lens call as the worker logs it — its start names the execution, its
+  // update binds that slot's run — which the viewer reads a progress row's
+  // run from (RoundProgressProjection).
   put(
     "r1/main.jsonl",
     line(1, {
@@ -142,7 +146,14 @@ function writeLogs(root: string, pr: number): void {
       pr,
       session: "s",
     }) +
-      line(2, {
+      line(2, { type: "agent_start" }) +
+      line(3, {
+        type: "tool_start",
+        id: "t",
+        tool: "lens",
+        executions: [{ agent: "pass-security--deep" }],
+      }) +
+      line(4, {
         type: "tool_update",
         id: "t",
         tool: "lens",
@@ -167,6 +178,14 @@ function fakeStreams() {
   return { out, input, type: (s: string | Buffer) => input.emit("data", Buffer.from(s)) };
 }
 
+/** The session a tmux argv aims at, read the way tmux reads `-t =<name>:`
+ * (exactly that session). A bare name — which tmux would prefix-match — reads
+ * as no session the fake knows. */
+function exactTarget(argv: readonly string[]): string {
+  const raw = argv[argv.indexOf("-t") + 1] ?? "";
+  return /^=(.+):$/.exec(raw)?.[1] ?? `(not an exact target: ${raw})`;
+}
+
 function rig() {
   const root = mkdtempSync(join(tmp, "state-"));
   for (const [pr, rt] of PRS) if (rt !== "debug" && rt !== "takeover") writeLogs(root, pr);
@@ -174,7 +193,7 @@ function rig() {
   const captured: string[] = []; // the tmux session of each capture-pane
   const sent: string[][] = []; // each send-keys argv
   const fallback: SshRunner = async (_h, argv) => {
-    const target = argv[argv.indexOf("-t") + 1] ?? "";
+    const target = exactTarget(argv);
     if (argv.includes("capture-pane")) {
       captured.push(target);
       return ok(`pane of ${target}`);
@@ -203,7 +222,7 @@ async function show(h: ReturnType<typeof rig>, pr: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(400);
 }
 
-const sessionsOf = (sent: string[][]): string[] => sent.map((a) => a[a.indexOf("-t") + 1]!);
+const sessionsOf = (sent: string[][]): string[] => sent.map(exactTarget);
 const liveReads = (calls: string[][]): string[] =>
   calls.filter((c) => c.some((w) => w.includes("/live/"))).map((c) => c.at(-1)!);
 
@@ -412,7 +431,7 @@ describe("the viewer is not a terminal", () => {
         (z) => z.action.t === "viewer-lens" && z.action.lens === "pass-security",
       );
       expect(zone, "the pass-security row is a click target").toBeDefined();
-      h.streams.type(`\x1b[<0;${zone!.x1 + 2};${zone!.y1}M`);
+      h.streams.type(`\x1b[<0;${zone!.x1 + 2};${zone!.y1}M\x1b[<0;${zone!.x1 + 2};${zone!.y1}m`);
       await vi.advanceTimersByTimeAsync(5);
       expect(h.app.view.pi?.viewer?.stream).toBe("pass-security--deep");
       expect(stripAnsi(h.app.view.pi!.lines.join("\n"))).toContain("lens words for #5049");
@@ -422,7 +441,7 @@ describe("the viewer is not a terminal", () => {
       const base = (renderBoard(h.app.view, 100, 50).zones as Zone<BoardAction>[]).find(
         (z) => z.action.t === "viewer-lens" && z.action.lens === "pass-baseline",
       )!;
-      h.streams.type(`\x1b[<0;${base.x1 + 2};${base.y1}M`);
+      h.streams.type(`\x1b[<0;${base.x1 + 2};${base.y1}M\x1b[<0;${base.x1 + 2};${base.y1}m`);
       await vi.advanceTimersByTimeAsync(5);
       expect(h.app.view.pi?.viewer?.stream).toBe("pass-security--deep");
       expect(h.app.view.noticeLine ?? "").toMatch(/pass-baseline: no transcript yet/);
@@ -675,6 +694,134 @@ describe("the viewer's input line (worker, answer and idle panes only)", () => {
       h.streams.type("\r");
       await type(h, "hello", "\r");
       expect(h.app.view.noticeLine).toContain("not sent (no control route wired)");
+      expect(h.app.view.viewerInput?.text).toBe("hello"); // nothing left: nothing lost
+    });
+  });
+
+  // 7cc4fcc003e8: ⏎ clears the draft at once; a send that definitively did
+  // not land gives it back to retry. One that may have landed does not.
+  it("a refused or failed send gives the draft back; an unconfirmed one does not", async () => {
+    await withApp(async (h) => {
+      await focused(h, 5049);
+      for (const [state, back] of [
+        ["refused", true],
+        ["failed", true],
+        ["unacked", false],
+        ["queued", false],
+      ] as const) {
+        h.app.hooks.liveControl = vi.fn(async (req: ControlRequest) => ({
+          state,
+          label: `${state} ${req.kind}`,
+        }));
+        await type(h, `look again (${state})`, "\r");
+        await vi.advanceTimersByTimeAsync(5);
+        expect(h.app.view.viewerInput?.text, state).toBe(back ? `look again (${state})` : "");
+        await type(h, "\x15");
+      }
+    });
+  });
+
+  it("a refusal that lands after a new draft was typed leaves the new draft alone", async () => {
+    await withApp(async (h) => {
+      await focused(h, 5050);
+      let answer: (o: { state: "refused"; label: string }) => void = () => {};
+      h.app.hooks.liveControl = vi.fn(
+        () => new Promise<{ state: "refused"; label: string }>((r) => (answer = r)),
+      );
+      await type(h, "first", "\r");
+      await type(h, "second");
+      answer({ state: "refused", label: "✖ message #5050 refused" });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.app.view.viewerInput?.text).toBe("second");
+    });
+  });
+
+  // 91fde824518a: the abort prompt belonged to the keyboard that asked it.
+  it("an abort prompt dies when the keyboard is released: refocused, y aborts nothing", async () => {
+    await withApp(async (h) => {
+      const sent = await focused(h, 5049);
+      await type(h, "\x03");
+      expect(screen(h)).toContain("abort the running round of #5049");
+      await type(h, "\x11");
+      expect(h.app.piFocused()).toBe(false);
+      await type(h, "\r");
+      expect(h.app.piFocused()).toBe(true);
+      expect(screen(h)).not.toContain("abort the running round");
+      await type(h, "y");
+      expect(sent).toEqual([]);
+    });
+  });
+
+  // The prompt says "any other key cancels": a click that hands the keyboard
+  // to the companion column is another key, whichever way it gets there.
+  // MUTATION: drop the `releaseViewerInput` call from App.blurPiPane — the
+  // prompt survives the click, and the `y` after coming back aborts, red.
+  it.each(["a click on the column", "the alert badge's ⏎"])(
+    "an abort prompt dies when the companion takes the keyboard (%s): back, y aborts nothing",
+    async (how) => {
+      await withApp(async (h) => {
+        h.app.sidebar = new CompanionSidebar(
+          { container_name: "c", session: "s" },
+          () => Promise.resolve({ ok: true, stdout: "", stderr: "", code: 0 }),
+          { available: () => true },
+        );
+        const sent = await focused(h, 5049);
+        await type(h, "\x03");
+        expect(screen(h)).toContain("abort the running round of #5049");
+        if (how === "a click on the column")
+          await type(h, "\x1b[<0;99;12M\x1b[<0;99;12m"); // the column is the right edge
+        else h.app.openCompanion();
+        expect(h.app.sidebar.focused).toBe(true);
+        expect(h.app.piFocused()).toBe(false);
+        await type(h, "\x11"); // Ctrl-q: back from the column
+        expect(h.app.sidebar.focused).toBe(false);
+        await type(h, "\r"); // ⏎ refocuses the pane
+        expect(h.app.piFocused()).toBe(true);
+        expect(screen(h)).not.toContain("abort the running round");
+        await type(h, "y");
+        expect(sent).toEqual([]);
+        h.app.sidebar.stop();
+      });
+    },
+  );
+
+  it("an abort confirmed after a later round replaced the asked one aborts nothing", async () => {
+    await withApp(async (h) => {
+      const sent = await focused(h, 5049);
+      await type(h, "\x03");
+      const row = h.app.view.snapshot!.prs.find((p) => p.number === 5049)!;
+      row.current_round = { ...ROUND, round_no: 2, started_at: "2026-10-19T12:10:00Z" };
+      await type(h, "y");
+      expect(sent).toEqual([]);
+      expect(h.app.view.noticeLine).toContain("nothing was aborted");
+    });
+  });
+
+  // An answer is no round, so its prompt is answered for the answer it was
+  // asked about: status.json names the running answer (`current_answer`),
+  // and a second answer back to back — the same runtime, another command —
+  // is not the one the operator chose to abort. MUTATION: build the answer's
+  // token from `row.runtime` alone in App.runningRound — the y reaches the
+  // second answer, red.
+  it("an abort asked of one answer never reaches the next answer back to back", async () => {
+    await withApp(async (h) => {
+      h.runtimes.set(5050, "answer");
+      const answering = (id: string): void => {
+        const row = h.app.view.snapshot!.prs.find((p) => p.number === 5050)!;
+        row.runtime = "answer";
+        row.current_answer = { command_id: id, started_at: "2026-10-19T12:00:00Z" };
+      };
+      answering("answer-1");
+      const sent = await focused(h, 5050);
+      await type(h, "\x03");
+      expect(screen(h)).toContain("abort the running round of #5050");
+      answering("answer-2"); // the first answer ended; another started at once
+      await type(h, "y");
+      expect(sent).toEqual([]);
+      expect(h.app.view.noticeLine).toContain("nothing was aborted");
+      // The answer that was asked about is the one a y aborts.
+      await type(h, "\x03", "y");
+      expect(sent).toEqual([{ kind: "abort-round", pr: 5050 }]);
     });
   });
 

@@ -98,7 +98,9 @@ function register(id: string, order: string) {
   return spec;
 }
 
-/** Start the worker as the supervisor will: the capability on stdio[3]. */
+/** Start the worker as the supervisor will: a capability minted for this launch
+ * (src/workersupervisor.ts launchHeld), on stdio[3]. A capability admits one
+ * worker hello, so a fresh worker for a requeued command gets a fresh one. */
 function start(
   id: string,
   mode: "round" | "answer" = "round",
@@ -107,7 +109,7 @@ function start(
   exit: Promise<number | null>;
   stderr: () => string;
 } {
-  const fd = createCapabilityFd(runDir, daemon.caps.get(id)!);
+  const fd = createCapabilityFd(runDir, daemon.caps.mint(id));
   const child = spawn(process.execPath, [DIST, "--command", id, "--mode", mode], {
     stdio: ["ignore", "ignore", "pipe", fd],
     env: {
@@ -154,9 +156,12 @@ describe.skipIf(!hasDist)("the built worker, as a process", () => {
 
     // The daemon heard the round, and the review is the daemon's dry-run record.
     expect(daemon.kinds()).toEqual(
-      expect.arrayContaining(["ready", "accepted", "verdict_written", "posted", "done"]),
+      expect.arrayContaining(["ready", "accepted", "verdict_written", "done"]),
     );
-    expect(daemon.of("done")[0]!.body).toMatchObject({ verdict_written: true, posted: 1 });
+    // A dry-run record is no post (protocol.ts POST_DRY_RUN): the real client
+    // ends it with its own line, and the worker counts none.
+    expect(daemon.kinds()).not.toContain("posted");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ verdict_written: true, posted: 0 });
     const records = posting.dryrun();
     expect(records).toHaveLength(1);
     expect(JSON.stringify(records[0])).toContain("Looks fine.");
@@ -178,9 +183,9 @@ describe.skipIf(!hasDist)("the built worker, as a process", () => {
     ]);
     const spec = register("cmd-kill", "ROUND ORDER for PR 7\n");
     const first = start("cmd-kill");
-    // Posted, and the model is now waiting on its second answer.
+    // Posted (in dry-run), and the model is now waiting on its second answer.
     await until(
-      () => daemon.of("posted").length === 1 && fake.requests.length >= 2,
+      () => posting.dryrun().length === 1 && fake.requests.length >= 2,
       "the post and the second request",
     );
     first.child.kill("SIGKILL");
@@ -248,9 +253,11 @@ describe.skipIf(!hasDist)("the built answer worker, as a process", () => {
     const spec = registerAnswer("answer-proc", "post the review comment", true);
     const first = start("answer-proc", "answer");
     await until(
-      () => daemon.of("posted").length === 1 && fake.requests.length >= 2,
+      () => posting.dryrun().length === 1 && fake.requests.length >= 2,
       "the post and the second request",
     );
+    // a dry-run record is no post: the worker reported none
+    expect(daemon.kinds()).not.toContain("posted");
     // Posted through the daemon's one gate, in dry-run, unkeyed; nothing reached GitHub.
     expect(posting.dryrun()).toHaveLength(1);
     expect(JSON.stringify(posting.dryrun()[0])).toContain("Looks fine.");

@@ -17,15 +17,18 @@ import {
 } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
 
 let cachedSecretDirs: SecretPathContext | null = null;
-/** The live process's context: dirs resolved once, the cwd read every call. */
+/** The live process's context: one snapshot of the env, and the dirs resolved
+ * from it, taken once, so `~` and `$HOME` expand against the same env the dirs
+ * came from; the cwd read every call. */
 function processSecretContext(): SecretPathContext {
-  cachedSecretDirs ??= secretContext(process.env, process.cwd());
+  cachedSecretDirs ??= secretContext({ ...process.env }, process.cwd());
   return { ...cachedSecretDirs, cwd: process.cwd() };
 }
 
 /** The policy the process describes, read at each call: what the checkers use
  * when a caller passes none, so a test (or tool) that sets QCR_SANDBOX_ROOT or
- * QCR_REPLAY sees it at once. The secrets dirs are resolved once. */
+ * QCR_REPLAY sees it at once. The secrets context (its env snapshot and dirs)
+ * is resolved once. */
 function ambientPolicy(): GuardPolicy {
   const { cwd: _cwd, ...secrets } = processSecretContext();
   return {
@@ -56,11 +59,13 @@ export function checkReadPath(path: string, ctx?: SecretPathContext): BashCheck 
   return checkRead(path, ctx ?? processSecretContext());
 }
 
+/** The context `env` describes, expanding against a snapshot of that env, the
+ * one its dirs were resolved from. */
 export function defaultSecretPathContext(
   env: Readonly<Record<string, string | undefined>> = process.env,
   cwd: string = process.cwd(),
 ): SecretPathContext {
-  return secretContext(env, cwd);
+  return secretContext({ ...env }, cwd);
 }
 
 export function bashGuardConfigFromEnv(

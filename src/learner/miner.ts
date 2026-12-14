@@ -29,10 +29,12 @@
 //       answered (dont-raise); a set-aside review, a merge over a block and a
 //       withdrawn trigger are WHOLE-REVIEW signals (`review.*` classes),
 //       counted per review and never smeared over a lens.
-//   tagged pr_comments                 a `[feedback]` comment a drain dropped
-//       (the reconcile sweep keeps its text in `pr_comments` with `tagged = 1`
-//       but deliberately never a ledger row) — the same ref as the ledger's,
-//       so one comment is one candidate whichever route saw it.
+//   tagged pr_comments                 a `[feedback]` comment the ledger has
+//       no row for — the webhook never delivered it (a drain dropped it, the
+//       daemon was down, or the install only polls), and the reconcile sweep
+//       keeps its text in `pr_comments` with `tagged = 1` but deliberately
+//       never a ledger row — the same ref as the ledger's, so one comment is
+//       one candidate whichever route saw it.
 //   recall (look-for)                  a human REQUEST_CHANGES review, or a
 //       human root inline comment, on a PR whose standing bot verdict before
 //       it was APPROVE (not the PR's author; a recheck's flip to
@@ -95,7 +97,7 @@ import { FEEDBACK_PREFIX_RE } from "../feedback.js";
 import { recheckHead12, recheckKeyPrefix } from "@quickchatai/pi-quickreview/src/findingkey.js";
 import { canonicalLensIds, storedLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { cleanQuotedText } from "../memory/datafence.js";
-import { LESSON_CLASS_RE } from "../memory/lessons.js";
+import { LEGACY_TYPES, LESSON_CLASS_RE } from "../memory/lessons.js";
 import { carriedToRef } from "../outcomes.js";
 import { tableExists, type StateStore } from "../state.js";
 export { tableExists } from "../state.js";
@@ -543,7 +545,7 @@ export function reviewFateCandidates(
   return out;
 }
 
-// ---- 2. the feedback ledger, and the [feedback] comments a drain dropped -------
+// ---- 2. the feedback ledger, and the [feedback] comments only the sweep captured
 
 interface SignalRow {
   id: number;
@@ -592,7 +594,7 @@ function feedbackCommentDraft(
     summary: oneLine(
       `PR #${c.pr}: a human [feedback] comment${f ? ` on the ${findingPhrase(f)}` : c.in_reply_to_id !== null ? ` replying to bot comment ${c.in_reply_to_id}` : ""}${
         c.kind === "tagged_comment"
-          ? " (dropped during a drain; recovered by the comment sweep)"
+          ? " (captured by the comment sweep; the feedback ledger has no row for it)"
           : ""
       }`,
     ),
@@ -797,12 +799,13 @@ export function recheckHeadKey(head: unknown): string | null {
 
 /** The posted rows of the recheck's own findings record at that head (the
  * reasoning behind the reversal) — its lens ids and first anchor.
- * Empty when it wrote none, or the record cannot be read. */
+ * Empty when it wrote none; `error` says why when the record cannot be read
+ * (an unread record is not an absent one). */
 function recheckFindings(
   store: StateStore,
   pr: number,
   head12: string,
-): { lens_ids: string[]; path: string | null; line: number | null } {
+): { lens_ids: string[]; path: string | null; line: number | null; error: string | null } {
   const prefix = recheckKeyPrefix(head12);
   try {
     const rows = store.db
@@ -818,9 +821,19 @@ function recheckFindings(
     }>;
     const lens = [...new Set(rows.flatMap((r) => lensIdsOf(r.lens_ids, r.lens)))];
     const anchored = rows.find((r) => r.path);
-    return { lens_ids: lens, path: anchored?.path ?? null, line: anchored?.line ?? null };
-  } catch {
-    return { lens_ids: [], path: null, line: null };
+    return {
+      lens_ids: lens,
+      path: anchored?.path ?? null,
+      line: anchored?.line ?? null,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      lens_ids: [],
+      path: null,
+      line: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -884,7 +897,7 @@ export function mineRecheckFlips(store: StateStore, sinceIso: string): Candidate
       path: f.path,
       line: f.line,
       summary: oneLine(
-        `PR #${e.pr}: the REVIEWER's own post-approval re-check reversed its APPROVE to REQUEST_CHANGES at ${sha.slice(0, 7)}${f.path ? `, first${where(f)}` : ""} — the reviewer's conclusion, no person's; was the miss in the code it had approved?`,
+        `PR #${e.pr}: the REVIEWER's own post-approval re-check reversed its APPROVE to REQUEST_CHANGES at ${sha.slice(0, 7)}${f.path ? `, first${where(f)}` : ""} — the reviewer's conclusion, no person's; was the miss in the code it had approved?${f.error ? ` (its findings record could not be read: ${f.error})` : ""}`,
       ),
       quote: quoteOf(typeof reason === "string" ? reason : null),
       evidence: [`pr:${e.pr}`, `commit:${sha.toLowerCase()}`],
@@ -905,10 +918,11 @@ export interface RecallGit {
 }
 
 /** How many merged PRs one scan pass reads with git, how long it may take,
- * how often an in-window PR is re-read, and how often an unknown answer is
- * retried before the PR is given up on. The learner runs a pass on EVERY
- * 5-minute tick (`prsPerTick`) as well as in the day's mine (`prsPerMine`),
- * so it keeps up with the day's bot-approved merges and drains a backlog. */
+ * how often an in-window PR is re-read, and how many unknown answers in a row
+ * (since its last answered read) a closed PR gets before it is given up on.
+ * The learner runs a pass on EVERY 5-minute tick (`prsPerTick`) as well as in
+ * the day's mine (`prsPerMine`), so it keeps up with the day's bot-approved
+ * merges and drains a backlog. */
 export const RECALL_SCAN_LIMITS = Object.freeze({
   prsPerMine: 10,
   prsPerTick: 3,
@@ -934,6 +948,9 @@ function postMergeDraft(
   const shown = spans.slice(0, 4).join(", ");
   const more = spans.length > 4 ? ` and ${spans.length - 4} more` : "";
   const paths = [...new Set(touches.map((t) => t.path))];
+  // git spells a commit time with its author's offset; candidates store UTC,
+  // the spelling every window and sort compares as text.
+  const committedMs = Date.parse(first.committed_at);
   return {
     ref: `post-merge:${row.pr}:${commit}`,
     source: "recall",
@@ -959,7 +976,7 @@ function postMergeDraft(
         .filter((p) => /^[^\s,]{1,200}$/.test(p))
         .map((p) => `path:${p}`),
     ],
-    occurred_at: first.committed_at || nowIso,
+    occurred_at: Number.isFinite(committedMs) ? new Date(committedMs).toISOString() : nowIso,
   };
 }
 
@@ -998,21 +1015,31 @@ export async function minePostMerge(
     budgetMs?: number;
     /** The wall clock the budget is measured on (tests inject one). */
     clock?: () => number;
-    /** Store one PR's drafts; runs inside the transaction recording its read. */
-    persist: (drafts: CandidateDraft[]) => void;
+    /** Store one PR's drafts; runs inside the transaction recording its read.
+     * `complete`: no read of this scan failed, so its touches of a commit are
+     * all there are (a cap cuts the same way every time). */
+    persist: (drafts: CandidateDraft[], read: { complete: boolean }) => void;
   },
 ): Promise<{ drafts: CandidateDraft[]; scanned: number; unknown: number }> {
-  const merges = store.db
+  // The merge time is GitHub's `merged_at` when the close event carries it;
+  // an event without one has only the time the daemon observed the close.
+  const closes = store.db
     .prepare(
-      `SELECT pr, MIN(ts) AS merged_at FROM events
-        WHERE kind = 'pr_closed' AND json_extract(payload, '$.merged') = 1 AND pr IS NOT NULL AND ts >= ?
-        GROUP BY pr`,
+      `SELECT pr, ts, json_extract(payload, '$.merged_at') AS merged_at FROM events
+        WHERE kind = 'pr_closed' AND json_extract(payload, '$.merged') = 1 AND pr IS NOT NULL AND ts >= ?`,
     )
-    .all(opts.sinceIso) as Array<{ pr: number; merged_at: string }>;
+    .all(opts.sinceIso) as Array<{ pr: number; ts: string; merged_at: unknown }>;
+  const mergedAt = new Map<number, string>();
+  for (const c of closes) {
+    const t = typeof c.merged_at === "string" ? Date.parse(c.merged_at) : NaN;
+    const at = Number.isFinite(t) ? new Date(t).toISOString() : c.ts;
+    const earliest = mergedAt.get(c.pr);
+    if (earliest === undefined || at < earliest) mergedAt.set(c.pr, at);
+  }
   const ins = store.db.prepare(
     "INSERT OR IGNORE INTO learner_recall_scans (pr, merged_at) VALUES (?, ?)",
   );
-  for (const m of merges) ins.run(m.pr, m.merged_at);
+  for (const [pr, at] of mergedAt) ins.run(pr, at);
   const nowMs = opts.now.getTime();
   const windowMs = opts.windowDays * DAY_MS;
   const all = store.db.prepare("SELECT * FROM learner_recall_scans WHERE done = 0").all() as Array<{
@@ -1060,7 +1087,7 @@ export async function minePostMerge(
   for (const row of eligible) {
     if (scanned >= maxPrs) break;
     if (opts.budgetMs !== undefined && scanned > 0 && clock() - started >= opts.budgetMs) break;
-    const windowEnd = Date.parse(row.merged_at) + windowMs;
+    const windowEnd = endOf(row);
     const closed = nowMs > windowEnd;
     if (verdictAt(store, row.pr, row.merged_at) !== "APPROVE") {
       finish.run(row.attempts, nowIso, null, null, null, 1, "not bot-approved at merge", row.pr);
@@ -1127,9 +1154,10 @@ export async function minePostMerge(
       );
     const done = closed && fetchedPast && !unreadRetry;
     store.db.transaction(() => {
-      if (prDrafts.length > 0) opts.persist(prDrafts);
+      if (prDrafts.length > 0) opts.persist(prDrafts, { complete: scan.unread !== true });
+      // An answered read: `attempts` counts unknown answers since the last one.
       finish.run(
-        row.attempts + 1,
+        0,
         nowIso,
         scan.merge,
         scan.touches.length,
@@ -1178,14 +1206,15 @@ export function parseDigestLearnings(md: string): string[] {
   );
 }
 
-const DIGEST_TYPES: Readonly<Record<string, Polarity>> = {
-  "missed-finding": "look-for",
-  "false-positive": "dont-raise",
-  refuted: "dont-raise",
-  "wontfix-pattern": "dont-raise",
-  wontfix: "dont-raise",
-  "repo-gotcha": "either",
-};
+/** A legacy digest `type` word's polarity: derived from the lesson reader's
+ * own spellings (`LEGACY_TYPES`), so the two never drift; a repo fact says
+ * nothing about which way to lean. */
+const DIGEST_TYPES: Readonly<Record<string, Polarity>> = Object.fromEntries(
+  Object.entries(LEGACY_TYPES).map(([t, kind]): [string, Polarity] => [
+    t,
+    kind === "look-for" || kind === "dont-raise" ? kind : "either",
+  ]),
+);
 
 /** A bullet's `type` word: any key of DIGEST_TYPES, the longer spelling first
  * (`wontfix-pattern` before `wontfix`). */
@@ -1241,11 +1270,14 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
   files: number;
   absent: number;
   unreadable: number;
+  /** One `<date>: <cause>` line per unreadable file. */
+  unreadableDetail: string[];
 } {
   const drafts: CandidateDraft[] = [];
   let files = 0;
   let absent = 0;
   let unreadable = 0;
+  const unreadableDetail: string[] = [];
   for (const date of datesBetween(opts.from, opts.to)) {
     const path = join(opts.dir, `${date}.md`);
     if (!existsSync(path)) {
@@ -1255,8 +1287,9 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
     let md: string;
     try {
       md = readFileSync(path, "utf8");
-    } catch {
+    } catch (err) {
       unreadable += 1;
+      unreadableDetail.push(`${date}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
     files += 1;
@@ -1286,5 +1319,5 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
       });
     }
   }
-  return { drafts, files, absent, unreadable };
+  return { drafts, files, absent, unreadable, unreadableDetail };
 }

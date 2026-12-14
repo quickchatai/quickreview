@@ -86,10 +86,10 @@ export interface ContextAssembler {
    * embedder). Optional to honour: an implementation that never calls it only
    * makes those finds wait until the seed settles. `timeoutMs`, when given,
    * is what is LEFT of the round's seed budget when the search is asked for
-   * (a seed that waited for the case writer's embedding tail sends its search
-   * late) — an implementation must not let its request
-   * outlive it, since a search the round has given up on is pure cost on the
-   * one-thread embedder. */
+   * (the whole budget, or less when the seed waited for the case writer's
+   * embedding tail) — an implementation must not let its request outlive it,
+   * since a search the round has given up on is pure cost on the one-thread
+   * embedder. */
   contextBlock(
     query: string,
     opts: { maxTokens: number; onSent?: () => void; timeoutMs?: number },
@@ -130,7 +130,7 @@ export interface RoundMemoryOptions {
   now?: () => number;
   log?: (msg: string, extra?: unknown) => void;
   /** Handed to `contextBlock` as its `onSent`. Absent ⇒ the assembler is
-   * asked with `{ maxTokens }` alone. */
+   * asked with no `onSent`. */
   onContextSent?: () => void;
   /** Wait, before the context search is SENT, until the case writer's
    * batches are estimated to be done embedding
@@ -139,7 +139,7 @@ export interface RoundMemoryOptions {
    * searchReserveMs` — so the seed never takes longer than `timeoutMs`, and
    * the search is then told the time left (`contextBlock`'s `timeoutMs`).
    * The pinned head is read at once: it is a listing, not an embedding.
-   * Absent ⇒ no wait and no `timeoutMs` for the assembler. Total: a
+   * Absent ⇒ no wait, and the assembler is told the whole budget. Total: a
    * wait that throws or rejects counts as no wait. */
   quiet?: (maxWaitMs: number) => Promise<number>;
   /** Overrides `ROUND_CONTEXT_DEFAULTS.searchReserveMs`. */
@@ -267,11 +267,12 @@ async function guarded(
       log(`memory: ${part} unreadable (${value.reason}) — round proceeds memory-less`);
       return "";
     }
-    if (value.status === "read") return value.text;
+    if (value.status === "read" && typeof value.text === "string") return value.text;
     // Unreachable from a TypeScript caller, reachable from an untyped
-    // assembler (e.g. one returning a bare string). A broken client is a
-    // gap, never a rejection — "total" has to hold for the value, not only
-    // for the type.
+    // assembler (e.g. one returning a bare string, or a `read` with no text).
+    // A broken client is a gap for its own part, never a rejection that loses
+    // the other part — "total" has to hold for the value, not only for the
+    // type.
     gaps.push({ part, reason: `error: assembler returned ${describeValue(value)}, not a MemoryRead` });
     log(`memory: ${part} answered outside the contract — round proceeds memory-less`, value);
     return "";
@@ -316,7 +317,10 @@ export async function assembleRoundMemory(
     const base: { maxTokens: number; onSent?: () => void } = opts.onContextSent
       ? { maxTokens, onSent: opts.onContextSent }
       : { maxTokens };
-    if (!quiet) return assembler.contextBlock(query, base);
+    // Asked at once, the whole budget is what is left; the assembler is told
+    // it, so work before the search (a cold store's first sweep) cannot send
+    // the search after the seed's deadline.
+    if (!quiet) return assembler.contextBlock(query, { ...base, timeoutMs });
     quietFrom = now();
     return waitQuiet(quiet, maxQuietWait).then((waited): Promise<MemoryRead> | MemoryRead => {
       quietWaitMs = waited;

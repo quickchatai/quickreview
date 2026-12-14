@@ -100,12 +100,50 @@ describe("session_commands cancelled-status rebuild", () => {
   });
 });
 
-describe("botCommentIds", () => {
+describe("gatedCommentIds", () => {
   it("answers review-comment ids only, never an issue comment that shares the number", () => {
     const store = memStore();
-    store.registerBotComment(9100, 5, "issue_comment");
-    store.registerBotComment(9200, 5, "review_comment");
-    expect([...store.botCommentIds(5)]).toEqual([9200]);
+    store.registerGatedBotComment(9100, 5, "issue_comment");
+    store.registerGatedBotComment(9200, 5, "review_comment");
+    expect([...store.gatedCommentIds(5)]).toEqual([9200]);
+  });
+
+  // Authorship is not gate delivery: a comment the backfill or a webhook knows
+  // only by its author is the bot's, and not proven to be the gate's.
+  // MUTATION: insert gated = 1 in registerBotComment — this fails.
+  it("answers the gate's own posts, never a comment known only by its author", () => {
+    const store = memStore();
+    store.registerBotComment(9300, 5, "review_comment");
+    expect(store.isBotComment(9300, "review_comment")).toBe(true);
+    expect([...store.gatedCommentIds(5)]).toEqual([]);
+  });
+
+  it("a gated post registered after its author was seen becomes the gate's; never the reverse", () => {
+    const store = memStore();
+    store.registerBotComment(9400, 5, "review_comment"); // the webhook got there first
+    store.registerGatedBotComment(9400, 5, "review_comment", 3);
+    store.registerGatedBotComment(9500, 5, "review_comment");
+    store.registerBotComment(9500, 5, "review_comment"); // the backfill, later
+    expect([...store.gatedCommentIds(5)].sort()).toEqual([9400, 9500]);
+    expect(store.botCommentRound(9400, "review_comment")).toBe(3);
+  });
+
+  // A row registered before the provenance was recorded is unknown; it is
+  // read as the gate's, as every registration was read before, so an upgrade
+  // raises no alarm over the replies it already accounted for.
+  it("a registration from before the column exists counts, as it always did", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-src17-gated-"));
+    dirs.push(dir);
+    const path = join(dir, "state.db");
+    const first = new StateStore(path);
+    first.registerBotComment(9600, 5, "review_comment");
+    first.db.exec("ALTER TABLE bot_comments DROP COLUMN gated");
+    first.close();
+    const second = new StateStore(path);
+    expect([...second.gatedCommentIds(5)]).toEqual([9600]);
+    second.registerBotComment(9700, 5, "review_comment");
+    expect([...second.gatedCommentIds(5)]).toEqual([9600]);
+    second.close();
   });
 });
 

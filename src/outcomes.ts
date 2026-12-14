@@ -81,11 +81,12 @@ import { prActivity, type PrActivity } from "./pr-activity.js";
 // A later round's entry is this finding only when that is provable: it names
 // this finding's thread or `settled:` it, or it names this finding's round in
 // `raised_in_round` and either carries this finding's key or — same path,
-// shared lens, within `CONTINUATION_LINES` — is nearer to this finding than
-// to any other entry of that round. Only such a STRONG match carries
-// evidence. A WEAK one (the next round, same path and lens, nearby, any
-// round named or none) may be a different finding, so it only keeps this one
-// from reading "gone", erring to `unknown`.
+// shared lens, within `CONTINUATION_LINES` on the same side of the diff — is
+// nearer to this finding than to any other entry of that round. Only such a
+// STRONG match carries evidence. A WEAK one (the next round, same path and
+// lens, nearby on the same side, any round named or none) may be a different
+// finding, so it only keeps this one from reading "gone", erring to
+// `unknown`.
 //
 // A finding the next round posted again is CARRIED: the earlier row inherits
 // the later one's evidence, so one finding raised in three rounds reads one
@@ -127,6 +128,33 @@ export const FINDING_FATES = [
 ] as const;
 export type FindingFate = (typeof FINDING_FATES)[number];
 
+/** The bases whose evidence is a human reply in the finding's thread: a reply
+ * citing a fix, the session's decision on a reply or its keeping the thread
+ * open after one, a resolve or a concession a reply contradicts, a repost
+ * after a reply. A fate on one of them says a human replied, whatever the
+ * comment record holds: a thread decision names its reply by id, from the
+ * ping-pong ledger, not from `pr_comments`. */
+export const REPLY_EVIDENCE_BASES: readonly string[] = [
+  "sha_cited",
+  "pingpong_outcome",
+  "kept_open",
+  "conflict:kept_open_after_unverified_sha",
+  "resolved_after_cited_fix",
+  "conflict:resolved_no_change",
+  "conflict:conceded_unchanged",
+  "reposted_after_reply",
+];
+
+/** The basis a carried one was carried from (`carried:` stripped, however deep). */
+export function ownBasis(basis: string): string {
+  return basis.replace(/^(?:carried:)+/, "");
+}
+
+/** Does a fate on this basis, carried or not, rest on a human reply? */
+export function basisCitesReply(basis: string | null | undefined): boolean {
+  return !!basis && REPLY_EVIDENCE_BASES.includes(ownBasis(basis));
+}
+
 type DecisiveFate = "fixed" | "refuted_conceded" | "upheld_after_reply";
 /** What one piece of evidence can say: a decisive fate, or `unknown` — a
  * rule that would have decided, held back by evidence that contradicts it
@@ -155,7 +183,7 @@ export interface AnchorGit {
 }
 
 /** Bump when a rule changes, so every PR is re-captured once. */
-export const OUTCOME_RULES_VERSION = 5;
+export const OUTCOME_RULES_VERSION = 6;
 /** PRs captured per reconcile pass. */
 export const OUTCOME_SWEEP_MAX_PRS = 25;
 /** How long after a close a PR is still captured — the close is evidence. */
@@ -510,6 +538,29 @@ function resolveCounts(skipped: string | null): boolean {
   return skipped === null || skipped === "already-resolved";
 }
 
+/** The round a missing-record nudge names by its key (`round-<n>`), for a
+ * mark written before it carried `round_no`. */
+function nudgedRound(key: unknown): number | null {
+  const m = typeof key === "string" ? /^round-(\d+)$/.exec(key) : null;
+  return m ? Number(m[1]) : null;
+}
+
+/** Of `rounds` (ascending), the one whose record was due first at or after
+ * `created`; the lower round on a tie. Undefined when none was. */
+function firstRecordedAfter(
+  rounds: readonly number[],
+  recorded: ReadonlyMap<number, { at: number }>,
+  created: number,
+): number | undefined {
+  let best: number | undefined;
+  for (const r of rounds) {
+    const at = recorded.get(r)?.at;
+    if (at === undefined || at < created) continue;
+    if (best === undefined || at < recorded.get(best)!.at) best = r;
+  }
+  return best;
+}
+
 function intOf(v: unknown): number | null {
   if (typeof v === "number" && Number.isInteger(v)) return v;
   if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
@@ -558,8 +609,11 @@ export class OutcomeCapture {
    * marker is unchanged stands.
    */
   observeBotComments(pr: number, comments: readonly ReviewCommentFull[]): number {
+    // A comment's own read is authoritative for its PR too: a row a local fact
+    // placed on another PR moves to the comment's, and its link goes with it.
     const keep =
       "(finding_comments.via = 'marker'" +
+      " AND finding_comments.pr = excluded.pr" +
       " AND finding_comments.marker_round IS excluded.marker_round" +
       " AND finding_comments.marker_key IS excluded.marker_key)";
     const stmt = this.store.db.prepare(
@@ -569,7 +623,7 @@ export class OutcomeCapture {
        VALUES (@comment_id, @pr, @review_id, @path, @line, @head, @marker_round, @marker_key,
           @created_at, 'github', @seen_at)
        ON CONFLICT(comment_id) DO UPDATE SET
-         review_id = excluded.review_id, path = excluded.path, line = excluded.line,
+         pr = excluded.pr, review_id = excluded.review_id, path = excluded.path, line = excluded.line,
          head = excluded.head, marker_round = excluded.marker_round,
          marker_key = excluded.marker_key, created_at = excluded.created_at, source = 'github',
          seen_at = excluded.seen_at,
@@ -578,6 +632,7 @@ export class OutcomeCapture {
          via = CASE WHEN ${keep} THEN finding_comments.via ELSE NULL END,
          linked_at = CASE WHEN ${keep} THEN finding_comments.linked_at ELSE NULL END
        WHERE finding_comments.source != 'github'
+          OR finding_comments.pr IS NOT excluded.pr
           OR finding_comments.review_id IS NOT excluded.review_id
           OR finding_comments.path IS NOT excluded.path
           OR finding_comments.line IS NOT excluded.line
@@ -616,10 +671,11 @@ export class OutcomeCapture {
   }
 
   /** Link facts the state database already holds: the root a human reply
-   * names (when the registry says the bot posted it — its path, and its line
-   * as GitHub reported it then, which may have drifted from the posted one)
-   * and a record's own `thread_id`. Never overwrites a row: the bot's own
-   * comment, when read, replaces these facts (and re-opens their link). */
+   * names (when the registry says the bot posted it ON THIS PR — its path, and
+   * its line as GitHub reported it then, which may have drifted from the
+   * posted one) and a record's own `thread_id` (the same test: a record can
+   * name any number). Never overwrites a row: the bot's own comment, when
+   * read, replaces these facts (and re-opens their link). */
   private ingestLocalFacts(pr: number, posted: readonly RoundFindingRow[]): void {
     const insert = this.store.db.prepare(
       `INSERT OR IGNORE INTO finding_comments (comment_id, pr, path, line, created_at, source, seen_at)
@@ -633,6 +689,8 @@ export class OutcomeCapture {
       "UPDATE finding_comments SET created_at = ? WHERE comment_id = ? AND created_at IS NULL",
     );
     const seen = this.ts();
+    const ours = (commentId: number): boolean =>
+      this.store.botCommentPr(commentId, "review_comment") === pr;
     const add = (commentId: number, path: string | null, line: number | null, source: string) => {
       const postedAt = this.store.botCommentPostedAt(commentId, "review_comment");
       insert.run(commentId, pr, path, line, postedAt, source, seen);
@@ -641,12 +699,11 @@ export class OutcomeCapture {
     this.store.db.transaction(() => {
       for (const c of this.store.prComments(pr)) {
         if (c.source !== "review_comment" || c.in_reply_to_id === null) continue;
-        if (!this.store.isBotComment(c.in_reply_to_id, "review_comment")) continue;
+        if (!ours(c.in_reply_to_id)) continue;
         add(c.in_reply_to_id, c.path, c.line, "reply");
       }
       for (const f of posted) {
-        if (f.thread_id === null || !this.store.isBotComment(f.thread_id, "review_comment"))
-          continue;
+        if (f.thread_id === null || !ours(f.thread_id)) continue;
         add(f.thread_id, f.path, f.line, "record");
       }
     })();
@@ -654,7 +711,16 @@ export class OutcomeCapture {
 
   // ---- linking ------------------------------------------------------------------
 
-  /** The rounds of a PR that have a parsed findings record. */
+  /**
+   * The rounds of a PR that have a parsed findings record: when the record
+   * was DUE, and at which head. A record lands after its round posted, but
+   * the time it lands is not the round's: a re-recording rewrites its rows'
+   * time, and a record that only arrived after its nudge (the repair, up to
+   * days later) lands after later rounds. So a round's time is the earliest
+   * of its rows', its first `findings_recorded` and its missing-record
+   * nudge (the round's own tail) — still after the round's comments, and in
+   * round order.
+   */
   private recordedRounds(pr: number, rows: readonly RoundFindingRow[]) {
     const out = new Map<number, { at: number; head: string | null }>();
     for (const r of rows) {
@@ -665,12 +731,27 @@ export class OutcomeCapture {
         head: prev?.head || r.head_sha || null,
       });
     }
-    // A record with no entries leaves no rows — its event is the evidence
-    // the round was recorded at all.
+    const due = new Map<number, number>();
+    const dueAt = (round: number | null, ts: string | null | undefined): void => {
+      const at = ms(ts);
+      if (round !== null && at !== null) due.set(round, Math.min(due.get(round) ?? at, at));
+    };
+    const recordedEvent = new Set<number>();
     for (const e of this.store.prEvents(pr, ["findings_recorded"])) {
       const round = intOf(e.payload.round_no);
-      if (round === null || out.has(round)) continue;
-      out.set(round, { at: ms(e.ts) ?? 0, head: null });
+      if (round !== null) recordedEvent.add(round);
+      dueAt(round, e.ts);
+    }
+    for (const e of this.store.prEvents(pr, ["findings_record_nudged"]))
+      dueAt(intOf(e.payload.round_no) ?? nudgedRound(e.payload.key), e.ts);
+    // A record with no entries leaves no rows — its event is the evidence
+    // the round was recorded at all. A nudge alone is not: that record never
+    // landed.
+    for (const round of recordedEvent)
+      if (!out.has(round)) out.set(round, { at: due.get(round) ?? 0, head: null });
+    for (const [round, rec] of out) {
+      const at = due.get(round);
+      if (at !== undefined && at < rec.at) rec.at = at;
     }
     // A head the rows do not carry: the round's posted review's commit.
     for (const r of this.store.roundsFor(pr)) {
@@ -719,6 +800,12 @@ export class OutcomeCapture {
       "UPDATE finding_comments SET round_no = NULL, finding_key = NULL, via = NULL, linked_at = NULL WHERE comment_id = ?",
     );
     const at = this.ts();
+    // A row an earlier capture placed here for a comment the registry puts on
+    // another PR is no fact of this PR's (its own read moves it there).
+    const foreign = (c: FindingCommentRow): boolean => {
+      const owner = this.store.botCommentPr(c.comment_id, "review_comment");
+      return owner !== undefined && owner !== pr;
+    };
     const resolve = (c: FindingCommentRow): { f: RoundFindingRow; via: LinkVia } | null => {
       if (c.marker_round !== null && c.marker_key !== null) {
         const f = byKey.get(fkey(c.marker_round, c.marker_key));
@@ -739,16 +826,23 @@ export class OutcomeCapture {
       let pool: RoundFindingRow[];
       if (named !== undefined) pool = here.filter((f) => f.round_no === named);
       else {
-        // The comment's round is the first whose record was parsed after the
-        // comment was posted (a record is written after posting).
-        const rounds = [...new Set(here.map((f) => f.round_no))].sort((a, b) => a - b);
+        // The comment's round is the first whose record was due after the
+        // comment was posted (a record is written after posting): the
+        // earliest such time, not the lowest-numbered such round — of EVERY
+        // recorded round, so a round with nothing at this anchor leaves the
+        // comment unmatched rather than reaching on to a later round's.
         const created = ms(c.created_at);
+        const anchored = [...new Set(here.map((f) => f.round_no))];
         const round =
           created === null
-            ? rounds.length === 1
-              ? rounds[0]
+            ? anchored.length === 1
+              ? anchored[0]
               : undefined
-            : rounds.find((r) => (recorded.get(r)?.at ?? -Infinity) >= created);
+            : firstRecordedAfter(
+                [...recorded.keys()].sort((a, b) => a - b),
+                recorded,
+                created,
+              );
         pool = round === undefined ? [] : here.filter((f) => f.round_no === round);
       }
       if (pool.length === 1) return { f: pool[0]!, via: "path_line" };
@@ -756,7 +850,9 @@ export class OutcomeCapture {
       const head = commentHead(c.head);
       const byTitle = pool.filter((f) => f.title && normTitle(f.title) === normTitle(head.title));
       if (byTitle.length === 1) return { f: byTitle[0]!, via: "path_line_title" };
-      const tag = head.tags.find((t) => t !== "ask your human" && t !== "deferred") ?? head.tags[0];
+      // Both sides are compared through bareTag (brackets, case, inner whitespace).
+      const headTags = head.tags.map((t) => bareTag(t));
+      const tag = headTags.find((t) => t !== "ask your human" && t !== "deferred") ?? headTags[0];
       const byTag = pool.filter((f) => f.posted_as && bareTag(f.posted_as) === tag);
       if (byTag.length === 1) return { f: byTag[0]!, via: "path_line_tag" };
       return null;
@@ -766,8 +862,9 @@ export class OutcomeCapture {
     const hits = new Map<number, { f: RoundFindingRow; via: LinkVia } | null>();
     const claims = new Map<string, { marker: number[]; fallback: number[] }>();
     for (const c of comments) {
-      const hit =
-        c.via === "marker" && c.round_no !== null && c.finding_key !== null
+      const hit = foreign(c)
+        ? null
+        : c.via === "marker" && c.round_no !== null && c.finding_key !== null
           ? (() => {
               const f = byKey.get(fkey(c.round_no, c.finding_key));
               return f ? { f, via: "marker" as LinkVia } : resolve(c);
@@ -897,7 +994,7 @@ export class OutcomeCapture {
    * names its round in `raised_in_round` with the same path and is THIS
    * finding's by key, else by being the one nearest same-lens entry of that
    * round. Weak — the NEXT round only — the same path and lens near the same
-   * line, whoever it belongs to. */
+   * line on the same side of the diff (`sameSite`), whoever it belongs to. */
   private continuations(
     f: RoundFindingRow,
     facts: PrFacts,
@@ -924,6 +1021,10 @@ export class OutcomeCapture {
   }
 
   private async touched(f: RoundFindingRow, to: string | null): Promise<boolean | null> {
+    // A LEFT-side anchor numbers the base's lines — the code the PR removed
+    // or replaced — which `f.head_sha` does not hold: git's answer about that
+    // line number in the head would be about other code. Unknown.
+    if (f.side === "LEFT") return null;
     if (!this.deps.git || !f.path || !f.head_sha || !to) return null;
     try {
       return await this.deps.git.anchorTouched(f.path, f.line, f.head_sha, to);
@@ -933,8 +1034,10 @@ export class OutcomeCapture {
   }
 
   /** The heads a fix of `f` can live in: the PR's head now, the heads of the
-   * rounds after `f`'s, and every pushed head, newest first — never `f`'s own. */
-  private laterHeads(f: RoundFindingRow, facts: PrFacts): string[] {
+   * rounds after `f`'s, and every head pushed after `f` was posted
+   * (`postedAt`), newest first — never `f`'s own. A head pushed before the
+   * review, a force-pushed-away one included, holds no commit made after it. */
+  private laterHeads(f: RoundFindingRow, facts: PrFacts, postedAt: number): string[] {
     const out: string[] = [];
     const add = (h: string | null | undefined) => {
       if (h && h !== f.head_sha && !out.includes(h)) out.push(h);
@@ -942,7 +1045,7 @@ export class OutcomeCapture {
     add(facts.currentHead);
     for (const r of [...facts.recorded.keys()].sort((a, b) => b - a))
       if (r > f.round_no) add(facts.recorded.get(r)?.head);
-    for (const p of [...facts.pushes].reverse()) add(p.head_sha);
+    for (const p of [...facts.pushes].reverse()) if (p.at > postedAt) add(p.head_sha);
     return out.slice(0, MAX_LATER_HEADS);
   }
 
@@ -952,8 +1055,9 @@ export class OutcomeCapture {
     f: RoundFindingRow,
     facts: PrFacts,
     replies: readonly PrCommentRow[],
+    postedAt: number,
   ): Promise<CitedFixes> {
-    const heads = this.laterHeads(f, facts);
+    const heads = this.laterHeads(f, facts, postedAt);
     const byReply = new Map<number, CitedFix["state"]>();
     let latest: Extract<CitedFix, { state: "verified" }> | null = null;
     let unverified = false;
@@ -1033,7 +1137,7 @@ export class OutcomeCapture {
     // 1. A human reply that cites a commit made after the review — "Fixed in
     //    3f2a9c1", checked in git. One git cannot check is no evidence, and no
     //    "nothing was cited" either.
-    const cites = await this.citedFix(f, facts, replies);
+    const cites = await this.citedFix(f, facts, replies, postedAt);
     const cited = cites.overall;
     const fixCited = cited.state === "verified";
     if (cited.state === "verified")

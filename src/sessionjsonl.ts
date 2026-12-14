@@ -5,11 +5,11 @@
 import { existsSync, readdirSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-/** Newest *.jsonl anywhere under a session's `--session-dir`. Ties break on the
- * filename: pi names sessions `<timestamp>_<uuid>.jsonl`. Undefined when there
- * is none (a PR never born, or a dir that is gone). */
-export function newestSessionFile(root: string): string | undefined {
-  let newest: { path: string; mtime: number; name: string } | undefined;
+/** Every `*.jsonl` under a session's `--session-dir`, walked in name order
+ * (directories sorted, a gone dir yields nothing): the one enumeration policy
+ * discovery and rotation share. */
+function listSessionJsonls(root: string): { path: string; name: string }[] {
+  const out: { path: string; name: string }[] = [];
   const walk = (dir: string): void => {
     let entries;
     try {
@@ -22,16 +22,35 @@ export function newestSessionFile(root: string): string | undefined {
     for (const e of entries) {
       const full = join(dir, e.name);
       if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith(".jsonl")) {
-        const mtime = statSync(full).mtimeMs;
-        const better =
-          !newest || mtime > newest.mtime || (mtime === newest.mtime && e.name > newest.name);
-        if (better) newest = { path: full, mtime, name: e.name };
-      }
+      else if (e.name.endsWith(".jsonl")) out.push({ path: full, name: e.name });
     }
   };
   walk(root);
+  return out;
+}
+
+/** Newest *.jsonl anywhere under a session's `--session-dir`. Ties break on the
+ * filename: pi names sessions `<timestamp>_<uuid>.jsonl`. Undefined when there
+ * is none (a PR never born, or a dir that is gone). */
+export function newestSessionFile(root: string): string | undefined {
+  let newest: { path: string; mtime: number; name: string } | undefined;
+  for (const f of listSessionJsonls(root)) {
+    const mtime = statSync(f.path).mtimeMs;
+    if (!newest || mtime > newest.mtime || (mtime === newest.mtime && f.name > newest.name))
+      newest = { path: f.path, mtime, name: f.name };
+  }
   return newest?.path;
+}
+
+/** What `rotateSessionFiles` appends to a JSONL it moves aside:
+ * `<name>.jsonl.rotated-<stamp>` (or `…-<stamp>-<k>`). */
+const ROTATED_INFIX = ".rotated-";
+const ROTATED_JSONL = /\.jsonl\.rotated-[^/\\]+$/;
+
+/** Is `path` one of a session's transcripts: a `*.jsonl`, or one
+ * `rotateSessionFiles` moved aside (no longer resumed, still a transcript). */
+export function isSessionTranscript(path: string): boolean {
+  return path.endsWith(".jsonl") || ROTATED_JSONL.test(path);
 }
 
 /** One JSONL moved aside by `rotateSessionFiles`. */
@@ -52,26 +71,13 @@ export interface RotatedFile {
  */
 export function rotateSessionFiles(root: string, stamp: string): RotatedFile[] {
   const moves: RotatedFile[] = [];
-  const walk = (dir: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const e of entries) {
-      const full = join(dir, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith(".jsonl")) {
-        let to = `${full}.rotated-${stamp}`;
-        for (let k = 2; existsSync(to); k++) to = `${full}.rotated-${stamp}-${k}`;
-        renameSync(full, to);
-        moves.push({ from: full, to });
-      }
-    }
-  };
   try {
-    walk(root);
+    for (const { path: full } of listSessionJsonls(root)) {
+      let to = `${full}${ROTATED_INFIX}${stamp}`;
+      for (let k = 2; existsSync(to); k++) to = `${full}${ROTATED_INFIX}${stamp}-${k}`;
+      renameSync(full, to);
+      moves.push({ from: full, to });
+    }
   } catch (err) {
     // A rename that fails part-way leaves no half-rotated session: the moves
     // already made are undone before the error reaches the caller.

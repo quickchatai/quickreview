@@ -24,7 +24,7 @@ import { isSplitBaselineRow } from "./heuristics.js";
 import { renderEscalationPromptNote } from "./escalationprompt.js";
 import { renderPostingPolicyNote } from "./postingpolicy.js";
 import { NEUTRAL_IDENTITY_VARS, substituteVariables, VARIABLE_RE } from "./include.js";
-import type { FileClass, RecheckOrder } from "./recheckorder.js";
+import type { DeltaGap, FileClass, RecheckOrder } from "./recheckorder.js";
 import type { PassPlanEntry, RoundOrder, RoundType } from "./types.js";
 
 export type TemplateVars = Record<string, string>;
@@ -81,16 +81,33 @@ export { codePath };
 export { promptTitle };
 
 /** Markdown list of the delta, trivial classifications included so the session
- * can see what the daemon already ruled out and why. */
-export function renderDeltaFiles(files: readonly FileClass[]): string {
-  if (files.length === 0) return "(no files changed)";
-  return files
-    .map((f) =>
-      f.class === "significant"
-        ? `- ${codePath(f.filename)} — **review this**`
-        : `- ${codePath(f.filename)} — trivial (${f.reason}), already ruled out`,
-    )
-    .join("\n");
+ * can see what the daemon already ruled out and why. A list that is not the
+ * whole delta (`gap`) ends with a line marking what it does not show for
+ * review: the template limits the session to the lines marked **review
+ * this**, so an unseen file must never be ruled out by its absence — nor an
+ * unread delta render as "no files changed". */
+export function renderDeltaFiles(files: readonly FileClass[], gap?: DeltaGap): string {
+  const lines = files.map((f) =>
+    f.class === "significant"
+      ? `- ${codePath(f.filename)} — **review this**`
+      : `- ${codePath(f.filename)} — trivial (${f.reason}), already ruled out`,
+  );
+  if (gap) lines.push(deltaGapLine(gap, files.length));
+  return lines.length === 0 ? "(no files changed)" : lines.join("\n");
+}
+
+function deltaGapLine(gap: DeltaGap, shown: number): string {
+  const from = codePath(gap.from);
+  const to = codePath(gap.to);
+  const list = `List them in the worktree: ${codePath(`git diff --name-only ${gap.from} ${gap.to}`)}.`;
+  switch (gap.why) {
+    case "truncated":
+      return `- **every changed file the list above does not show** — **review this**: GitHub cut the list at ${shown} file(s) of the change from ${from} to ${to}. ${list}`;
+    case "diverged":
+      return `- **every file changed between ${from} and ${to}** — **review this**: the range is not linear (a force push or a rebase), so GitHub listed the files against their merge base and the lines above do not rule this change out. ${list}`;
+    case "unread":
+      return `- **every file changed between ${from} and ${to}** — **review this**: GitHub could not list the delta's files. ${list}`;
+  }
 }
 
 /** The full variable set the recheck template may reference. `identity` is
@@ -110,7 +127,7 @@ export function recheckVars(
     last_reviewed_sha: order.last_reviewed_sha,
     head_sha: order.head_sha,
     evidence: order.evidence,
-    delta_files: renderDeltaFiles(order.files),
+    delta_files: renderDeltaFiles(order.files, order.delta_gap),
     conflict_audit_note: renderConflictAuditNote(order.resolved_files),
     decision_file: order.decision_file,
   };
@@ -148,6 +165,9 @@ export function renderRecheckPrompt(
 // `{{migration_gate_note}}` renders whatever the round's ecosystem says —
 // empty for `none` (a none round carries no migration-gate prose at all).
 
+/** The review number from which the nit-scope rule is armed (the one place it is encoded). */
+export const NIT_SCOPE_FIRST_REVIEW = 3;
+
 /**
  * The NIT SCOPE note: the stopping rule on nit generation, against the "nit
  * treadmill" — each re-review minting fresh style points on code already
@@ -164,7 +184,7 @@ export function renderRecheckPrompt(
  * findings are exempt throughout — the blocker bar does not move.
  */
 export function renderNitScopeNote(roundNo: number): string {
-  if (roundNo < 3) return "";
+  if (roundNo < NIT_SCOPE_FIRST_REVIEW) return "";
   return [
     "",
     `**NIT SCOPE — review ${roundNo}, the stopping rule on nits is armed.** Copy the`,
@@ -174,7 +194,7 @@ export function renderNitScopeNote(roundNo: number): string {
     "",
     "```",
     `NIT SCOPE: this is review ${roundNo} of this PR (only rounds that posted a`,
-    `review count — cancelled rounds do not). From review 3 onward, a`,
+    `review count — cancelled rounds do not). From review ${NIT_SCOPE_FIRST_REVIEW} onward, a`,
     "NEW nit (any finding that would post as `[nit]`) is only raisable on lines",
     "inside the current delta — the commits since the last reviewed head. Do not",
     "raise a new nit on a surface that did not change since the last round, however",
@@ -194,18 +214,25 @@ export function renderNitScopeNote(roundNo: number): string {
 }
 
 /**
- * The NIT POLICY note (`[review] nits = "open"`): the round lifts the nit
- * limits the round prompt otherwise sets — volume no longer comes out of nits,
- * and every true nit a pass raises is posted. Strict rounds render nothing, so
- * a default install's prompt is unchanged.
+ * The NIT POLICY note. `"quiet"` (`[review] quiet`, the default): the round
+ * posts no `[nit]` and nothing below `P2` — the passes were told not to raise
+ * them and the validator kills them, and this tells the session the same, so
+ * a survivor it still holds is not posted (the posting step withholds one
+ * that reaches it anyway). `"open"` (`[review] nits = "open"`, quiet off): the
+ * round lifts the nit limits the round prompt otherwise sets — volume no
+ * longer comes out of nits, and every true nit a pass raises is posted.
+ * Strict rounds with quiet off render nothing, so their prompt is the one
+ * from before quiet existed. The placeholder sits outside every RATIFIED
+ * fence in the four round templates.
  */
-export function renderNitPolicyNote(policy: "open" | undefined, reviewNo = 1): string {
+export function renderNitPolicyNote(policy: "open" | "quiet" | undefined, reviewNo = 1): string {
+  if (policy === "quiet") return renderQuietNote(reviewNo);
   if (policy !== "open") return "";
   // From review 3 the NIT SCOPE note is armed: open lifts
   // the volume limits, never the treadmill rule, so the posting order defers
   // to it rather than contradicting it.
   const posting =
-    reviewNo >= 3
+    reviewNo >= NIT_SCOPE_FIRST_REVIEW
       ? [
           "validator keeps — do not trim nits to keep the review short. Where and",
           "which nits post is the NIT SCOPE rule's: the NIT SCOPE rule below still binds",
@@ -224,6 +251,30 @@ export function renderNitPolicyNote(policy: "open" | undefined, reviewNo = 1): s
     "a nit must be true, must name the change it asks for, and style still comes",
     "only from `pass-style` and the repo's written guide. The blocker bar does",
     "not move.",
+    "",
+  ].join("\n");
+}
+
+/** The QUIET note — `renderNitPolicyNote("quiet")`. It narrows which
+ * survivors post and never moves the posting map's tags or the blocker bar:
+ * a `P3` takes no tag at all because it is not posted. */
+function renderQuietNote(reviewNo: number): string {
+  return [
+    "",
+    "**QUIET REVIEW (`[review] quiet = true`).** This review posts nothing below",
+    "`P2`: no `[nit]`, and no `P3` `[question]`. The passes were told not to raise",
+    "them and the validator kills them `below-bar`; a `nit` or `P3` survivor that",
+    "reaches you anyway is not posted — not inline, not in the body, no `### Nits`",
+    "section (the posting step withholds one that slips through). Never raise or",
+    "lower a severity to change what posts. Everything else stands: blockers, `P2`",
+    "questions (the reachability gate's), `[check this]` items and security",
+    "questions post as before, and the blocker bar does not move.",
+    ...(reviewNo >= NIT_SCOPE_FIRST_REVIEW
+      ? [
+          "The NIT SCOPE block below is still copied into the task strings; it binds",
+          "nothing this round, since no nit is raised.",
+        ]
+      : []),
     "",
   ].join("\n");
 }
@@ -685,17 +736,23 @@ export function renderSecurityFoldNote(order: Pick<RoundOrder, "security_fold">)
  * Rendered into `{{dedup_note}}` at the end of step 4; "" when the order does
  * not carry the flag, so a round order without it is byte-identical.
  */
-export function renderDedupNote(order: Pick<RoundOrder, "dedup_merge">): string {
+export function renderDedupNote(
+  order: Pick<RoundOrder, "dedup_merge"> & Partial<Pick<RoundOrder, "pass_plan">>,
+): string {
   if (!order.dedup_merge) return "";
+  // The groups exist to feed the validator; a round whose plan has none (the
+  // NO-VALIDATOR note forbids launching it) has nothing to hand them to.
+  if (order.pass_plan && !order.pass_plan.some((p) => p.lens === "pass-validate")) return "";
   return [
     "",
     "**Group before you validate — one comment per root cause.** After step 3's",
     "merge-stage log and BEFORE dispatching `pass-validate`, call the",
     "`cluster_findings` tool ONCE with every surviving candidate from every lens:",
-    "`{ id, path, line, title, body, lens, severity, fix_target }` (`fix_target`:",
-    "the `path:line` or symbol a fix would change, when the lens names one). It",
-    "returns candidate GROUPS — the same file within 10 lines, a shared named",
-    "identifier, or the same fix target. Put its output verbatim in the",
+    "`{ id, path, line, side, title, body, lens, severity, fix_target }` (`side`:",
+    "the lens's `RIGHT`/`LEFT`; `fix_target`: the `path:line` or symbol a fix",
+    "would change, when the lens names one). It returns candidate GROUPS — the",
+    "same file within 10 lines on the same side, a shared named identifier, or",
+    "the same fix target. Put its output verbatim in the",
     "validate task string under the heading `CANDIDATE GROUPS`; the validator",
     "judges each group as one unit and returns one finding per root cause.",
     "This supersedes step 3's one-row-per-site rule: a root cause found at",
@@ -939,7 +996,9 @@ export function renderSweepNote(
   ];
   const files = order.sweep_task_files;
   if (files && files.length > 0) {
-    // The sweep launches through the wave tool too, as its own call.
+    // The sweep launches through the wave tool too, as its own call. The
+    // pointer below is what the row holds and what a hand launch must send;
+    // the wave sends the row its file's text (launch-plan.ts unitMessage).
     const dir = taskDirOf(files);
     out.push(
       "",

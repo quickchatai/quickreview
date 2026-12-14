@@ -5,6 +5,7 @@ import type { CheckSummary } from "@quickchatai/pi-quickreview/src/cigate.js";
 import { parseConfig, type Config } from "../src/config.js";
 import type { PrRef, StalePr } from "../src/github.js";
 import { roundTypeFor } from "../src/dispatch.js";
+import { recheckFingerprint } from "../src/recheck.js";
 import { recheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   reconcileOnce,
@@ -370,19 +371,64 @@ describe("reconcileOnce", () => {
     ).toEqual({ n: 1 });
   });
 
-  it("records merged-over-block feedback before a fallible close callback", async () => {
+  // A boot that cannot open memory (a failed boot migration) still owes the
+  // signal its entry; only the operator's off is `skipped`.
+  // MUTATION: ledger the close's signal with `cfg.openviking.enabled` in place
+  // of `feedbackMemoryOwed` in reconcile.ts — this fails.
+  it("a merge over a block seen in a boot whose memory cannot open is ledgered OWED", async () => {
     const { hooks } = recordingHooks();
     seed(43, "awaiting_author");
     gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
-    const feedback = vi.fn(async () => {
-      throw new Error("feedback callback failed");
-    });
-    await reconcileOnce({ cfg, store, adapter: gh, hooks, onMergedOverBlock: feedback });
+    const unopenable = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    await reconcileOnce({
+      cfg: unopenable,
+      store,
+      adapter: gh,
+      hooks,
+      feedbackMemoryOwed: true,
+    } as Parameters<typeof reconcileOnce>[0]);
+    expect(store.feedbackSignalsFor(43)).toMatchObject([
+      { kind: "merged_over_block", memory_state: "pending" },
+    ]);
+  });
+
+  // A host with no Docker switched memory off while the config says on: the
+  // close's signal is skipped as the operator's off is, and says why.
+  // MUTATION: drop `memoryOffNote` from the close's ledgerFeedbackSignal call
+  // in reconcile.ts — this fails.
+  it("a merge over a block on a host with memory off says the host's reason, not the config's", async () => {
+    const { hooks } = recordingHooks();
+    seed(43, "awaiting_author");
+    gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
+    const off = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    await reconcileOnce({
+      cfg: off,
+      store,
+      adapter: gh,
+      hooks,
+      feedbackMemoryOwed: false,
+      feedbackMemoryOffNote: "memory off (no Docker): the host's reason",
+    } as Parameters<typeof reconcileOnce>[0]);
+    expect(store.feedbackSignalsFor(43)).toMatchObject([
+      {
+        kind: "merged_over_block",
+        memory_state: "skipped",
+        memory_last_error: "memory off (no Docker): the host's reason",
+      },
+    ]);
+  });
+
+  // The close's own transaction is the signal's one record, under the day of
+  // the pass that applied it; a later pass, on any day, adds nothing.
+  it("records merged-over-block feedback with the closure, once", async () => {
+    const { hooks } = recordingHooks();
+    seed(43, "awaiting_author");
+    gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(store.getPr(43)?.state).toBe("closed");
     expect(store.feedbackSignalsFor(43)).toMatchObject([{ kind: "merged_over_block" }]);
-    await reconcileOnce({ cfg, store, adapter: gh, hooks, onMergedOverBlock: feedback });
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(store.feedbackSignalsFor(43)).toHaveLength(1);
-    expect(feedback).toHaveBeenCalledTimes(1);
   });
 
   it("still treats a newly appearing trigger as a human full-review request", async () => {
@@ -476,24 +522,34 @@ describe("reconcileOnce", () => {
     expect(report.errors.some((e) => e.includes("listOpenPrs"))).toBe(true);
   });
 
+  it("a merged close the poll observes records GitHub's merge time, not the poll's", async () => {
+    const { hooks } = recordingHooks();
+    seed(45, "awaiting_author");
+    gh.open = [];
+    gh.closedPrs.set(
+      45,
+      ref(45, { state: "closed", merged: true, merged_at: "2026-08-12T07:30:00Z" }),
+    );
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
+    const row = store.db
+      .prepare("SELECT payload FROM events WHERE kind = 'pr_closed' AND pr = 45")
+      .get() as { payload: string };
+    expect(JSON.parse(row.payload)).toEqual({
+      merged: true,
+      merged_at: "2026-08-12T07:30:00Z",
+      source: "reconcile",
+    });
+  });
+
   it("a search-only PR still live locally is left to the closed-sync", async () => {
     const { hooks } = recordingHooks();
     seed(44, "awaiting_author");
     gh.open = [];
     gh.labelTriggered = [item(44)];
     gh.closedPrs.set(44, ref(44, { state: "closed", merged: true }));
-    const overBlock: number[] = [];
-    await reconcileOnce({
-      cfg,
-      store,
-      adapter: gh,
-      hooks,
-      onMergedOverBlock: async (pr) => {
-        overBlock.push(pr);
-      },
-    });
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(corrections(store).map((c) => c.what)).toEqual(["pr-closed"]);
-    expect(overBlock).toEqual([44]);
+    expect(store.feedbackSignalsFor(44).map((r) => r.kind)).toEqual(["merged_over_block"]);
     expect(store.getPr(44)!.state).toBe("closed");
   });
 
@@ -1549,5 +1605,159 @@ describe("undelivered recheck-claim sweep — bounded (boot stall)", () => {
     ticking = false;
     expect(report.receipt_sweep).toMatchObject({ asked: n, delivered: n, released: 0 });
     expect(turns).toBeGreaterThanOrEqual(n);
+  });
+});
+
+describe('[github] trigger = "all"', () => {
+  const all: Config = { ...cfg, github: { ...cfg.github, trigger: "all" } };
+  const run = (c: Config = all) =>
+    reconcileOnce({ cfg: c, store, adapter: gh, hooks: recordingHooks().hooks });
+
+  it("queues every open human non-draft PR as system work; drafts and bots are left alone", async () => {
+    // MUTATION: drop the ref.draft / isBotAuthor skip in triggered-set — this fails.
+    gh.open = [ref(1), ref(2, { draft: true }), ref(3, { author: "dependabot[bot]" })];
+    const report = await run();
+    expect(store.getPr(1)).toMatchObject({ state: "queued", trigger_provenance: "system" });
+    expect(store.getPr(2)).toBeUndefined();
+    expect(store.getPr(3)).toBeUndefined();
+    expect(report.triggered).toEqual([1]);
+  });
+
+  it("queues a head once: a round that ended without a verdict is not requeued each poll", async () => {
+    // MUTATION: drop the auto_triggered event from headHandled — this fails.
+    gh.open = [ref(4)];
+    await run();
+    store.upsertPr({ ...store.getPr(4)!, state: "tracked" }); // the round failed: no verdict
+    expect((await run()).triggered).toEqual([]);
+    expect(store.getPr(4)!.state).toBe("tracked");
+    gh.open = [ref(4, { head_sha: "new4" })];
+    expect((await run()).triggered).toEqual([4]);
+    expect(store.getPr(4)!.state).toBe("queued");
+  });
+
+  it("skips a head a round already ran at, whatever triggered it", async () => {
+    // MUTATION: drop the rounds half of headHandled — this fails.
+    seed(5, "tracked");
+    store.startRound(5, "first", ["pass-baseline"], 75, { head_sha: "sha5" });
+    gh.open = [ref(5)];
+    expect((await run()).triggered).toEqual([]);
+    expect(store.getPr(5)!.state).toBe("tracked");
+  });
+
+  it("leaves a pushed head to the recheck that claimed it: no second, full round", async () => {
+    // MUTATION: drop the hasRecheck skip in the trigger = "all" loop — this fails.
+    seed(9, "tracked", { head: "approved9" });
+    gh.open = [ref(9, { head_sha: "pushed9" })];
+    const report = await reconcileOnce({
+      cfg: all,
+      store,
+      adapter: gh,
+      hooks: recordingHooks().hooks,
+      onHeadPush: async (pr, head_sha) => {
+        store.claimRecheck(pr, recheckFingerprint({ trigger: "push" }, head_sha), {
+          head_sha,
+          trigger: "push",
+        });
+      },
+    });
+    expect(report.triggered).toEqual([]);
+    expect(store.getPr(9)!.state).toBe("tracked");
+  });
+
+  it("leaves a PR the label path or a running round already owns", async () => {
+    gh.open = [ref(6), ref(7)];
+    gh.labelTriggered = [item(6)];
+    seed(7, "reviewing");
+    await run();
+    expect(store.getPr(6)).toMatchObject({ state: "queued", trigger_provenance: "human" });
+    expect(store.getPr(7)!.state).toBe("reviewing");
+  });
+
+  it("records an adopted PR's missing label, so a label added later is a fresh request", async () => {
+    // MUTATION: drop the observeTriggerLevel loop in the trigger = "all" branch — this fails.
+    gh.open = [ref(10)];
+    await run();
+    expect(store.triggerLevel(10, "label")).toBe(false);
+  });
+
+  it('switching back to "label" withdraws a PR that "all" queued and nobody asked for', async () => {
+    // MUTATION: delete the withdrawal loop in the trigger !== "all" branch — this fails.
+    gh.open = [ref(11)];
+    await run();
+    expect(store.getPr(11)).toMatchObject({ state: "queued", trigger_provenance: "system" });
+    await run(cfg);
+    expect(store.getPr(11)).toMatchObject({
+      state: "tracked",
+      trigger_ts: null,
+      trigger_provenance: null,
+    });
+    expect(store.allPrs().filter((p) => p.state === "queued")).toEqual([]);
+  });
+
+  it('switching back to "label" keeps a PR that "all" queued and now carries the label', async () => {
+    // A paused PR's fresh label is not turned into a human trigger yet, so
+    // only the presence check keeps it queued.
+    // MUTATION: drop the grouped.has skip in the withdrawal loop — this fails.
+    gh.open = [ref(12), ref(14)];
+    await run();
+    store.pausePr(14, { issuer: "operator", expires_at: null }, "test");
+    gh.labelTriggered = [item(12), item(14)];
+    await run(cfg);
+    expect(store.getPr(12)!.state).toBe("queued");
+    expect(store.getPr(14)).toMatchObject({ state: "queued", trigger_provenance: "system" });
+  });
+
+  it('switching back to "label" keeps a queued human ask', async () => {
+    // MUTATION: drop the trigger_provenance !== "system" skip in the withdrawal loop — this fails.
+    gh.open = [ref(13)];
+    await run();
+    applyEvent(store, 13, { type: "trigger", source: "manual" }, {});
+    expect(store.getPr(13)!.trigger_provenance).toBe("human");
+    await run(cfg);
+    expect(store.getPr(13)!.state).toBe("queued");
+  });
+
+  it('label mode keeps system work "all" never queued at this head', async () => {
+    // MUTATION: drop the !store.autoTriggeredAt skip in the withdrawal loop — this fails.
+    seed(16, "tracked");
+    applyEvent(
+      store,
+      16,
+      { type: "trigger", source: "reconcile" },
+      {},
+      { reason: "ci-green:withheld-approval-retry" },
+    );
+    expect(store.getPr(16)).toMatchObject({ state: "queued", trigger_provenance: "system" });
+    gh.open = [ref(16)];
+    await run(cfg);
+    expect(store.getPr(16)!.state).toBe("queued");
+  });
+
+  it('switching back to "label" keeps a system requeue after a round settled at the adopted head', async () => {
+    // MUTATION: drop the lastVerdictHead skip in the withdrawal loop — this fails.
+    gh.open = [ref(15)];
+    await run();
+    store.logEvent("verdict_applied", 15, {
+      head_sha: store.getPr(15)!.head_sha,
+      verdict: "COMMENT",
+    });
+    store.upsertPr({ ...store.getPr(15)!, state: "tracked" });
+    applyEvent(
+      store,
+      15,
+      { type: "trigger", source: "reconcile" },
+      {},
+      { reason: "ci-green:withheld-approval-retry" },
+    );
+    await run(cfg);
+    expect(store.getPr(15)).toMatchObject({ state: "queued", trigger_provenance: "system" });
+  });
+
+  it("label mode (the default) is unchanged: an unlabelled PR is not adopted", async () => {
+    // MUTATION: make the branch run for trigger "label" — this fails.
+    expect(cfg.github.trigger).toBe("label");
+    gh.open = [ref(8)];
+    expect((await run(cfg)).triggered).toEqual([]);
+    expect(store.getPr(8)).toBeUndefined();
   });
 });

@@ -74,21 +74,22 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
 import {
-  aacrScoreTable,
   caseWarningsSection,
   checkMergeBase,
+  dropStaleMetrics,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   JUDGE_INPUT_FILES,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
-import { apiKeyEnv, authFingerprint, AuthExpiring, benchAuthMode, syncBenchAuth } from "./auth.js";
+import { apiKeyEnv, authFingerprint, benchAuthMode, syncBenchAuth } from "./auth.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import type { OcrShapedComment } from "./opencode.js";
 import { PI_DISABLED_BUILTINS } from "@quickchatai/pi-quickreview/src/pibuiltins.js";
 import { prTextFor } from "./prtext.js";
-import { datasetLine, formatToolCounts, kTokens, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, formatToolCounts, kTokens } from "./report.js";
 import { prepareTree } from "./runner.js";
 
 // ---- how pi-review is invoked --------------------------------------------------------
@@ -571,7 +572,11 @@ export function writePireviewResult(
 }
 
 export function readPireviewSummary(outDir: string, c: BenchCase): PireviewCaseSummary | null {
-  const p = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
+  return summaryIn(join(outDir, "cases", safeId(c.instance_id)));
+}
+
+function summaryIn(caseDir: string): PireviewCaseSummary | null {
+  const p = join(caseDir, "case-summary.json");
   if (!existsSync(p)) return null;
   const s = JSON.parse(readFileSync(p, "utf8")) as Partial<PireviewCaseSummary>;
   return s.arm === "pireview" ? (s as PireviewCaseSummary) : null;
@@ -639,7 +644,7 @@ export async function reviewCasePireview(
   const home = join(scratch, "home");
   const tmpDir = join(scratch, "tmp");
   const diffFile = join(scratch, "pr.diff");
-  const progressLog = join(caseDir, "pi-events.jsonl");
+  const progressLog = join(caseDir, PIREVIEW_FILE.events);
   mkdirSync(caseDir, { recursive: true });
   clearAttempt(caseDir);
   const startedAt = new Date().toISOString();
@@ -686,7 +691,7 @@ export async function reviewCasePireview(
     });
     const cmd = pireviewCommand({ bin: o.pireviewBin, timeoutMin: o.timeoutMin, argv });
     writeFileSync(
-      join(caseDir, "pireview-argv.json"),
+      join(caseDir, PIREVIEW_FILE.argv),
       JSON.stringify([cmd.bin, ...cmd.args], null, 2) + "\n",
     );
     log(
@@ -763,10 +768,10 @@ export async function reviewCasePireview(
   summary.duration_seconds = Math.round((Date.now() - started) / 1000);
   summary.comments = comments.length;
   summary.left_side = left.length;
-  writeFileSync(join(caseDir, "pireview-stdout.txt"), stdout);
-  writeFileSync(join(caseDir, "pireview-stderr.log"), stderr);
+  writeFileSync(join(caseDir, PIREVIEW_FILE.stdout), stdout);
+  writeFileSync(join(caseDir, PIREVIEW_FILE.stderr), stderr);
   if (pmeta)
-    writeFileSync(join(caseDir, "pireview-meta.json"), JSON.stringify(pmeta, null, 2) + "\n");
+    writeFileSync(join(caseDir, PIREVIEW_FILE.meta), JSON.stringify(pmeta, null, 2) + "\n");
   // Base-side findings: the defect judge reads LEFT rows from comments.json.
   writeFileSync(join(caseDir, "comments.json"), JSON.stringify(left, null, 2) + "\n");
   writePireviewResult(
@@ -796,13 +801,14 @@ export async function reviewCasePireview(
 
 /** The files one pi-review attempt writes into its case dir (besides the
  * judge inputs and a panel's per-reviewer logs). */
-const ATTEMPT_FILES = [
-  "pi-events.jsonl",
-  "pireview-meta.json",
-  "pireview-argv.json",
-  "pireview-stdout.txt",
-  "pireview-stderr.log",
-] as const;
+const PIREVIEW_FILE = {
+  events: "pi-events.jsonl",
+  meta: "pireview-meta.json",
+  argv: "pireview-argv.json",
+  stdout: "pireview-stdout.txt",
+  stderr: "pireview-stderr.log",
+} as const;
+const ATTEMPT_FILES = Object.values(PIREVIEW_FILE);
 
 /** A panel's per-reviewer progress logs in a case dir (pi-events.r<id>.jsonl). */
 function reviewerLogs(caseDir: string): string[] {
@@ -851,6 +857,53 @@ export function unprefetchedPireviewCase(
     }),
   );
   return summary;
+}
+
+/**
+ * The run dir's cases outside this selection that no summary shows this
+ * configuration reviewed (another fingerprint, an unreadable summary, or
+ * files with none): an eval over the whole set would score them, and the
+ * defect report price them, under the run.json about to be written. Each
+ * loses its summary, judge inputs, attempt files and result, the run's
+ * metrics going first. Returns their case-dir names.
+ */
+export function dropOutsideSelection(o: {
+  outDir: string;
+  cases: readonly BenchCase[];
+  fingerprint: PireviewFingerprint;
+  log: (line: string) => void;
+}): string[] {
+  const selected = new Set(o.cases.map((c) => safeId(c.instance_id)));
+  const casesDir = join(o.outDir, "cases");
+  const resultsDir = join(o.outDir, "results", "all");
+  const ids = new Set<string>();
+  if (existsSync(casesDir))
+    for (const d of readdirSync(casesDir, { withFileTypes: true }))
+      if (d.isDirectory() && readdirSync(join(casesDir, d.name)).length > 0) ids.add(d.name);
+  if (existsSync(resultsDir))
+    for (const f of readdirSync(resultsDir))
+      if (f.endsWith(".json") && !f.startsWith("metrics_")) ids.add(f.slice(0, -".json".length));
+  const want = JSON.stringify(o.fingerprint);
+  const foreign = [...ids].sort().filter((id) => {
+    if (selected.has(id)) return false;
+    try {
+      return JSON.stringify(summaryIn(join(casesDir, id))?.fingerprint ?? null) !== want;
+    } catch {
+      return true;
+    }
+  });
+  if (!foreign.length) return [];
+  dropStaleMetrics(resultsDir, o.log, "pireview", "the new reviews");
+  for (const id of foreign) {
+    o.log(
+      `pireview: ${id} is outside this selection and was not reviewed by this pi-review/model/flags — its result is dropped`,
+    );
+    const caseDir = join(casesDir, id);
+    rmSync(join(caseDir, "case-summary.json"), { force: true });
+    clearAttempt(caseDir);
+    rmSync(join(resultsDir, `${id}.json`), { force: true });
+  }
+  return foreign;
 }
 
 // ---- the whole run (cli `pireview-review`) -----------------------------------------
@@ -902,7 +955,9 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
   const previous = existsSync(runFile)
     ? (JSON.parse(readFileSync(runFile, "utf8")) as Record<string, unknown>)
     : null;
-  // run.json is about to carry THIS configuration (prepareArmCases).
+  // run.json is about to carry THIS configuration (dropOutsideSelection,
+  // prepareArmCases).
+  dropOutsideSelection({ outDir: r.outDir, cases: r.cases, fingerprint, log: r.log });
   const prep = prepareArmCases({
     outDir: r.outDir,
     cases: r.cases,
@@ -913,6 +968,12 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
     arm: "pireview",
     differs: "a different pi-review/model/flags",
   });
+  // A selected case with no summary now is reviewed by the loop or not at all:
+  // no earlier attempt's event stream, meta or output stays in its dir.
+  for (const c of r.cases) {
+    const caseDir = join(r.outDir, "cases", safeId(c.instance_id));
+    if (!existsSync(join(caseDir, "case-summary.json"))) clearAttempt(caseDir);
+  }
   const runRecord = {
     reviewer: "pireview",
     set: r.set.name,
@@ -940,18 +1001,21 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: PireviewCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readPireviewSummary(r.outDir, c);
-    // (a prior summary here carries this run's fingerprint — the others went above)
-    if (r.resume && prior && prior.status === "ok") {
-      r.log(`pireview: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
-    }
-    try {
-      // The child pi reads this refresh-disabled copy; re-taken before every case.
+  const { summaries, stopped } = await runArmCases<PireviewCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "pireview",
+    log: r.log,
+    readPrior: (c) => readPireviewSummary(r.outDir, c),
+    reuse: (c, prior) => {
+      if (!prTextRecovered(r, c, prior)) return true;
+      r.log(
+        `pireview: ${c.instance_id} was reviewed without the PR title/description, which prefetch now has — reviewed again`,
+      );
+      return false;
+    },
+    // The child pi reads this refresh-disabled copy; re-taken before every case.
+    syncAuth: () => {
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
@@ -961,24 +1025,12 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
       // …and pi-review's child gets pi's defaults, not the QuickReview sandbox's
       // global settings (bash-guard registered for OUR sessions).
       writeFileSync(join(r.agentDir, "settings.json"), JSON.stringify(piSettings, null, 2) + "\n");
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`pireview: STOPPED — ${err.message}`);
-      break;
-    }
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedPireviewCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCasePireview(c, meta, {
+    },
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedPireviewCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCasePireview(c, meta, {
         work: r.work,
         store: r.store,
         outDir: r.outDir,
@@ -994,8 +1046,7 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
         panel: r.panel ?? null,
         prText: r.prText === true,
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;
@@ -1004,6 +1055,21 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
   );
   if (stopped !== null) r.log(`pireview: run stopped early — ${stopped}`);
   return ok === r.cases.length ? 0 : 1;
+}
+
+/** With the PR-text switch on: a case reviewed without the PR text whose
+ * prefetched metadata now carries it. */
+function prTextRecovered(
+  r: Pick<PireviewReviewRun, "prText" | "readMeta">,
+  c: BenchCase,
+  prior: PireviewCaseSummary,
+): boolean {
+  if (r.prText !== true || prior.pr_text !== false) return false;
+  try {
+    return prTextFor(r.readMeta(c), true) !== null;
+  } catch {
+    return false;
+  }
 }
 
 // ---- the report ------------------------------------------------------------------------
@@ -1020,12 +1086,20 @@ export function renderPireviewReport(set: CaseSet, outDir: string, cases: BenchC
     ? readFileSync(judgeFile, "utf8").trim().split("\n")
     : ["not run"];
   const k = kTokens;
+  const summaries = cases.map((c) => ({ c, s: readPireviewSummary(outDir, c) }));
   L.push(`# AACR-Bench run — ${set.name} — pi-review`);
   L.push("");
   L.push(datasetLine(set, cases));
   L.push(
     `- Reviewer: @zephyrdeng/pi-review ${String(runRec["pireview_version"] ?? "?")} on pi ${String(runRec["pi_version"] ?? "?")} — ${typeof runRec["panel"] === "string" ? `panel \`${runRec["panel"]}\` (every cluster scored, confirmed and advisory)` : "single reviewer"}, mode \`code\`, its own prompts; the diff \`git diff <base>...<head>\` attached with \`@file\`, the tree checked out at head; findings from its \`PI_REVIEW_META_JSON\` line; timeout ${String((runRec["flags"] as Record<string, unknown> | undefined)?.["timeout_min"] ?? "?")} min (+60 s); ${runRec["pr_text"] === true ? "PR title/description in the target" : "no PR title/description"}`,
   );
+  if (runRec["pr_text"] === true) {
+    const without = summaries.filter(({ s }) => s?.pr_text === false);
+    if (without.length > 0)
+      L.push(
+        `- Reviewed WITHOUT the PR title/description (none prefetched): ${without.map(({ c }) => `\`${c.instance_id}\``).join(", ")}`,
+      );
+  }
   L.push(
     `- Model: \`${String(runRec["model"] ?? "?")}\`, thinking \`${String(runRec["thinking"] ?? "?")}\` — ${typeof runRec["endpoint"] === "string" ? runRec["endpoint"] : "endpoint not recorded"}`,
   );
@@ -1034,7 +1108,7 @@ export function renderPireviewReport(set: CaseSet, outDir: string, cases: BenchC
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader over the same comments)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");
@@ -1043,8 +1117,7 @@ export function renderPireviewReport(set: CaseSet, outDir: string, cases: BenchC
   );
   L.push("|---|---|---|---|---|---|---|---|---|---|---|");
   const reviewed: PireviewCaseSummary[] = [];
-  for (const c of cases) {
-    const s = readPireviewSummary(outDir, c);
+  for (const { c, s } of summaries) {
     if (!s) {
       L.push(`| ${c.instance_id} | ${c.language} | ${c.references} | not run | | | | | | | |`);
       continue;

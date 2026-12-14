@@ -188,6 +188,17 @@ describe("the triage tools", () => {
     );
   });
 
+  it("scan_promote's schema requires only the fingerprint; a first filing without an effort is refused", async () => {
+    const { defs, findings, sink } = belt();
+    const promote = defs.find((d) => d.name === "scan_promote")!;
+    expect((promote.parameters as { required?: string[] }).required).toEqual(["fingerprint"]);
+    findings.report([finding(FP("a"))], { run: "scan-1", sha: SHA, at: "t" });
+    expect(await call(defs, "scan_promote", { fingerprint: FP("a") })).toMatch(
+      /^Promote refused:\n✗ `effort` is required/,
+    );
+    expect(sink.filed).toHaveLength(0);
+  });
+
   it("scan_match closes the ticket of the promoted finding its answer fixed", async () => {
     const { defs, findings, sink, state } = belt();
     findings.report([finding(FP("a"))], { run: "scan-1", sha: SHA, at: "t1" });

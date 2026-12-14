@@ -3,11 +3,13 @@
 // result files, bounded housekeeping.
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -145,14 +147,12 @@ describe("parseTuiAction — valid requests, every verb", () => {
     });
   });
 
-  it("msg_session — the msg.ts session-name rule, less the retired overseer", () => {
-    for (const session of ["pr-5312", "main"]) {
-      expect(ok({ verb: "msg_session", params: { session, text: "hi" } })).toEqual({
-        verb: "msg_session",
-        session,
-        text: "hi",
-      });
-    }
+  it("msg_session — a PR's session, the one kind that reads a message", () => {
+    expect(ok({ verb: "msg_session", params: { session: "pr-5312", text: "hi" } })).toEqual({
+      verb: "msg_session",
+      session: "pr-5312",
+      text: "hi",
+    });
   });
 
   it("deploy_tab", () => {
@@ -166,14 +166,14 @@ describe("parseTuiAction — valid requests, every verb", () => {
 
   it("text at exactly the cap passes; trimming applies before the length check", () => {
     const text = "x".repeat(ACTION_TEXT_MAX);
-    expect(ok({ verb: "msg_session", params: { session: "main", text } })).toEqual({
+    expect(ok({ verb: "msg_session", params: { session: "pr-7", text } })).toEqual({
       verb: "msg_session",
-      session: "main",
+      session: "pr-7",
       text,
     });
-    expect(ok({ verb: "msg_session", params: { session: "main", text: `  hi  ` } })).toEqual({
+    expect(ok({ verb: "msg_session", params: { session: "pr-7", text: `  hi  ` } })).toEqual({
       verb: "msg_session",
-      session: "main",
+      session: "pr-7",
       text: "hi",
     });
   });
@@ -241,6 +241,15 @@ describe("parseTuiAction — refusals, never a throw", () => {
     expect(err({ verb: "memory_filter", params: { tag: "  " } })).toContain("tag");
   });
 
+  // `main` is the daemon container's empty shell: no pi, no inject bridge,
+  // nothing that would ever read the words. MUTATION: accept "main" in
+  // isValidSessionName again — this fails.
+  it("msg_session refuses main: no session there reads a message", () => {
+    expect(err({ verb: "msg_session", params: { session: "main", text: "hi" } })).toBe(
+      "msg_session session must be pr-<n>: a PR's session is the only one that reads a message",
+    );
+  });
+
   it("msg_session enforces the isValidSessionName rule", () => {
     for (const session of [
       "pr-x",
@@ -259,9 +268,9 @@ describe("parseTuiAction — refusals, never a throw", () => {
 
   it("text caps at 2000 chars, empty/whitespace refused", () => {
     const over = "x".repeat(ACTION_TEXT_MAX + 1);
-    expect(err({ verb: "msg_session", params: { session: "main", text: over } })).toContain("2000");
-    expect(err({ verb: "msg_session", params: { session: "main", text: "" } })).toContain("2000");
-    expect(err({ verb: "msg_session", params: { session: "main", text: "   " } })).toContain(
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: over } })).toContain("2000");
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: "" } })).toContain("2000");
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: "   " } })).toContain(
       "2000",
     );
   });
@@ -457,13 +466,13 @@ describe("msg_session — the result waits for delivery", () => {
       );
       writeFileSync(
         join(dir, "2026-10-07T10-00-01-ok.json"),
-        JSON.stringify({ verb: "msg_session", params: { session: "main", text: "look" } }),
+        JSON.stringify({ verb: "msg_session", params: { session: "pr-8", text: "look" } }),
       );
       const { driver } = mockDriver({
         msgSession: (session) =>
           session === "pr-7"
             ? Promise.reject(new Error("✖ msg pr-7 undelivered (write failed)"))
-            : Promise.resolve("✓ msg main delivered"),
+            : Promise.resolve("✓ message #8 delivered"),
       });
       const [msg, ov] = await processTuiActions(dir, driver);
       expect(msg).toMatchObject({ ok: false, message: expect.stringContaining("undelivered") });
@@ -552,6 +561,9 @@ describe("processTuiActions — the sweep", () => {
   it("malformed/unknown requests produce a refused result and never touch the driver", async () => {
     mkDir();
     drop("2026-08-20T12-00-00Z-bad1.json", "not json {{");
+    // Past the partial-write grace: a writer that left this is done with it.
+    const past = (Date.now() - 60_000) / 1000;
+    utimesSync(join(dir, "2026-08-20T12-00-00Z-bad1.json"), past, past);
     drop("2026-08-20T12-00-00Z-bad2.json", { verb: "reboot_vm", params: {} });
     drop("2026-08-20T12-00-00Z-bad3.json", {
       verb: "msg_session",
@@ -571,6 +583,102 @@ describe("processTuiActions — the sweep", () => {
       expect(res.ok).toBe(false);
       expect(existsSync(join(dir, ".done", r.file))).toBe(true);
     }
+  });
+
+  // The companion's writer may still be mid-write when the sweep lists the
+  // file. MUTATION: refuse an unparseable request whatever its age — red (the
+  // half-written request is archived and refused, and the finished one never
+  // runs).
+  it("a request still being written is left for the next sweep, not refused", async () => {
+    mkDir();
+    const name = "2026-08-20T12-00-00Z-partial.json";
+    drop(name, '{"verb":"select_pr","par');
+    const { calls, driver } = mockDriver();
+    expect(await processTuiActions(dir, driver)).toEqual([]);
+    expect(existsSync(join(dir, name))).toBe(true);
+    expect(existsSync(join(dir, `${name.replace(/\.json$/, "")}.result.json`))).toBe(false);
+    drop(name, { verb: "select_pr", params: { pr: 7 } }); // the writer finishes
+    const [r] = await processTuiActions(dir, driver);
+    expect(r).toMatchObject({ ok: true, file: name });
+    expect(calls).toEqual([["selectPr", 7]]);
+  });
+
+  // The companion writes this queue, so any name in it may be a symlink it
+  // planted, and the TUI resolves that link on the host, outside every mount
+  // the companion has.
+  describe("a link planted in the queue is never followed", () => {
+    let outside: string;
+    afterEach(() => {
+      if (outside) rmSync(outside, { recursive: true, force: true });
+    });
+    const mkOutside = (): string => {
+      outside = mkdtempSync(join(tmpdir(), "tui-actions-host-"));
+      return outside;
+    };
+
+    // MUTATION: write the result with writeFileSync straight to its path —
+    // red (the host file the link names is overwritten).
+    it("a result replaces a link at its name rather than writing through it", async () => {
+      mkDir();
+      const victim = join(mkOutside(), "victim.txt");
+      writeFileSync(victim, "host data");
+      const name = "2026-08-20T12-00-00Z-l.json";
+      const result = join(dir, "2026-08-20T12-00-00Z-l.result.json");
+      drop(name, { verb: "select_pr", params: { pr: 7 } });
+      symlinkSync(victim, result);
+      const [r] = await processTuiActions(dir, mockDriver().driver);
+      expect(r).toMatchObject({ ok: true, file: name });
+      expect(readFileSync(victim, "utf8")).toBe("host data");
+      expect(lstatSync(result).isFile()).toBe(true);
+      expect(JSON.parse(readFileSync(result, "utf8"))).toMatchObject({ ok: true, file: name });
+    });
+
+    // MUTATION: check `.done/` with existsSync instead of lstat — red (the
+    // host directory it names is pruned to 200 and the request moved into it).
+    it("a .done/ that is a link is neither archived into nor pruned", async () => {
+      mkDir();
+      mkOutside();
+      for (let i = 0; i < 205; i++)
+        writeFileSync(join(outside, `2026-01-01-${String(i).padStart(4, "0")}.txt`), "x");
+      symlinkSync(outside, join(dir, ".done"));
+      const { calls, driver } = mockDriver();
+      expect(await processTuiActions(dir, driver)).toEqual([]); // housekeeping alone
+      expect(readdirSync(outside)).toHaveLength(205);
+      const name = "2026-08-20T12-00-00Z-d.json";
+      drop(name, { verb: "switch_tab", params: { tab: "board" } });
+      expect(await processTuiActions(dir, driver)).toEqual([]);
+      // No archive, so no execute: the request stays where the companion put it.
+      expect(calls).toEqual([]);
+      expect(existsSync(join(dir, name))).toBe(true);
+      expect(readdirSync(outside)).toHaveLength(205);
+    });
+
+    // MUTATION: check the queue with existsSync instead of lstat — red (the
+    // host directory's .json file is moved into a .done/ there).
+    it("a queue that is itself a link is not swept", async () => {
+      mkDir();
+      mkOutside();
+      writeFileSync(join(outside, "settings.json"), JSON.stringify({ theme: "dark" }));
+      const link = join(dir, "tui-actions");
+      symlinkSync(outside, link);
+      expect(await processTuiActions(link, mockDriver().driver)).toEqual([]);
+      expect(readdirSync(outside)).toEqual(["settings.json"]);
+    });
+
+    // MUTATION: read the request with readFileSync on its path — red (the
+    // host file's `verb` is echoed into the companion's result file).
+    it("a request that is a link is refused unread", async () => {
+      mkDir();
+      const secret = join(mkOutside(), "creds.json");
+      writeFileSync(secret, JSON.stringify({ verb: "host-secret-value" }));
+      const name = "2026-08-20T12-00-00Z-s.json";
+      symlinkSync(secret, join(dir, name));
+      const [r] = await processTuiActions(dir, mockDriver().driver);
+      expect(r).toEqual({ file: name, ok: false, message: "refused: not a regular file" });
+      const result = readFileSync(join(dir, "2026-08-20T12-00-00Z-s.result.json"), "utf8");
+      expect(result).not.toContain("host-secret-value");
+      expect(readFileSync(secret, "utf8")).toContain("host-secret-value");
+    });
   });
 
   it("processes files in name (iso-ts) order and skips existing .result.json files", async () => {
@@ -648,6 +756,7 @@ const TIER_SAMPLES: Record<string, Record<string, unknown>> = {
   drain: { command: "drain", on: true },
   "retry-thread-decision": { command: "retry-thread-decision", comment_id: 3000000303 },
   "eod-curation-receipt": { command: "eod-curation-receipt", day: "2026-10-07", decisions: [] },
+  "eod-digest": { command: "eod-digest", day: "2026-10-07", text: "# Review sandbox — 2026-10-07" },
   steer: { command: "steer", pr: 5049, text: "look at the lock order" },
   "follow-up": { command: "follow-up", pr: 5049, text: "then the migration" },
   "abort-round": { command: "abort-round", pr: 5049 },

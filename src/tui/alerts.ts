@@ -15,6 +15,7 @@
 //   (notice → alert) of a folded cause may break the cooldown exactly once a
 //   day. Spend is never an alert — that exclusion lives in the prompt.
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -30,6 +31,7 @@ import {
   credentialRefusedText,
 } from "@quickchatai/pi-quickreview/src/authwatch.js";
 import { zoneDateString } from "../eod.js";
+import { writePrivateAtomic } from "./ghread.js";
 import {
   parseRouteRecord,
   routeChangeText,
@@ -37,7 +39,14 @@ import {
   type RouteRecord,
 } from "../ipc/routereport.js";
 import { curationNeedsAttention } from "../learner/status.js";
-import { memoryStatusLine, type MemoryStatus } from "../memory/health.js";
+import type { InboxItem } from "../companioninbox.js";
+import {
+  MEMORY_WAKE,
+  memoryStatusLine,
+  refusedCredentialEffects,
+  refusedCredentials,
+  type MemoryStatus,
+} from "../memory/health.js";
 import type { StatusSnapshot } from "../state.js";
 import { DEFAULT_BREAKER_LIMITS } from "../workerbreaker.js";
 
@@ -113,12 +122,24 @@ export interface CauseMemory {
   day: string;
   lastAt: number;
   lastTier: AlertTier;
+  /** Repeats folded in the current cooldown window — the status line's
+   * counter; it restarts when the cause routes again. */
   folds: number;
   /** The one escalation bypass this cause gets today. */
   bypassed: boolean;
   /** Times this cause was ROUTED (not folded) today — the badge's count.
    * Optional: a state file written before it existed still loads. */
   routed?: number;
+  /** Times this cause was FOLDED today, across every window — the badge's
+   * fold count. Optional: a state file written before it existed counts its
+   * window's `folds`. */
+  folded?: number;
+}
+
+/** Decisions a cause has taken today: each one routes or folds it once, so
+ * of two copies of the same cause's day, the larger count is the later one. */
+function decisionsToday(m: CauseMemory): number {
+  return (m.routed ?? 1) + (m.folded ?? m.folds);
 }
 
 /** The whole "already told you" memory, as it survives a TUI restart. */
@@ -155,9 +176,7 @@ export function filePolicyStore(path: string): PolicyStore {
     save: (state) => {
       try {
         mkdirSync(dirname(path), { recursive: true });
-        const tmp = `${path}.tmp`;
-        writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-        renameSync(tmp, path);
+        writePrivateAtomic(path, `${JSON.stringify(state, null, 2)}\n`);
       } catch {
         /* the cooldown is a courtesy, not a correctness property */
       }
@@ -207,23 +226,40 @@ export class AlertPolicy {
     this.store?.save({ day: today, causes: Object.fromEntries(this.memory) });
   }
 
+  /** Take in what the store holds for `today` before a decision: a second TUI
+   * on the same state file routes and folds too, and deciding from this one's
+   * memory alone would route a cause the other just routed, then save over
+   * the other's causes. Per cause, the copy with more of the day's decisions
+   * wins. */
+  private takeInStore(today: string): void {
+    const loaded = this.store?.load();
+    if (!loaded || loaded.day !== today) return;
+    for (const [cause, theirs] of Object.entries(loaded.causes)) {
+      if (theirs?.day !== today) continue;
+      const mine = this.memory.get(cause);
+      if (!mine || mine.day !== today || decisionsToday(theirs) > decisionsToday(mine))
+        this.memory.set(cause, theirs);
+    }
+  }
+
   /** The operations day it is now — the day every count here belongs to. */
   today(): string {
     return this.dayKey(this.now());
   }
 
-  /** Folded repeats for a cause today (0 when it is fresh, or last folded on
-   * an earlier day). */
+  /** Folded repeats for a cause in its current cooldown window today (0 when
+   * it is fresh, or last folded on an earlier day). */
   folds(cause: string): number {
     const m = this.memory.get(cause);
     return m && m.day === this.today() ? m.folds : 0;
   }
 
-  /** Total folded repeats across all causes today — the status-line counter. */
+  /** Total folded repeats across all causes today, every cooldown window
+   * included — the badge's fold counter. */
   totalFolds(): number {
     const today = this.dayKey(this.now());
     let total = 0;
-    for (const m of this.memory.values()) if (m.day === today) total += m.folds;
+    for (const m of this.memory.values()) if (m.day === today) total += m.folded ?? m.folds;
     return total;
   }
 
@@ -239,6 +275,7 @@ export class AlertPolicy {
   decide(alert: AlertRecord): AlertDecision {
     const now = this.now();
     const today = this.dayKey(now);
+    this.takeInStore(today);
     const prev = this.memory.get(alert.cause);
     this.reapStaleDays(today);
     if (!prev || prev.day !== today) {
@@ -250,11 +287,13 @@ export class AlertPolicy {
         folds: 0,
         bypassed: false,
         routed: 1,
+        folded: 0,
       });
       this.persist(today);
       return { action: "route", bypass: false };
     }
-    // A cause routed again: its folds restart, its routed count grows.
+    // A cause routed again: its window's folds restart, its routed count
+    // grows, and the day's folds stay counted.
     const routeAgain = (bypass: boolean): AlertDecision => {
       this.memory.set(alert.cause, {
         ...prev,
@@ -263,6 +302,7 @@ export class AlertPolicy {
         folds: 0,
         bypassed: prev.bypassed || bypass,
         routed: (prev.routed ?? 1) + 1,
+        folded: prev.folded ?? prev.folds,
       });
       this.persist(today);
       return { action: "route", bypass };
@@ -273,7 +313,12 @@ export class AlertPolicy {
     if (prev.lastTier === "notice" && alert.tier === "alert" && !prev.bypassed)
       return routeAgain(true);
     const folds = prev.folds + 1;
-    this.memory.set(alert.cause, { ...prev, folds, lastTier: alert.tier });
+    this.memory.set(alert.cause, {
+      ...prev,
+      folds,
+      folded: (prev.folded ?? prev.folds) + 1,
+      lastTier: alert.tier,
+    });
     this.persist(today);
     return { action: "fold", count: folds };
   }
@@ -468,15 +513,43 @@ export class AlertConsumer {
 }
 
 /** Publish `record` as `<alertsDir>/<name>` so a consumer never sees a partial
- * file: written under a dot-name (`pending()` skips those), then renamed. */
+ * file: written under a dot-name (`pending()` skips those), then renamed. The
+ * staging name is private to this call, so two TUIs publishing one name never
+ * share a staging file. */
 function publishAlert(alertsDir: string, name: string, record: unknown): void {
   mkdirSync(alertsDir, { recursive: true });
-  const tmp = join(alertsDir, `.${name}.tmp`);
+  const tmp = join(alertsDir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   writeFileSync(tmp, JSON.stringify(record));
   renameSync(tmp, join(alertsDir, name));
 }
 
+/** `publishAlert` unless `name` is already there — pending in the alerts dir,
+ * or archived by the consumer into `.done/`. For a name derived from the
+ * incident, that is "already said", across TUI restarts and across TUIs on
+ * one alerts dir. False when it was already there. */
+function publishAlertOnce(alertsDir: string, name: string, record: unknown): boolean {
+  if (existsSync(join(alertsDir, name)) || existsSync(join(alertsDir, ".done", name))) return false;
+  publishAlert(alertsDir, name, record);
+  return true;
+}
+
+/** An instant from a snapshot as a file-name stamp: ISO punctuation, and
+ * anything else that is not a letter or digit, becomes `-`. */
+function nameStamp(iso: string): string {
+  return iso.replace(/[^0-9A-Za-z-]/g, "-");
+}
+
+/** The one alert file name every bridge uses: `<stamp>-<cause>[-<pr>].json`,
+ * the stamp being the moment (an ISO instant) the file speaks for. */
+function alertFileName(iso: string, cause: string, pr: number | null = null): string {
+  return `${nameStamp(iso)}-${cause}${pr === null ? "" : `-${pr}`}.json`;
+}
+
 // ---- a model credential the daemon saw refused → the same alert pipeline ----
+
+/** The cause a refused model credential is filed under — by the bridge below,
+ * and by the inbox's copy of the same incident (`bridgedAnomalyCause`). */
+const PI_AUTH_CAUSE = "pi-auth-expired";
 
 export interface PiAuthAlertMemory {
   /** `last_at` of the snapshot flag the last written file covered. */
@@ -501,10 +574,10 @@ export function maybeWritePiAuthAlert(
   if (mem.lastWritten === flag.last_at) return undefined;
   // Stale flags (e.g. a TUI opening hours later) are history, not an alert.
   if (now().getTime() - new Date(flag.last_at).getTime() > AUTH_FLAG_FRESH_MS) return undefined;
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-pi-auth-expired.json`;
+  const name = alertFileName(now().toISOString(), PI_AUTH_CAUSE);
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: "pi-auth-expired",
+    cause: PI_AUTH_CAUSE,
     pr: null,
     title: "model credential refused",
     // The anomaly's own sentence; a flag that names no provider guesses none.
@@ -516,6 +589,10 @@ export function maybeWritePiAuthAlert(
 }
 
 // ---- reviewer memory unusable → the same alert pipeline ---------------------
+
+/** The causes a memory outage is filed under, likewise. */
+const MEMORY_AUTH_CAUSE = "memory-auth-failed";
+const MEMORY_DOWN_CAUSE = "memory-down";
 
 export interface MemoryAlertMemory {
   /** `<state>@<since>` of the transition the last written file covered. */
@@ -550,13 +627,22 @@ export function maybeWriteMemoryAlert(
   const key = `${memory.state}@${memory.since}`;
   if (mem.lastWritten === key) return undefined;
   const auth = memory.state === "auth_failed";
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-memory-${auth ? "auth-failed" : "down"}.json`;
+  const cause = auth ? MEMORY_AUTH_CAUSE : MEMORY_DOWN_CAUSE;
+  const name = alertFileName(now().toISOString(), cause);
+  // A refused credential costs what that credential is used for (the wake's
+  // own words); a block that names none cannot say what is lost.
+  const effects = auth ? refusedCredentialEffects(refusedCredentials(memory.credentials)) : [];
+  const cost = !auth
+    ? "rounds run memory-less and nothing is learned until it is fixed"
+    : effects.length > 0
+      ? `${effects.join("; and ")}, until it is fixed`
+      : "the block names no refused credential, so what is lost is unknown";
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: auth ? "memory-auth-failed" : "memory-down",
+    cause,
     pr: null,
     title: auth ? "reviewer memory: a key is refused" : "reviewer memory: down",
-    body: `${memoryStatusLine(memory, now())} — rounds run memory-less and nothing is learned until it is fixed (the TUI board shows it; qcr status has the detail).`,
+    body: `${memoryStatusLine(memory, now())} — ${cost} (the TUI board shows it; qcr status has the detail).`,
     ts: now().toISOString(),
   });
   mem.lastWritten = key;
@@ -564,6 +650,10 @@ export function maybeWriteMemoryAlert(
 }
 
 // ---- the day's curation did not reach memory → the same pipeline ----------
+
+/** The causes a curation failure is filed under, likewise. */
+const CURATION_MISSING_CAUSE = "eod-curation-missing";
+const LESSONS_NOT_PERSISTED_CAUSE = "eod-lessons-not-persisted";
 
 export interface CurationAlertMemory {
   /** `<state>@<day>` the last written file covered. */
@@ -576,7 +666,8 @@ export interface CurationAlertMemory {
  * receipt) or `not_persisted` (a lesson refused or not found) — badge,
  * notify-send and cooldown from the existing consumer, exactly like the memory
  * alert, so a curation that persisted nothing reaches a person. Fresh
- * snapshots only; a day that recovers re-arms it.
+ * snapshots only; a day that recovers re-arms it, and an unread block (null)
+ * or none at all is unknown — it neither alerts nor re-arms.
  */
 export function maybeWriteCurationAlert(
   alertsDir: string,
@@ -587,17 +678,19 @@ export function maybeWriteCurationAlert(
 ): string | undefined {
   if (!fresh || !memory) return undefined;
   const c = memory.curation;
-  if (!curationNeedsAttention(c) || !c) {
+  if (!c) return undefined;
+  if (!curationNeedsAttention(c)) {
     mem.lastWritten = "";
     return undefined;
   }
   const key = `${c.state}@${c.day ?? "?"}`;
   if (mem.lastWritten === key) return undefined;
   const missing = c.state === "missing";
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-eod-${missing ? "curation-missing" : "lessons-not-persisted"}.json`;
+  const cause = missing ? CURATION_MISSING_CAUSE : LESSONS_NOT_PERSISTED_CAUSE;
+  const name = alertFileName(now().toISOString(), cause);
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: missing ? "eod-curation-missing" : "eod-lessons-not-persisted",
+    cause,
     pr: null,
     title: missing
       ? `EOD curation missing for ${c.day ?? "?"}`
@@ -613,6 +706,11 @@ export function maybeWriteCurationAlert(
 
 // ---- a PR parked by the worker crash-loop breaker → the same alert pipeline ----
 
+/** The cause a worker park is filed under, likewise. */
+const WORKER_PARK_CAUSE = "worker-crash-loop";
+/** The cause a worker-failures drain is filed under, likewise. */
+const WORKER_DRAIN_CAUSE = "worker-failures-drain";
+
 export interface WorkerCrashAlertMemory {
   /** `<pr>@<parked_at>` of every park a file was already written for. */
   written: Set<string>;
@@ -621,8 +719,11 @@ export interface WorkerCrashAlertMemory {
 /**
  * Bridge from status.json (`prs[].worker_crash.parked_at`, and `draining_reason`
  * `worker_failures`) into the alert pipeline: ONE alert-tier file per park, and
- * one per breaker drain, keyed by when they began so a TUI that opens later does
- * not repeat what a running one already said. Fresh snapshots only.
+ * one per breaker drain. The file is named for when the park or drain began, and
+ * a name already in the alerts dir or its `.done/` is not written again, so a
+ * TUI that opens later, or a second TUI on the same alerts dir, does not repeat
+ * what was already said. A drain that reports no start is named by the clock
+ * and remembered by this process only. Fresh snapshots only.
  */
 export function maybeWriteWorkerCrashAlerts(
   alertsDir: string,
@@ -640,49 +741,52 @@ export function maybeWriteWorkerCrashAlerts(
   const names: string[] = [];
   const write = (
     key: string,
+    began: string | undefined,
     cause: string,
     pr: number | null,
     title: string,
     body: string,
   ): void => {
     if (mem.written.has(key)) return;
-    const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}${pr === null ? "" : `-${pr}`}.json`;
-    publishAlert(alertsDir, name, {
-      tier: "alert",
-      cause,
-      pr,
-      title,
-      body,
-      ts: now().toISOString(),
-    });
+    const name = alertFileName(began ?? now().toISOString(), cause, pr);
+    const record = { tier: "alert", cause, pr, title, body, ts: now().toISOString() };
+    const published = publishAlertOnce(alertsDir, name, record);
     mem.written.add(key);
-    names.push(name);
+    if (published) names.push(name);
   };
   for (const pr of snapshot.prs) {
     const crash = pr.worker_crash;
     if (!crash?.parked_at) continue;
     write(
       `${pr.number}@${crash.parked_at}`,
-      "worker-crash-loop",
+      crash.parked_at,
+      WORKER_PARK_CAUSE,
       pr.number,
       `PR #${pr.number} parked: its workers keep failing`,
       `${crash.failures} consecutive worker failures; no worker starts for it until rerun-round or restart-session. Last error: ${crash.last_error ?? "unknown"}`,
     );
   }
-  if (snapshot.draining && snapshot.draining_reason === "worker_failures")
+  if (snapshot.draining && snapshot.draining_reason === "worker_failures") {
+    const lim = DEFAULT_BREAKER_LIMITS;
+    const drainTrip = `Workers failed on ${lim.drainAfterPrs} PRs within ${lim.windowMs / 60_000} minutes with no success,`;
     write(
       `drain@${snapshot.draining_since ?? ""}`,
-      "worker-failures-drain",
+      snapshot.draining_since || undefined,
+      WORKER_DRAIN_CAUSE,
       null,
       "workers failing on several PRs: the bot is draining",
       snapshot.draining_until
-        ? `Workers failed on three PRs within 15 minutes with no success, so the bot drains: no round, answer or debug worker starts. It lifts itself at ${snapshot.draining_until} and the queue retries; if workers fail again it drains again, each time waiting twice as long (up to ${DEFAULT_BREAKER_LIMITS.healMaxMs / 3_600_000} h). Run drain off to retry now.`
-        : "Workers failed on three PRs within 15 minutes with no success, so the bot drains: no round, answer or debug worker starts. Fix the cause, then run drain off.",
+        ? `${drainTrip} so the bot drains: no round, answer or debug worker starts. It lifts itself at ${snapshot.draining_until} and the queue retries; if workers fail again it drains again, each time waiting twice as long (up to ${DEFAULT_BREAKER_LIMITS.healMaxMs / 3_600_000} h). Run drain off to retry now.`
+        : `${drainTrip} so the bot drains: no round, answer or debug worker starts. Fix the cause, then run drain off.`,
     );
+  }
   return names;
 }
 
 // ---- reviews run on another model or credential → the same alert pipeline ----
+
+/** The cause a route change is filed under, likewise. */
+const MODEL_ROUTE_CAUSE = "model-route-changed";
 
 export interface ModelRouteAlertMemory {
   /** The route the last fresh snapshot carried; undefined until one did. */
@@ -717,10 +821,10 @@ export function maybeWriteModelRouteAlert(
     mem.last = route;
     return undefined;
   }
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-model-route-changed.json`;
+  const name = alertFileName(now().toISOString(), MODEL_ROUTE_CAUSE);
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: "model-route-changed",
+    cause: MODEL_ROUTE_CAUSE,
     pr: null,
     title: "reviews now run on another model or credential",
     body: routeChangeText(prev, route),
@@ -730,4 +834,52 @@ export function maybeWriteModelRouteAlert(
   // change to the next poll.
   mem.last = route;
   return name;
+}
+
+// ---- the inbox's copy of an incident a bridge above also reports ----------
+
+/**
+ * Anomaly kind → the cause the status.json bridge above files the same
+ * incident under. The daemon raises the anomaly into the companion inbox the
+ * TUI pulls AND carries the fact in status.json, so both copies land in the
+ * alerts dir; under one cause the later copy folds into the cooldown instead
+ * of notifying again. The PR tells a worker park (one PR) from the drain (none).
+ */
+const BRIDGED_CAUSES: ReadonlyMap<string, (pr: number | null) => string> = new Map<
+  string,
+  (pr: number | null) => string
+>([
+  ["pi_auth_expired", () => PI_AUTH_CAUSE],
+  [MEMORY_WAKE.auth, () => MEMORY_AUTH_CAUSE],
+  [MEMORY_WAKE.down, () => MEMORY_DOWN_CAUSE],
+  ["eod_curation_missing", () => CURATION_MISSING_CAUSE],
+  ["eod_lessons_not_persisted", () => LESSONS_NOT_PERSISTED_CAUSE],
+  ["worker_crash_loop", (pr) => (pr === null ? WORKER_DRAIN_CAUSE : WORKER_PARK_CAUSE)],
+  ["model_route_changed", () => MODEL_ROUTE_CAUSE],
+]);
+
+/** An older daemon's item names no anomaly: its generic wake text opens
+ * `ANOMALY (<kind>)`, then ` — PR #<n>` for a PR's. Legacy input, accepted
+ * for as long as such a daemon may run. */
+const LEGACY_ANOMALY_HEADER = /^ANOMALY \(([a-z_]+)\)(?: — PR #(\d+))?/;
+
+/**
+ * The cause an inbox item's alert is filed under when a bridge above reports
+ * the same incident, from the anomaly the item names; an item that names none
+ * (an older daemon's) is read by its `ANOMALY (<kind>)` header line. Undefined
+ * for anything else: that item keeps its own cause.
+ */
+export function bridgedAnomalyCause(
+  item: Pick<InboxItem, "class" | "text" | "anomaly">,
+): string | undefined {
+  if (item.anomaly) return BRIDGED_CAUSES.get(item.anomaly.kind)?.(item.anomaly.pr);
+  if (item.class !== "anomaly") return undefined;
+  const header =
+    item.text
+      .split("\n")
+      .find((l) => l.trim() !== "")
+      ?.trim() ?? "";
+  const m = LEGACY_ANOMALY_HEADER.exec(header);
+  if (!m?.[1]) return undefined;
+  return BRIDGED_CAUSES.get(m[1])?.(m[2] === undefined ? null : Number(m[2]));
 }

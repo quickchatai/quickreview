@@ -5,7 +5,7 @@
 // "exists but cannot be read", which its callers turn into a reported,
 // write-refusing problem.
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
@@ -44,7 +44,28 @@ export function inRoot(back: string): boolean {
   return back !== "" && back !== ".." && !back.startsWith(`..${sep}`) && !isAbsolute(back);
 }
 
-function inside(root: string, rel: string): string | null {
+/** The one text-read admission: a regular file, within the size cap, not a
+ * binary. Both the checkout reader and the scan tree read through it; a
+ * refusal says why ("unreadable" for anything that is not a file or throws). */
+export function admitText(
+  full: string,
+  rel: string,
+): { text: string } | { why: "too-big" | "binary" | "unreadable" } {
+  try {
+    const st = statSync(full);
+    if (!st.isFile()) return { why: "unreadable" };
+    if (st.size > MAX_READ_BYTES) return { why: "too-big" };
+    const buf = readFileSync(full);
+    if (isBinaryContent(buf, rel)) return { why: "binary" };
+    return { text: buf.toString("utf8") };
+  } catch {
+    return { why: "unreadable" };
+  }
+}
+
+/** Where `rel` lands under `root`, or null for a path that leaves it (absolute
+ * or climbing out). The one root-confined resolution the scan's readers share. */
+export function inside(root: string, rel: string): string | null {
   if (isAbsolute(rel)) return null;
   const full = normalize(join(root, rel));
   return inRoot(relative(root, full)) ? full : null;
@@ -129,11 +150,8 @@ export function checkoutReader(root: string): RepoReader {
       // file outside the checkout is not the checkout's content.
       const top = resolvedRoot();
       if (top === null || !inRoot(relative(top, realpathSync(full)))) return null;
-      const st = statSync(full);
-      if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
-      const buf = readFileSync(full);
-      if (isBinaryContent(buf, rel)) return null; // binary — one stray NUL is not
-      return buf.toString("utf8");
+      const got = admitText(full, rel);
+      return "text" in got ? got.text : null;
     } catch {
       return null;
     }
@@ -152,6 +170,37 @@ export function checkoutReader(root: string): RepoReader {
       return textLineCount(text);
     },
     head: () => git(["rev-parse", "HEAD"])?.trim() || null,
+    matchesHead: (paths) => {
+      if (paths.length === 0) return true;
+      // The blob ids at HEAD from `ls-tree` (objects only: no index, so no
+      // fsmonitor, and no filter runs), against the checkout's raw bytes
+      // hashed the way git names a blob.
+      const listed = git(["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...paths]);
+      if (listed === null) return null;
+      const blobs = new Map<string, string>();
+      for (const rec of listed.split("\0")) {
+        const m = /^(\d+) blob ([0-9a-f]+)\t([^]*)$/.exec(rec);
+        if (m && m[1] !== "120000") blobs.set(m[3]!, m[2]!);
+      }
+      for (const rel of paths) {
+        const id = blobs.get(rel);
+        const full = inside(root, rel);
+        if (id === undefined || full === null) return false;
+        let bytes: Buffer;
+        try {
+          if (!lstatSync(full).isFile()) return false;
+          bytes = readFileSync(full);
+        } catch {
+          return false;
+        }
+        const named = createHash(id.length === 64 ? "sha256" : "sha1")
+          .update(`blob ${bytes.length}\0`)
+          .update(bytes)
+          .digest("hex");
+        if (named !== id) return false;
+      }
+      return true;
+    },
     changeCounts: () => {
       // Six months, bounded twice over: a busy repo's whole history is not
       // what "most-changed" means, and the listing must stay cheap.
@@ -191,10 +240,31 @@ export function configHomeFs(root: string): StateFs {
   return homeFs(root, "config home");
 }
 
+/** `p` with every symlink along its existing part resolved; the part that
+ * does not exist yet is appended as written. */
+function realish(p: string): string {
+  const tail: string[] = [];
+  let cur = p;
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail.reverse());
+    } catch {
+      const up = dirname(cur);
+      if (up === cur) return p;
+      tail.push(cur.slice(up.length).replace(/^[\\/]+/, ""));
+      cur = up;
+    }
+  }
+}
+
 function homeFs(root: string, what: string): StateFs {
   const resolve = (rel: string): string => {
     const full = inside(root, rel);
     if (full === null) throw new Error(`path ${JSON.stringify(rel)} leaves the ${what}`);
+    // The lexical check cannot see a symlink: a link (or a linked directory)
+    // under the home that points out of it would carry a read or a write out.
+    if (!inRoot(relative(realish(root), realish(full))))
+      throw new Error(`path ${JSON.stringify(rel)} leaves the ${what} through a symlink`);
     return full;
   };
   return {

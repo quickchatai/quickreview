@@ -109,7 +109,7 @@ function adapters(reviews: ReviewsPort): HomeAdapters {
 
 async function openHome(
   t: Tuner,
-  o: { answer?: string; reviews?: ReviewsPort; noTune?: boolean } = {},
+  o: { answer?: string; reviews?: ReviewsPort; noTune?: boolean; port?: TunePort } = {},
 ) {
   const timers: Array<{ ms: number; fn: () => void; cancelled: boolean }> = [];
   const pi = fakePi({ select: o.answer === undefined ? undefined : () => o.answer });
@@ -125,7 +125,7 @@ async function openHome(
         timer.cancelled = true;
       };
     },
-    ...(o.noTune ? {} : { tune: port(t) }),
+    ...(o.noTune ? {} : { tune: o.port ?? port(t) }),
   })(pi.api);
   await pi.start();
   return {
@@ -183,6 +183,36 @@ describe("tune to this repo", () => {
     const h = await openHome(t);
     await h.pi.tool("home_tune");
     expect(await h.pi.tool("home_tune")).toMatch(/under way/);
+    expect(h.briefs()).toHaveLength(1);
+  });
+
+  // The checkout is found before the tune is marked under way: a second
+  // request in that gap started a second Setup and sent a second brief.
+  // MUTATION: drop the starting guard from HomeTune.tune — this fails.
+  it("a second tune while the first is still starting sends no second brief", async () => {
+    const t = tuner();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const p = port(t);
+    const slow: TunePort = {
+      ...p,
+      start: async (repo) => {
+        const r = await p.start(repo);
+        await gate;
+        return r;
+      },
+    };
+    const h = await openHome(t, { port: slow });
+    const first = h.pi.tool("home_tune");
+    await settle();
+    const second = h.pi.tool("home_tune");
+    await settle();
+    release();
+    expect(await second).toMatch(/is starting/);
+    expect(await first).toMatch(/Setup of acme\/widgets started/);
+    expect(t.starts).toEqual([REPO]);
     expect(h.briefs()).toHaveLength(1);
   });
 
@@ -320,6 +350,31 @@ describe("the profile's files, on the person's yes", () => {
     expect(await h.pi.tool("home_tune_write", { file: "profile.toml", content: "x" })).toMatch(
       /no tune is running/,
     );
+  });
+
+  // The person's yes can come after the tune ended: the watch saw the
+  // profile written another way and said it was done. The draft then wrote
+  // over that profile.
+  // MUTATION: drop the check that the tune still runs after the person's yes
+  // in HomeTune.write — this fails.
+  it("a yes that lands after the tune ended writes nothing", async () => {
+    const t = tuner();
+    let answer: (a: string) => void = () => {};
+    const h = await openHome(t);
+    await h.pi.tool("home_tune");
+    (h.pi.ctx.ui as unknown as { select: () => Promise<string | undefined> }).select = () =>
+      new Promise((r) => {
+        answer = r;
+      });
+    const draft = h.pi.tool("home_tune_write", { file: "profile.toml", content: "[lenses]" });
+    await settle();
+    // meanwhile the profile is written another way, and the watch ends the tune
+    t.status = known({ tuned: true, detail: ".qcr/profile.toml in /src/widgets", at: NOW + 5 });
+    await h.tick();
+    expect(h.text()).toMatch(/Tuned to acme\/widgets/);
+    answer(WRITE_YES);
+    expect(await draft).toMatch(/tune ended .* not written/);
+    expect(t.writes).toEqual([]);
   });
 
   it("anything but a profile file is refused", async () => {

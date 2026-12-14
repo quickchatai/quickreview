@@ -50,6 +50,7 @@ const PR = 5100;
 const H1 = "a1".repeat(20);
 const H2 = "b2".repeat(20);
 const H3 = "c3".repeat(20);
+const H0 = "d4".repeat(20);
 
 /** A controllable clock shared by the store and the capture. */
 function harness(opts: { git?: AnchorGit; state?: "tracked" | "closed" } = {}) {
@@ -274,6 +275,22 @@ describe("round_findings keeps the title and the canonical lens ids", () => {
   });
 });
 
+describe("round_findings keeps the diff side a finding is anchored on", () => {
+  // MUTATION: drop `side` from findingRowFields — this fails.
+  it("records LEFT for a left-side anchor, nothing for the default right side", () => {
+    const store = new StateStore(":memory:");
+    store.recordRoundFindings({ pr: 1, round_id: null, round_no: 1, head_sha: "h" }, [
+      { key: "F1", disposition: "posted", side: "LEFT" },
+      { key: "F2", disposition: "posted" },
+    ]);
+    expect(store.roundFindings(1).map((r) => [r.finding_key, r.side])).toEqual([
+      ["F1", "LEFT"],
+      ["F2", null],
+    ]);
+    store.close();
+  });
+});
+
 // ---------------------------------------------------------------------------
 
 describe("the linker", () => {
@@ -390,6 +407,87 @@ describe("the linker", () => {
       finding_key: "F2",
       via: "path_line",
     });
+  });
+
+  it("the first round recorded after the comment is its round even with no finding at its anchor", () => {
+    // The comment is round 2's; round 2's record holds nothing at its anchor,
+    // and a LATER round's does. It stays unmatched rather than reaching ahead.
+    const h = harness();
+    h.round(H1, [posted({ key: "F1", line: 10 })], { review_id: null });
+    h.tick();
+    const posted2 = new Date(Date.parse(h.at()) + 30_000).toISOString();
+    h.round(H2, [posted({ key: "G1", line: 99 })], { review_id: null }); // recorded after posted2
+    h.round(H3, [posted({ key: "K1" })], { review_id: null }); // line 42, the comment's
+    h.capture.observeBotComments(PR, [
+      botComment({ id: 914, pull_request_review_id: null, created_at: posted2 }),
+    ]);
+    expect(h.capture.linkComments(PR)).toEqual({ linked: 0, unmatched: 1 });
+    expect(h.capture.commentsFor(PR)[0]).toMatchObject({ comment_id: 914, finding_key: null });
+  });
+
+  it("a record naming another PR's bot comment links nothing here, and the comment's own read puts it on its PR", () => {
+    const h = harness();
+    const OTHER = PR + 1;
+    h.round(H1, [posted({ key: "F1", thread_id: 990 })]);
+    h.store.registerBotComment(990, OTHER, "review_comment", 1);
+    h.capture.linkComments(PR);
+    expect(h.capture.commentsFor(PR)).toEqual([]);
+    // A row an earlier capture placed on the wrong PR (and linked there) is
+    // moved, unlinked, by the authoritative read of the comment on its own PR.
+    h.store.db
+      .prepare(
+        `INSERT INTO finding_comments (comment_id, pr, path, line, source, round_no, finding_key, via, linked_at, seen_at)
+         VALUES (991, ?, 'workers/ingest.py', 42, 'record', 1, 'F1', 'thread_id', ?, ?)`,
+      )
+      .run(PR, h.at(), h.at());
+    h.store.registerBotComment(991, OTHER, "review_comment", 1);
+    // Until it is read, the registry already keeps it from linking here.
+    h.capture.linkComments(PR);
+    expect(h.capture.commentsFor(PR)).toMatchObject([{ comment_id: 991, finding_key: null }]);
+    h.capture.observeBotComments(OTHER, [botComment({ id: 991 })]);
+    expect(h.capture.commentsFor(PR)).toEqual([]);
+    expect(h.capture.commentsFor(OTHER)).toMatchObject([
+      { comment_id: 991, pr: OTHER, source: "github", finding_key: null, via: null },
+    ]);
+  });
+
+  // A record that lands late (the missing-record repair) is the round's all
+  // the same: the round happened at its tail, when the record was nudged.
+  // MUTATION: drop the nudge from recordedRounds' time — the later round's
+  // comment is pulled back to the repaired round, and this fails.
+  it("a record repaired after a later round's does not pull that round's comment back to it", () => {
+    const h = harness();
+    // Round 1: its comment posts, its record is missing at the tail (nudged).
+    const id1 = h.store.startRound(PR, "first", ["pass-baseline"], 60);
+    h.store.db
+      .prepare(
+        "UPDATE rounds SET status='done', verdict='REQUEST_CHANGES', gh_commit_id=? WHERE id=?",
+      )
+      .run(H1, id1);
+    h.tick();
+    const posted1 = new Date(Date.parse(h.at()) - 30_000).toISOString();
+    h.store.recordFindingsNudge(PR, "round-1", { round_no: 1, round_id: id1, head_sha: H1 });
+    // Round 2: its comment posts, its record lands.
+    h.tick();
+    const posted2 = new Date(Date.parse(h.at()) + 30_000).toISOString();
+    h.round(H2, [posted({ key: "F2" })], { review_id: null });
+    // The repair: round 1's record lands half an hour later.
+    h.tick(30);
+    h.store.recordRoundFindings({ pr: PR, round_id: id1, round_no: 1, head_sha: H1 }, [
+      posted({ key: "F1" }),
+    ]);
+    h.store.logEvent("findings_recorded", PR, { round_no: 1, entries: 1 });
+    h.capture.observeBotComments(PR, [
+      botComment({ id: 914, pull_request_review_id: null, created_at: posted1 }),
+      botComment({ id: 915, pull_request_review_id: null, created_at: posted2 }),
+    ]);
+    h.capture.linkComments(PR);
+    expect(
+      h.capture.commentsFor(PR).map((c) => [c.comment_id, c.round_no, c.finding_key, c.via]),
+    ).toEqual([
+      [914, 1, "F1", "path_line"],
+      [915, 2, "F2", "path_line"],
+    ]);
   });
 
   it("a link guessed from a reply's drifted line is re-opened when the bot's own comment says where it was posted", async () => {
@@ -993,6 +1091,56 @@ describe("the fate table", () => {
     expect(await fate(h)).toEqual([["F1", "refuted_conceded", "resolved_no_change"]]);
   });
 
+  // A LEFT-side anchor numbers the base's lines, which the reviewed head does
+  // not hold: what the code there became is unknown, never "touched".
+  // MUTATION: drop the LEFT check from `touched` — git is asked about the
+  // head's line 42, and the finding reads fixed.
+  it("a finding anchored on the diff's LEFT side is never read in the head: no anchor change is claimed", async () => {
+    const git = fakeGit({ "workers/ingest.py@a1..b2": true });
+    const h = harness({ git });
+    const round = h.round(H1, [posted({ key: "F1", side: "LEFT" })]);
+    h.capture.observeBotComments(PR, [
+      botComment({ id: 800, body: `[blocker] t\n\n${findingMarker(round, "F1")}` }),
+    ]);
+    h.tick();
+    h.push(H2);
+    humanReply(h.store, { id: 806, root: 800, body: "Done.", at: h.tick() });
+    h.tick();
+    resolvedThread(h.store, 800, 806);
+    expect(await fate(h)).toEqual([["F1", "unknown", null]]);
+    expect(git.asked.filter((a) => a.startsWith("workers/"))).toEqual([]);
+  });
+
+  // A head force-pushed away before the review holds commits the reviewed
+  // head never had: none of them was made after the review.
+  // MUTATION: let laterHeads take every pushed head again — the old commit
+  // reads as a fix, and this fails.
+  it("a head discarded before the review is no later head: a commit only it holds is no fix", async () => {
+    const asked: string[] = [];
+    const git: AnchorGit = {
+      anchorTouched: async () => null,
+      introducedBetween: async (sha, _from, to) => {
+        asked.push(`${sha}@${to.slice(0, 2)}`);
+        return to === H0;
+      },
+    };
+    const h = harness({ git });
+    // H0 was pushed, then force-pushed away for H1 — both before the review.
+    h.push(H0);
+    h.push(H1);
+    const round = h.round(H1, [posted({ key: "F1" })]);
+    h.capture.observeBotComments(PR, [
+      botComment({
+        id: 800,
+        body: `[blocker] t\n\n${findingMarker(round, "F1")}`,
+        created_at: h.at(),
+      }),
+    ]);
+    humanReply(h.store, { id: 809, root: 800, body: "Fixed in 3f2a9c1", at: h.tick() });
+    expect(await fate(h)).toEqual([["F1", "unknown", null]]);
+    expect(asked.filter((a) => a.endsWith(`@${H0.slice(0, 2)}`))).toEqual([]);
+  });
+
   it("a thread a human had already resolved is still the session's resolve", async () => {
     // After a push that touched the anchor: fixed.
     const git = fakeGit({ "workers/ingest.py@a1..b2": true });
@@ -1066,6 +1214,20 @@ describe("the fate table", () => {
     );
   });
 
+  // A plain posted entry with no `posted_as` went out as a question
+  // (reviewrender readPosted): it is posted, so it is continued like one.
+  // MUTATION: require a `posted_as` in isPostedRow again — this fails.
+  it("a posted entry the record gave no tag is still continued by the round that names it", async () => {
+    const h = harness();
+    const r1 = h.round(H1, [posted({ key: "F1", posted_as: null })]);
+    h.tick();
+    h.round(H2, [posted({ key: "R7", line: 44, raised_in_round: r1 })]);
+    await fate(h);
+    expect(h.capture.outcomesFor(PR).find((row) => row.finding_key === "F1")?.carried_to).toBe(
+      "2:R7",
+    );
+  });
+
   it("a nearby same-lens finding at the next round keeps it from reading 'gone' — and is not carried", async () => {
     const git = fakeGit({ "workers/ingest.py@a1..b2": true });
     const h = threaded(git);
@@ -1085,6 +1247,37 @@ describe("the fate table", () => {
     h.tick();
     h.round(H2, [concededAgain({ key: "G", line: 48, raised_in_round: null })]);
     expect(await fate(h)).toEqual([["F1", "unknown", null]]);
+  });
+
+  // A LEFT anchor numbers the base's lines and a right-side one the head's:
+  // line numbers on different sides of the diff are not comparable, so
+  // nearness across sides proves nothing.
+  // MUTATION: drop the side check from `sameSite` (core finding-chain.ts) —
+  // both of these fail.
+  it("a next-round entry on the other side of the diff is not near it: gone after a change reads fixed", async () => {
+    const git = fakeGit({ "workers/ingest.py@a1..b2": true });
+    const h = threaded(git);
+    h.tick();
+    // Three lines down, but in the base's numbering: another place entirely.
+    h.round(H2, [posted({ key: "N1", line: 45, side: "LEFT" })]);
+    const out = await fate(h);
+    expect(out[0]).toEqual(["F1", "fixed", "gone_after_change"]);
+  });
+
+  it("a round naming it continues the entry on its own side, never the one across the diff", async () => {
+    const h = harness();
+    const r1 = h.round(H1, [
+      posted({ key: "L1", line: 42, side: "LEFT" }),
+      posted({ key: "R1", line: 44 }),
+    ]);
+    h.tick();
+    // One line from each by number; only R1 shares its side.
+    h.round(H2, [posted({ key: "N1", line: 43, raised_in_round: r1 })]);
+    await h.capture.capturePr(PR);
+    const carried = Object.fromEntries(
+      h.capture.outcomesFor(PR).map((o) => [o.finding_key, o.carried_to]),
+    );
+    expect(carried).toMatchObject({ L1: null, R1: "2:N1" });
   });
 
   it("a human reply the bot held is upheld_after_reply — kept open, or posted again", async () => {
@@ -1857,11 +2050,22 @@ describe("`qcr outcomes --capture [--read-github]`", () => {
       store: h.store,
       outcomes: h.capture,
       since,
+      identity: cfg.github,
       read: {
         async listReviewCommentsFull(pr: number) {
           reads.push(pr);
           if (pr === 6003) throw new Error("rate limited");
-          return [botComment({ id: 660, body: `[blocker] t\n\n${findingMarker(1, "F1")}` })];
+          return [
+            botComment({ id: 660, body: `[blocker] t\n\n${findingMarker(1, "F1")}` }),
+            // A human reply GitHub holds and the comment record does not.
+            botComment({
+              id: 661,
+              user: "carol",
+              user_type: "User",
+              body: "Not reachable from the API.",
+              in_reply_to_id: 660,
+            }),
+          ];
         },
       },
       write: (l) => lines.push(l),
@@ -1869,6 +2073,10 @@ describe("`qcr outcomes --capture [--read-github]`", () => {
     expect(captured).toEqual([PR, 6003]);
     expect(reads).toEqual([PR, 6003]);
     expect(h.capture.commentsFor(PR)).toMatchObject([{ comment_id: 660, via: "marker" }]);
+    // MUTATION: drop recordHumanReviewComments from captureOutcomesWindow —
+    // the reply the read returned is dropped, and this fails.
+    expect(h.store.prComments(PR).map((c) => [c.comment_id, c.author])).toEqual([[661, "carol"]]);
+    expect(h.capture.outcomesFor(PR)[0]!.human_replies).toBe(1);
     // a failed read is reported, and the PR is still captured from the database
     expect(lines.some((l) => l.includes("#6003: could not read its comments"))).toBe(true);
     expect(h.capture.outcomesFor(6003).map((o) => o.finding_key)).toEqual(["H1"]);

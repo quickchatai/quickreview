@@ -329,3 +329,39 @@ describe("a legacy store row: a finding fixed from dismissed", () => {
     expect(get(st, OLD)).toMatchObject({ state: "fixed", fixed: { from: "promoted" } });
   });
 });
+
+describe("concurrent writers", () => {
+  it("a write over a file another writer replaced since the load is redone, not lost", () => {
+    const s = store();
+    s.report(
+      [
+        reported("a".repeat(64)),
+        reported("b".repeat(64), {
+          start: 40,
+          end: 41,
+          path: "src/other.ts",
+          claim: "A different defect: the retry loop never backs off.",
+        }),
+      ],
+      S("r1", "t1"),
+    );
+    let raced = false;
+    // The change callback runs between this writer's load and its write: a
+    // second store (another process) dismisses finding b meanwhile.
+    const r = s.update("a".repeat(64), (f) => {
+      if (!raced) {
+        raced = true;
+        store().update("b".repeat(64), (g) => ({
+          ...g,
+          state: "dismissed",
+          dismissal: { reason: "not a bug", at: "t2", memory: "written" },
+        }));
+      }
+      return { ...f, state: "promoted" };
+    });
+    expect(r.ok).toBe(true);
+    const { findings } = store().load();
+    expect(findings.find((f) => f.fingerprint === "a".repeat(64))?.state).toBe("promoted");
+    expect(findings.find((f) => f.fingerprint === "b".repeat(64))?.state).toBe("dismissed");
+  });
+});

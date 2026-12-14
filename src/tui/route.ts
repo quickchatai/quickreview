@@ -30,7 +30,8 @@
 // overwrites a value the file states differently from the shipped default.
 import { accessSync, constants, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { TUI_DEFAULTS, type TuiConfig } from "../config.js";
+import { sandboxRoot, TUI_DEFAULTS, type TuiConfig } from "../config.js";
+import { stackRoot } from "../homes.js";
 import { readChecklist, type ChecklistFile } from "../onboard/engine.js";
 import { CHOICE_KEYS } from "../onboard/choices.js";
 import { NO_SSH_HOST_STDERR } from "./remote.js";
@@ -101,15 +102,23 @@ export function resolveTuiRoute(file: TuiConfig, facts: RouteFacts): TuiRoute {
     const topology = recordedTopology(facts.checklist);
     const composeProject = pinnedVersion(facts.projectEnv) !== "";
     if (topology === "local" || (topology === null && composeProject)) {
-      cfg = {
-        ...cfg,
+      // Every key the inference changes, and so every key the advice names:
+      // a file that sets them reads this same daemon with nothing inferred.
+      // Naming the target alone would leave the default container in the
+      // file, and the next start would poll that one.
+      const explicit: Pick<TuiConfig, "target"> & Partial<Pick<TuiConfig, "container">> = {
         target: "local",
-        container:
-          cfg.container === TUI_DEFAULTS.container ? COMPOSE_DAEMON_CONTAINER : cfg.container,
+        ...(cfg.container === TUI_DEFAULTS.container
+          ? { container: COMPOSE_DAEMON_CONTAINER }
+          : {}),
       };
+      cfg = { ...cfg, ...explicit };
+      const advice = Object.entries(explicit)
+        .map(([key, value]) => `${key} = "${value}"`)
+        .join(" and ");
       notes.push(
         `[tui] target is "ssh" with no ssh_host — reading the local compose stack in ${facts.projectDir} instead ` +
-          '(set [tui] target = "local" to make it explicit)',
+          `(set [tui] ${advice} to make it explicit)`,
       );
     } else {
       return {
@@ -170,4 +179,24 @@ export function readRouteFacts(root: string, env: NodeJS.ProcessEnv = process.en
     checklist: readChecklist(join(root, "state")),
     dockerSocketAccess: probeSocketAccess(dockerSocketPath(env)),
   };
+}
+
+/**
+ * A config whose `[tui]` is routed exactly as `qcr tui` routes it — for the
+ * verbs that reach the daemon over `[tui]` from a shell (`qcr history pull`,
+ * `qcr drain`, `qcr message`, …), so a verb and the board can never mean two
+ * different daemons. An empty `ssh_host` on a compose stack reads the local
+ * daemon container, as the board does, instead of refusing an `ssh ""`. A
+ * departure from the file is said once through `say` (default stderr: stdout
+ * stays the verb's own). `facts` defaults to the stack's own (src/homes.ts
+ * `stackRoot`).
+ */
+export function routedConfig<C extends { tui: TuiConfig }>(
+  cfg: C,
+  facts: RouteFacts = readRouteFacts(stackRoot(process.env, sandboxRoot())),
+  say: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
+): C {
+  const route = resolveTuiRoute(cfg.tui, facts);
+  for (const note of route.notes) say(note);
+  return { ...cfg, tui: route.cfg };
 }

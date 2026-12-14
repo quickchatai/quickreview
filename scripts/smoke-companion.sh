@@ -11,19 +11,16 @@
 #   4. the container holds no key file (only the agent socket, ssh config and
 #      known_hosts, rule 8), ssh to the VM works through the agent when the
 #      host has one, and OpenViking is reached through the memory forward
-#   5. an overseer inject lands in the daemon's inject dir — DRY BY DEFAULT:
-#      prints the exact command; only --live actually writes to the VM
+#   5. the VM's daemon container is running (read-only; the overseer inject
+#      this step used to write is retired)
 #   6. daily rollover on a faked date (QCR_FAKE_TODAY) against the real
 #      container, into temp state — the persistent rollover state is untouched
 #   7. qcr companion down leaves the volumes (and the conversation) alone
 #
-# Nothing here mutates GitHub. Step 5 is the only step that can touch the VM at
-# all, and it is opt-in.
+# Nothing here mutates GitHub, and nothing writes to the VM.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-LIVE=0
-[[ "${1:-}" == "--live" ]] && LIVE=1
 
 PASS=0
 FAIL=0
@@ -150,29 +147,17 @@ else
   skip "OpenViking unreachable at $MEM_URL — is the forward installed? (scripts/companion-memory-forward.mjs status)"
 fi
 
-# --- 5. overseer inject (dry by default) -------------------------------------
-step "overseer inject (dry-run unless --live)"
-INJECT_DIR="$VM_ROOT/inject/overseer"
-NAME="$(date -u +%Y-%m-%dT%H-%M-%SZ)-smoke.md"
-# Exactly the shape src/tui/msg.ts writes: atomic tmp+mv into the daemon's
-# inject dir, content on stdin so it never rides a command line.
-WRITE_CMD="$DOCKER_ON_VM exec -i $VM_CONTAINER sh -c \"mkdir -p '$INJECT_DIR' && cat > '$INJECT_DIR/.$NAME.tmp' && mv '$INJECT_DIR/.$NAME.tmp' '$INJECT_DIR/$NAME'\""
-PROBE_CMD="$DOCKER_ON_VM exec $VM_CONTAINER sh -c \"test -f '$INJECT_DIR/.done/$NAME'\""
-if [[ "$LIVE" == "1" ]]; then
-  if printf '[companion smoke] ignore me — smoke:companion inject check.\n' |
-     ssh "$SSH_HOST" "$WRITE_CMD" >"$WORK/inject.log" 2>&1; then
-    sleep 5
-    if ssh "$SSH_HOST" "$PROBE_CMD" >/dev/null 2>&1; then
-      pass "overseer inject delivered (bridge archived it)"
-    else
-      fail "overseer inject delivered — file still pending in $INJECT_DIR"
-    fi
-  else
-    fail "overseer inject write ($(tail -1 "$WORK/inject.log"))"
-  fi
+# --- 5. the VM's daemon container (read-only) ---------------------------------
+# The overseer mailbox is retired (src/tui/msg.ts): nothing empties it, so a check that
+# writes there reports failure on a healthy deployment. Reachability is all this step asks,
+# and it never writes to the VM.
+step "the VM's daemon container (read-only)"
+if [ -z "${SSH_AUTH_SOCK:-}" ] || [ -z "$SSH_HOST" ]; then
+  skip "VM daemon container — no ssh agent or [tui] ssh_host to ask with"
+elif [[ "$(ssh -o BatchMode=yes "$SSH_HOST" "$DOCKER_ON_VM inspect -f '{{.State.Running}}' $VM_CONTAINER" 2>/dev/null)" == "true" ]]; then
+  pass "VM daemon container $VM_CONTAINER is running (root $VM_ROOT)"
 else
-  printf '      would run: ssh %s %s\n' "$SSH_HOST" "$WRITE_CMD"
-  skip "overseer inject — pass --live to actually write to the VM"
+  fail "VM daemon container $VM_CONTAINER is running on $SSH_HOST"
 fi
 
 # --- 6. rollover on a faked date ---------------------------------------------

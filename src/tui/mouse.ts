@@ -19,28 +19,52 @@ export type MouseEvent =
 
 const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
 
+/** One piece of a stdin chunk, in the order it came: a mouse report, or the
+ * key bytes between two reports. */
+export type InputPart = { kind: "mouse"; event: MouseEvent } | { kind: "keys"; bytes: Buffer };
+
+function decodeReport(b: number, x: number, y: number, press: boolean): MouseEvent | undefined {
+  if ((b & ~28) === 64) return { kind: "wheel-up", x, y };
+  if ((b & ~28) === 65) return { kind: "wheel-down", x, y };
+  // Motion carries bit 32; `32` is left-button-held motion, i.e. a drag.
+  // Checked BEFORE the click case, which requires b < 32.
+  if (press && (b & 32) !== 0 && (b & 3) === 0) return { kind: "drag", x, y };
+  if (press && (b & 3) === 0 && b < 32) return { kind: "click", x, y }; // left press only
+  if (!press) return { kind: "release", x, y };
+  return undefined;
+}
+
 /** Extract mouse events from a raw stdin chunk; returns the remaining bytes
- * with the mouse reports removed (so key decoding never sees them). */
-export function extractMouseEvents(buf: Buffer): { events: MouseEvent[]; rest: Buffer } {
+ * with the mouse reports removed (so key decoding never sees them).
+ *
+ * `parts` is the chunk in the order it was typed: a key that came before a
+ * click must act before it (on the row selected when it was typed), so the
+ * input layer dispatches `parts`, never `events` then `rest`. */
+export function extractMouseEvents(buf: Buffer): {
+  events: MouseEvent[];
+  rest: Buffer;
+  parts: InputPart[];
+} {
   const s = buf.toString("utf8");
-  if (!s.includes("\x1b[<")) return { events: [], rest: buf };
+  if (!s.includes("\x1b[<"))
+    return { events: [], rest: buf, parts: buf.length > 0 ? [{ kind: "keys", bytes: buf }] : [] };
   const events: MouseEvent[] = [];
+  const parts: InputPart[] = [];
+  const keys = (text: string): void => {
+    if (text.length > 0) parts.push({ kind: "keys", bytes: Buffer.from(text, "utf8") });
+  };
+  let at = 0;
   for (const m of s.matchAll(SGR_MOUSE_RE)) {
-    const b = Number(m[1]);
-    const x = Number(m[2]);
-    const y = Number(m[3]);
-    const press = m[4] === "M";
-    if ((b & ~28) === 64) events.push({ kind: "wheel-up", x, y });
-    else if ((b & ~28) === 65) events.push({ kind: "wheel-down", x, y });
-    // Motion carries bit 32; `32` is left-button-held motion, i.e. a drag.
-    // Checked BEFORE the click case, which requires b < 32.
-    else if (press && (b & 32) !== 0 && (b & 3) === 0) events.push({ kind: "drag", x, y });
-    else if (press && (b & 3) === 0 && b < 32)
-      events.push({ kind: "click", x, y }); // left press only
-    else if (!press) events.push({ kind: "release", x, y });
+    keys(s.slice(at, m.index));
+    at = m.index + m[0].length;
+    const ev = decodeReport(Number(m[1]), Number(m[2]), Number(m[3]), m[4] === "M");
+    if (ev === undefined) continue;
+    events.push(ev);
+    parts.push({ kind: "mouse", event: ev });
   }
+  keys(s.slice(at));
   const rest = Buffer.from(s.replace(SGR_MOUSE_RE, ""), "utf8");
-  return { events, rest };
+  return { events, rest, parts };
 }
 
 /**
@@ -64,7 +88,7 @@ export class MouseDecoder {
   private carry = "";
   private readonly utf8 = new StringDecoder("utf8");
 
-  feed(buf: Buffer): { events: MouseEvent[]; rest: Buffer } {
+  feed(buf: Buffer): { events: MouseEvent[]; rest: Buffer; parts: InputPart[] } {
     let s = this.carry + this.utf8.write(buf);
     this.carry = "";
     const tail = /\x1b\[<[\d;]*$/.exec(s) ?? (s.length > 2 ? /\x1b\[$/.exec(s) : null);

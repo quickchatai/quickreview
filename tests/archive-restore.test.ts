@@ -1,20 +1,23 @@
-// Restore (docs/archiving.md §8.2–§8.4):
+// Restore:
 //
-//   (6) a slow restore makes a birth await it; a failing restore raises the
-//       `archive_restore_failed` wake, the birth goes ahead and the receipt
-//       guard stays armed; the restore is idempotent; a re-archive after a
-//       re-close REUSES the archived copies (no recompress) and the manifest
-//       only appends. Plus: the tick restores a reopened PR first, even while
-//       draining; a birth never waits past the bound; the transcripts and the
-//       payloads come back with their original bytes and mtimes, and nothing
-//       else returns to a live path.
+//   - a slow restore makes a birth await it; a failing restore raises the
+//     `archive_restore_failed` wake, the birth goes ahead and the receipt
+//     guard stays armed; the restore is idempotent; a re-archive after a
+//     re-close REUSES the archived copies (no recompress) and the manifest
+//     only appends. Plus: the tick restores a reopened PR first, even while
+//     draining; a birth never waits past the bound; the transcripts and the
+//     payloads come back with their original bytes and mtimes, and nothing
+//     else returns to a live path.
 //
 // Plus what keeps a restore honest: a gzip that decompresses to the wrong
 // bytes, or a manifest gone missing beside archived files, is a failure
 // (never "restored"); a failed file leaves no `.restore-partial` behind; a
-// live mount short of its headroom writes nothing; a crash mid-file is swept
-// at the next start; a file that appears at the target is never replaced;
-// and the tick's restores obey every load hold but the drain.
+// live mount short of its headroom writes nothing, and the mount asked is the
+// one each file lands on; a crash mid-file is swept at the next start; a file
+// that appears at the target is never replaced; the tick's restores obey
+// every load hold but the drain; a birth joins the tick's restore of its PR;
+// a failed restore's retry spacing outlives a restart; and a restore queued
+// during the worker-log sweep is served at the sweep's next file boundary.
 import {
   existsSync,
   readFileSync,
@@ -25,12 +28,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, sep } from "node:path";
-import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { anomalySeverity } from "../src/anomalies.js";
 import { StrictMutex } from "../src/archive/archiver.js";
+import { sweepLiveTrees, type LiveSweepResult } from "../src/archive/liveretention.js";
 import { archiveRow } from "../src/archive/rows.js";
-import { restorePr } from "../src/archive/restore.js";
+import { RESTORE_RETRY_MS, restorePr } from "../src/archive/restore.js";
 import type { DaemonLoadStatus } from "../src/eventloop.js";
 import {
   DAY,
@@ -44,9 +48,23 @@ import {
   put,
   reopen,
   lifecycleRig,
+  sha,
   type PrFixture,
 } from "./helpers/archive-pr.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
+
+// Counts the bundle reads a restore makes (the reads themselves are real).
+const bundleReads = vi.hoisted(() => ({ n: 0 }));
+vi.mock("../src/archive/bundle.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/archive/bundle.js")>();
+  return {
+    ...real,
+    readBundleRecords: (async (...a: Parameters<typeof real.readBundleRecords>) => {
+      bundleReads.n += 1;
+      return real.readBundleRecords(...a);
+    }) as typeof real.readBundleRecords,
+  };
+});
 
 const open: PrFixture[] = [];
 afterEach(() => {
@@ -70,8 +88,22 @@ const restorePartials = (f: PrFixture): string[] =>
 const turns = async (n: number): Promise<void> => {
   for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
 };
+/** Overwrite the archived gzip of the fixture's second transcript. */
+const corruptSecondTranscript = (f: PrFixture): void =>
+  writeFileSync(
+    join(
+      f.root,
+      "archive",
+      `pr-${f.pr}`,
+      "transcripts",
+      `${f.transcripts[1]!.split("/").pop()}.gz`,
+    ),
+    "not a gzip at all",
+  );
+const restoreWakes = (f: PrFixture): number =>
+  f.store.anomalies().filter((x) => x.kind === "archive_restore_failed").length;
 
-describe("restore before birth (acceptance 6)", () => {
+describe("restore before birth", () => {
   it(
     "a slow restore makes the birth await it — the session is born only once the files are back",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -250,7 +282,10 @@ describe("restore before birth (acceptance 6)", () => {
           // The archive mount has plenty; the state mount (where restored
           // files land) is 100 bytes over the headroom — less than any file.
           statfs: async (p: string) => ({
-            bavail: p.endsWith(`${sep}state`) ? 2 * GB + 100 : 1e12,
+            bavail:
+              p === join(f.root, "state") || p.startsWith(join(f.root, "state") + sep)
+                ? 2 * GB + 100
+                : 1e12,
             bsize: 1,
           }),
         },
@@ -271,6 +306,193 @@ describe("restore before birth (acceptance 6)", () => {
       );
     },
   );
+  it(
+    "admission asks the mount each file lands on: pi's session dir on its own short mount refuses, whatever state/ has",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      const GB = 1024 ** 3;
+      const sessions = join(f.root, "state", "pi-sessions");
+      const a = onArchiver(
+        f,
+        {},
+        {
+          // pi's session dir is its own mount, 100 bytes over the headroom;
+          // every other path (state/ itself included) has plenty.
+          statfs: async (p: string) => ({
+            bavail: p === sessions || p.startsWith(sessions + sep) ? 2 * GB + 100 : 1e12,
+            bsize: 1,
+          }),
+        },
+      );
+      reopen(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      for (const rel of f.transcripts) expect(existsSync(join(f.root, rel)), rel).toBe(false);
+      expect(restorePartials(f)).toEqual([]);
+      expect(archiveRow(f.store, f.pr)).toMatchObject({ state: "restore_failed" });
+      expect(archiveRow(f.store, f.pr)!.last_error).toMatch(/disk_low/);
+    },
+  );
+
+  it(
+    "the retry spacing of a failed restore outlives a daemon restart",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      corruptSecondTranscript(f);
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      const failed = archiveRow(f.store, f.pr)!;
+      expect(failed.state).toBe("restore_failed");
+      expect(restoreWakes(f)).toBe(1);
+      // The daemon starts again an hour later: neither a birth nor a tick
+      // retries inside the spacing.
+      f.clock.ms += 3_600_000;
+      const b = onArchiver(f);
+      try {
+        await b.beforeBirth(f.pr);
+        await b.tick();
+        expect(archiveRow(f.store, f.pr)!.updated_at).toBe(failed.updated_at);
+        expect(restoreWakes(f)).toBe(1);
+        // RESTORE_RETRY_MS after the failure, a birth retries.
+        f.clock.ms += RESTORE_RETRY_MS;
+        await b.beforeBirth(f.pr);
+        expect(archiveRow(f.store, f.pr)!.updated_at).not.toBe(failed.updated_at);
+        expect(restoreWakes(f)).toBe(2);
+      } finally {
+        b.stop();
+      }
+    },
+  );
+
+  it(
+    "a birth that arrives during the tick's restore of its PR joins that restore — a failure is not retried at once",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      corruptSecondTranscript(f);
+      let reached!: () => void;
+      const atGate = new Promise<void>((r) => (reached = r));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const logs: string[] = [];
+      const a = onArchiver(
+        f,
+        {},
+        {
+          log: (m) => logs.push(m),
+          step: async (name) => {
+            if (name !== "restored_file") return;
+            reached();
+            await gate;
+          },
+        },
+      );
+      reopen(f);
+      try {
+        const tick = a.tick();
+        // The tick's restore has put the first file back and waits there.
+        await atGate;
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restoring");
+        const birth = a.beforeBirth(f.pr);
+        release();
+        await Promise.all([tick, birth]);
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restore_failed");
+        expect(logs.filter((l) => l.includes(`pr-${f.pr} restore FAILED`))).toHaveLength(1);
+        expect(restoreWakes(f)).toBe(1);
+      } finally {
+        a.stop();
+      }
+    },
+  );
+
+  it(
+    "a sessions dir moved since the archive: the restore fails naming the transcripts, and a retry may run",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      reopen(f);
+      const r = await restorePr(
+        {
+          store: f.store,
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions-moved"),
+          now: () => new Date(f.clock.ms),
+          bytesPerS: 1e9,
+          log: () => {},
+        },
+        f.pr,
+        "reopen",
+      );
+      expect(r.outcome).toBe("failed");
+      expect(r.error).toMatch(/3 file\(s\) not restored/);
+      expect(r.error).toMatch(/outside the sessions dir/);
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restore_failed");
+      // The payload, under state/, still came back.
+      expect(readFileSync(join(f.root, payload(f))).equals(f.bytes.get(payload(f))!)).toBe(true);
+      const entry = manifestOf(f).entries.at(-1)!;
+      expect(entry).toMatchObject({ kind: "restore" });
+      expect((entry["failed"] as Array<{ source: string }>).map((x) => x.source).sort()).toEqual(
+        [...f.transcripts].sort(),
+      );
+    },
+  );
+
+  it(
+    "a bundle that does not verify is read once, however many payloads it holds",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = prFixture();
+      open.push(f);
+      // A second payload, so the bundle carries two of them.
+      const extra = put(f.root, `state/session-commands/cmd-${f.pr}-3.md`, "the third payload\n");
+      f.store.createSessionCommand({
+        id: `cmd-${f.pr}-3`,
+        pr: f.pr,
+        session: `pr-${f.pr}`,
+        kind: "round",
+        round_no: 1,
+        payload_sha256: sha(readFileSync(extra)),
+        payload_path: extra,
+        inject_path: join(f.root, `inject/pr-${f.pr}/.done/w3.md`),
+        next_check_at: new Date(T0).toISOString(),
+      });
+      f.store.db
+        .prepare("UPDATE session_commands SET status = 'acked' WHERE id = ?")
+        .run(`cmd-${f.pr}-3`);
+      const a = onArchiver(f);
+      await a.tick();
+      a.stop();
+      expect(archiveRow(f.store, f.pr)?.state).toBe("archived");
+      for (const rel of [payload(f), `state/session-commands/cmd-${f.pr}-3.md`])
+        expect(existsSync(join(f.root, rel)), rel).toBe(false);
+      const archiveDir = join(f.root, "archive", `pr-${f.pr}`);
+      const bundles = filesUnder(f.root, archiveDir).filter((p) => /state-.+\.jsonl\.gz$/.test(p));
+      expect(bundles).toHaveLength(1);
+      writeFileSync(join(f.root, bundles[0]!), "not a gzip at all");
+      reopen(f);
+      bundleReads.n = 0;
+      const r = await restorePr(
+        {
+          store: f.store,
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions"),
+          now: () => new Date(f.clock.ms),
+          bytesPerS: 1e9,
+          log: () => {},
+        },
+        f.pr,
+        "reopen",
+      );
+      expect(r.outcome).toBe("failed");
+      expect(r.error).toMatch(/2 file\(s\) not restored/);
+      expect(bundleReads.n).toBe(1);
+    },
+  );
+
   it(
     "a restore that outlasts the bound never holds the birth past it",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -316,7 +538,7 @@ describe("restore before birth (acceptance 6)", () => {
   });
 });
 
-describe("the tick restores first (§8.3)", () => {
+describe("the tick restores first", () => {
   it(
     "a PR reopened while nothing was born is restored by the next tick — even while draining",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -334,7 +556,7 @@ describe("the tick restores first (§8.3)", () => {
   );
 });
 
-describe("the tick's restores obey every hold but the drain (§10)", () => {
+describe("the tick's restores obey every hold but the drain", () => {
   it(
     "a stalled loop holds the tick's restores; once it clears, the next tick restores",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -398,7 +620,55 @@ describe("the tick's restores obey every hold but the drain (§10)", () => {
   );
 });
 
-describe("a restore's own crash safety (§7.6, §8.2)", () => {
+describe("a restore never waits for a whole worker-log sweep", () => {
+  it(
+    "a birth's restore queued during the sweep is served at the sweep's next file boundary; the partial sweep is not published",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      // An open PR's worker logs: three files for the sweep to measure.
+      for (const k of [1, 2, 3]) put(f.root, `state/live/pr-777/r${k}/main.jsonl`, "log\n");
+      const seen: { birth?: Promise<void>; swept?: LiveSweepResult } = {};
+      const a = onArchiver(
+        f,
+        {},
+        {
+          sweepLive: async (o) => {
+            seen.swept = await sweepLiveTrees({
+              ...o,
+              interrupted: () => {
+                // The PR is reopened and its session born while the sweep runs.
+                if (!seen.birth) {
+                  reopen(f);
+                  seen.birth = a.beforeBirth(f.pr);
+                }
+                return o.interrupted?.() ?? false;
+              },
+            });
+            return seen.swept;
+          },
+        },
+      );
+      try {
+        expect((await a.tick()).state).toBe("idle");
+        expect(seen.birth).toBeDefined();
+        await seen.birth;
+        expect(seen.swept).toMatchObject({ interrupted: true, files: 0 });
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restored");
+        expect(a.status().live).toBeNull();
+        // The next tick sweeps the trees whole.
+        f.clock.ms += 60_000;
+        await a.tick();
+        expect(seen.swept?.interrupted).toBeUndefined();
+        expect(a.status().live).toMatchObject({ files: 3 });
+      } finally {
+        a.stop();
+      }
+    },
+  );
+});
+
+describe("a restore's own crash safety", () => {
   it(
     "a crash between a file's .restore-partial and its rename: the next start removes the stray, then the restore completes",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -474,7 +744,7 @@ describe("a restore's own crash safety (§7.6, §8.2)", () => {
   );
 });
 
-describe("idempotent, and a re-archive reuses (acceptance 6)", () => {
+describe("idempotent, and a re-archive reuses", () => {
   it(
     "restoring twice changes nothing the second time; files already present are left alone",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -576,6 +846,58 @@ describe("idempotent, and a re-archive reuses (acceptance 6)", () => {
       c.stop();
       for (const rel of f.transcripts)
         expect(readFileSync(join(f.root, rel)).equals(f.bytes.get(rel)!), rel).toBe(true);
+    },
+  );
+
+  it(
+    "a re-archive never reuses an archive file shorter than its entry recorded: the restored transcript and payload are archived again before they are unlinked",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      // Storage damage after the restore: one transcript's gzip and the
+      // payload's bundle lose their tails.
+      const t = f.transcripts[1]!;
+      const base = `transcripts/${t.slice(`state/pi-sessions/pr-${f.pr}/`.length)}.gz`;
+      const bundle = manifestOf(f).entries.find((e) => e.kind === "bundle")!.archive as string;
+      for (const rel of [base, bundle]) {
+        const whole = readFileSync(join(dir, rel));
+        writeFileSync(join(dir, rel), whole.subarray(0, whole.length - 8));
+      }
+      f.store.db.prepare("UPDATE pr_state SET state = 'closed' WHERE number = ?").run(f.pr);
+      f.store.logEvent("pr_closed", f.pr, { merged: true });
+      f.clock.ms = T0 + 15 * DAY;
+      const b = onArchiver(f);
+      await b.tick();
+      b.stop();
+      expect(archiveRow(f.store, f.pr)?.state).toBe("archived");
+      expect(existsSync(join(f.root, t))).toBe(false);
+      expect(existsSync(join(f.root, payload(f)))).toBe(false);
+      const entries = manifestOf(f).entries;
+      // The transcript's latest entry is a new gzip that holds its bytes.
+      const mine = entries.filter((e) => e.kind === "transcript" && e.source === t).at(-1)!;
+      expect(mine.archive).not.toBe(base);
+      expect(mine.reused).toBeUndefined();
+      expect(
+        gunzipSync(readFileSync(join(dir, mine.archive as string))).equals(f.bytes.get(t)!),
+      ).toBe(true);
+      // The payload went into a new bundle, not a reuse of the damaged one.
+      expect(entries.some((e) => e.kind === "reused" && e.source === payload(f))).toBe(false);
+      const holders = entries.filter(
+        (e) =>
+          e.kind === "bundle" &&
+          (e.files as Array<{ path: string }>).some((x) => x.path === payload(f)),
+      );
+      expect(holders.map((e) => e.archive).filter((x) => x !== bundle)).toHaveLength(1);
+      // The undamaged transcripts are still reused.
+      for (const other of f.transcripts.filter((x) => x !== t))
+        expect(
+          entries.filter((e) => e.kind === "transcript" && e.source === other).at(-1),
+        ).toMatchObject({ reused: true });
     },
   );
 });
@@ -751,9 +1073,43 @@ describe("a restore cut short, then a re-close: nothing is compressed twice (reh
       expect(archiveRow(f.store, f.pr)).toMatchObject({ transcript_files: 3 });
     },
   );
+
+  it(
+    "…but never for a damaged copy: an earlier gzip that no longer decompresses to those bytes keeps the new one",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      const t = f.transcripts[1]!;
+      const p = join(f.root, t);
+      const bytes = readFileSync(p);
+      const { mtime } = statSync(p);
+      const copy = `${p}.copy`;
+      writeFileSync(copy, bytes);
+      utimesSync(copy, mtime, mtime);
+      renameSync(copy, p);
+      // The earlier gzip, damaged on disk: it decompresses to other bytes.
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      const base = `transcripts/${t.slice(`state/pi-sessions/pr-${f.pr}/`.length)}.gz`;
+      writeFileSync(join(dir, base), gzipSync(Buffer.from("damaged\n")));
+      const logs: string[] = [];
+      await reclose(f, [], logs);
+      expect(logs.some((l) => /holds the bytes .* already does: reused/.test(l))).toBe(false);
+      const mine = manifestOf(f).entries.filter((e) => e.kind === "transcript" && e.source === t);
+      const last = mine.at(-1)!;
+      expect(last.reused).toBeUndefined();
+      expect(last.archive).not.toBe(base);
+      expect(gunzipSync(readFileSync(join(dir, last.archive as string))).equals(bytes)).toBe(true);
+      expect(last.source_removed_at).toBeTruthy();
+      expect(existsSync(p)).toBe(false);
+    },
+  );
 });
 
-describe("a restore has priority over a running pass (§8.3)", () => {
+describe("a restore has priority over a running pass", () => {
   it("the strict mutex serves a priority waiter before every ordinary one", async () => {
     const m = new StrictMutex();
     const order: string[] = [];
@@ -822,7 +1178,7 @@ describe("a restore has priority over a running pass (§8.3)", () => {
   );
 });
 
-describe("the tick's restores yield to a priority restore (§8.3)", () => {
+describe("the tick's restores yield to a priority restore", () => {
   it(
     "a birth's restore queued during the tick's restores runs next; the remaining reopened PRs wait for the next tick",
     { timeout: HEAVY_TIMEOUT_MS },

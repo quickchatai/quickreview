@@ -100,6 +100,7 @@ import { classifyGitHubFailure } from "@quickchatai/pi-quickreview/src/githubcor
 import type { EscalationRecoveryRow, StateStore } from "./state.js";
 import type { EscalationConfig, EscalationRule, EscalationSeverityFloor } from "./config.js";
 import { codePath } from "@quickchatai/pi-quickreview/src/codespan.js";
+import { isMigrationPath } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { globBody } from "@quickchatai/pi-quickreview/src/glob.js";
 import { severityRank } from "@quickchatai/pi-quickreview/src/severityrank.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
@@ -255,6 +256,23 @@ export const MAX_ESCALATION_QUESTION = 400;
  * one would be a route to a whole-review ask. */
 export const MAX_ESCALATION_DECISION = 120;
 
+/** An `@` that GitHub would read as a mention: of a login or an `org/team`,
+ * with no word character before it. */
+const LIVE_MENTION_RE = /(?<![A-Za-z0-9_])@(?=[A-Za-z0-9])/g;
+
+/**
+ * `text` with every mention made inert: a zero-width space after the `@`, so
+ * the words read the same and GitHub notifies nobody. The target bound is the
+ * structured `target`, filtered against the operator's list; the prose beside
+ * it is the model's, and a comment body notifies every login it mentions — so
+ * a session's `question`, `why` and `decision`, and a finding title a rule
+ * turns into a decision, all go through this, and the note's one live mention
+ * is its target. The operator's own `why` is rendered verbatim, by design.
+ */
+export function withoutLiveMentions(text: string): string {
+  return text.replace(LIVE_MENTION_RE, "@\u200b");
+}
+
 /**
  * Invariant 2's belt, and it is only a belt.
  *
@@ -391,8 +409,12 @@ export function validateEscalationRequest(
   if (scopePath !== undefined && changedPaths !== undefined && !changedPaths.includes(scopePath)) {
     return { ok: false, refusal: "path-not-in-diff" };
   }
+  // A session's prose notifies nobody (`withoutLiveMentions`): the operator's
+  // list bounds who is reached, and that list is checked on `target` alone.
+  const prose = (v: unknown): string =>
+    origin === "session" ? withoutLiveMentions(str(v)) : str(v);
   const oneLine = (v: unknown): string =>
-    str(v).replace(/\s+/g, " ").slice(0, MAX_ESCALATION_QUESTION);
+    prose(v).replace(/\s+/g, " ").slice(0, MAX_ESCALATION_QUESTION);
   const question = oneLine(r.question);
   if (!question) return { ok: false, refusal: "no-question" };
   const why = oneLine(r.why);
@@ -492,9 +514,11 @@ const checkHits = (rule: EscalationRule, check: string): boolean =>
 const findingHits = (rule: EscalationRule, f: EscalationFacts["findings"][number]): boolean =>
   severityAtLeast(String(f.severity ?? ""), rule.min_severity as EscalationSeverityFloor);
 
-/** A `decision` name: whitespace collapsed, trimmed, capped. */
+/** A `decision` name: whitespace collapsed, trimmed, its mentions dead,
+ * capped. A decision is a session's words or a finding's title, both
+ * model-written, and it renders as prose. */
 function decisionName(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, MAX_ESCALATION_DECISION);
+  return withoutLiveMentions(text.replace(/\s+/g, " ").trim()).slice(0, MAX_ESCALATION_DECISION);
 }
 
 /** Did this rule's conditions all hold? A rule with no condition never fires
@@ -552,9 +576,7 @@ export function scopeForRule(rule: EscalationRule, facts: EscalationFacts): Esca
   if (rule.paths.length > 0) {
     const hit = facts.changed_paths.find((p) => pathHits(rule, p));
     if (hit)
-      return /(^|\/)migrations?\//i.test(hit)
-        ? { kind: "migration", path: hit }
-        : { kind: "code", path: hit };
+      return isMigrationPath(hit) ? { kind: "migration", path: hit } : { kind: "code", path: hit };
   }
   if (rule.min_severity) {
     // The first matching finding that yields a scope the PR admits (an anchor
@@ -863,6 +885,19 @@ function recoveryOutcome(
   };
 }
 
+/** The shortest wait before an obligation GitHub turned away is tried again. */
+const MIN_RETRY_MS = 30_000;
+
+/** When GitHub said to wait — a rate limit, or any answer carrying a
+ * retry-after — the instant an obligation it turned away is next due (never
+ * sooner than `MIN_RETRY_MS`); null when it said nothing, and the obligation
+ * is due at the next sweep. */
+function retryAt(error: unknown): string | null {
+  const failure = classifyGitHubFailure(error);
+  if (failure.retryAfterMs === undefined && failure.kind !== "rate_limited") return null;
+  return new Date(Date.now() + Math.max(MIN_RETRY_MS, failure.retryAfterMs ?? 0)).toISOString();
+}
+
 /** A 422 is the existing terminal policy; network/5xx failures still owe the queue write. */
 function terminalRequestFailure(error: unknown): boolean {
   const status =
@@ -891,8 +926,10 @@ async function continueEscalation(
   activeEscalations.set(store, busy);
   if (busy.has(row.pr)) return recoveryOutcome(row, false);
   busy.add(row.pr);
-  const note = (error: string): void => {
-    if (journal) store.noteEscalationRecovery(row, error);
+  /** Record why the obligation is still owed; `due` is when GitHub said to
+   * come back (`retryAt`), else it is due at the next sweep. */
+  const note = (error: string, due: string | null = null): void => {
+    if (journal) store.noteEscalationRecovery(row, error, due);
   };
   const finish = (): void => {
     if (journal) store.finishEscalationRecovery(row);
@@ -910,13 +947,18 @@ async function continueEscalation(
     if (row.phase === "posting") {
       let found: { id: number } | null | undefined;
       let readError: string | undefined;
+      let readDue: string | null = null;
       try {
         found = await adapter.findEscalationComment?.(row.pr, row.head_sha, row.marker, row.body);
       } catch (error) {
         readError = `comment read unavailable: ${String(error)}`;
+        readDue = retryAt(error);
       }
       if (!found) {
-        note(readError ?? "comment delivery remains unknown; no matching marker confirmed");
+        note(
+          readError ?? "comment delivery remains unknown; no matching marker confirmed",
+          readDue,
+        );
         store.logEvent("escalation_comment_unknown", row.pr, {
           target: row.target,
           scope_key: row.scope_key,
@@ -971,9 +1013,9 @@ async function continueEscalation(
             store.retryEscalationComment(
               row,
               `comment POST refused: ${String(error)}`,
-              new Date(Date.now() + Math.max(30_000, error.retryAfterMs ?? 0)).toISOString(),
+              new Date(Date.now() + Math.max(MIN_RETRY_MS, error.retryAfterMs ?? 0)).toISOString(),
             );
-        } else note(`comment POST outcome unknown: ${String(error)}`);
+        } else note(`comment POST outcome unknown: ${String(error)}`, retryAt(error));
         store.logEvent("escalation_comment_failed", row.pr, {
           target: row.target,
           scope_key: row.scope_key,
@@ -987,11 +1029,14 @@ async function continueEscalation(
       if (result.blocked) {
         // pr-unreadable is a failed GitHub read inside the guard, not a
         // decision about the PR: the obligation stays owed and is retried.
+        // A rate limit behind that read is retried on GitHub's terms.
         if (journal && result.blocked === "pr-unreadable")
           store.retryEscalationComment(
             row,
             `comment blocked: ${result.blocked}`,
-            new Date(Date.now() + 30_000).toISOString(),
+            new Date(
+              Date.now() + Math.max(MIN_RETRY_MS, result.blockedBy?.retryAfterMs ?? 0),
+            ).toISOString(),
           );
         else finish();
         store.logEvent("escalation_blocked", row.pr, {
@@ -1046,7 +1091,7 @@ async function continueEscalation(
           else note(`reviewer request not executed: ${result.blocked ?? "dry run"}`);
         } catch (error) {
           if (terminalRequestFailure(error)) finish();
-          else note(`reviewer request pending: ${String(error)}`);
+          else note(`reviewer request pending: ${String(error)}`, retryAt(error));
           store.logEvent("escalation_request_failed", row.pr, {
             target: row.target,
             scope_key: row.scope_key,
@@ -1188,7 +1233,13 @@ export async function deliverEscalations(
     const req = v.request;
     const key = scopeKey(req.scope);
     const pending = store.escalationRecovery(args.pr, req.target, key);
-    if (pending) {
+    // A row still `prepared` never reached GitHub. One for an older head is
+    // superseded below by this round's note (`prepareEscalationRecovery`),
+    // never continued in its place: its body quotes that head's verdict and
+    // round, and its comment is anchored to a commit posting guard 5 refuses.
+    // A row in `posting` may have landed and one in `request_pending` did: those
+    // are continued whatever the head, so nothing is ever posted twice.
+    if (pending && !(pending.phase === "prepared" && pending.head_sha !== args.head_sha)) {
       // A replay in dry-run must leave the preexisting live obligation untouched.
       outcomes.push(
         deps.dryRun ? recoveryOutcome(pending, false) : await continueEscalation(deps, pending),

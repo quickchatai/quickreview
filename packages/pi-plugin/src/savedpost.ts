@@ -67,7 +67,7 @@ export async function postAssembled(o: {
   const res: PostResult = !id.ok
     ? id
     : o.skipped > 0 && o.review.comments.length === 0 && !o.review.bodyFindings
-      ? { ok: true, posted: 0, skipped: o.skipped, url: null }
+      ? { ok: true, posted: 0, skipped: o.skipped, url: null, nothing: true }
       : await postReviewToPr({
           repo: o.repo,
           number: o.pr,
@@ -108,10 +108,13 @@ export async function postAssembled(o: {
       failed: false,
       post: { ok: true, posted: res.posted, skipped: res.skipped, url: res.url },
       line:
-        res.posted === 0
+        res.posted === 0 && res.nothing === true
           ? `Nothing posted: ${res.skipped} comment${res.skipped === 1 ? " is" : "s are"} already on the PR.`
-          : `Posted ${res.posted} comment${res.posted === 1 ? "" : "s"} to PR #${o.pr} (comment-only review)` +
-            `${res.skipped ? `, ${res.skipped} already there` : ""}${res.url ? `: ${res.url}` : ""}`,
+          : res.posted === 0
+            ? `Posted the review body to PR #${o.pr} (comment-only review)` +
+              `${res.skipped ? `, ${res.skipped} comment${res.skipped === 1 ? " was" : "s were"} already there` : ""}${res.url ? `: ${res.url}` : ""}`
+            : `Posted ${res.posted} comment${res.posted === 1 ? "" : "s"} to PR #${o.pr} (comment-only review)` +
+              `${res.skipped ? `, ${res.skipped} already there` : ""}${res.url ? `: ${res.url}` : ""}`,
     };
   return {
     failed: true,

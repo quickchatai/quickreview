@@ -21,17 +21,18 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   COMPANION_DEFAULTS,
+  loadConfig,
   parseConfig,
   SCAN_IMAGE_DEFAULT,
   resolveCompanionPaths,
   type ScanSandboxConfig,
 } from "../src/config.js";
-import { appStamp, BAKED_PATHS } from "../src/appstamp.js";
+import { appStamp, BAKED_PATHS, scanDockerignoreRules } from "../src/appstamp.js";
 import {
   agentModelFlags,
   parseAgentFile,
@@ -52,13 +53,16 @@ import {
   buildScanImage,
   effectiveSandbox,
   hostPiProbe,
+  hostProbeCommand,
   loginProblem,
   renderDoctor,
   scanDoctor,
   SCAN_AUTH_COPY_SCRIPT,
+  LOGIN_SUMMARY_SCRIPT,
   loginInPi,
   scanLoginRoute,
   scanMounts,
+  scanConfigSource,
   scanRunArgv,
   writeStartedFile,
   type DoctorRoute,
@@ -69,8 +73,10 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import { HOST_CHECKOUT_ENV, scanOwnConfig } from "../src/scanenv.js";
 import {
   SCAN_ROUTE_SCRIPT,
   checkoutOf,
@@ -81,6 +87,8 @@ import {
   scanTranscriptsDir,
 } from "../src/scancli.js";
 import { repoScanHome, stateHome } from "../src/install.js";
+import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
+import { piCliPath } from "../src/picli.js";
 import {
   CompanionLifecycle,
   imageBuildProblem,
@@ -236,18 +244,30 @@ describe("the build stamp", () => {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l !== "" && !l.startsWith("#"));
-    expect(ignore[0]).toBe("*");
-    expect(ignore.filter((l) => l.startsWith("!")).sort()).toEqual(
-      BAKED_PATHS.map((p) => `!${p}`).sort(),
-    );
-    // What the stamp never descends, the image never copies.
-    expect(ignore.slice(-2)).toEqual(["**/node_modules", "**/.git"]);
+    // One source: the ignore file is the rules derived from BAKED_PATHS, in order.
+    expect(ignore).toEqual(scanDockerignoreRules());
     const dockerfile = readFileSync(resolve(root, "docker/companion/Dockerfile"), "utf8");
     for (const p of BAKED_PATHS.filter((x) => x !== "docker/companion"))
       expect(dockerfile, p).toMatch(new RegExp(`^COPY [^\\n]*\\b${p}\\b`, "m"));
     expect(dockerfile).toContain(`LABEL ${STAMP_LABEL}="\${BUILD_SHA}"`);
     expect(dockerfile).toContain(`WORKDIR /workspace`);
     expect(dockerfile).toMatch(/npm ci --omit=dev/);
+  });
+
+  // pi's grep and find run ripgrep and fd from the PATH, and otherwise
+  // download them into the pi home, which in a scan is a tmpfs they cannot
+  // run from.
+  // MUTATION: drop `ripgrep` or `fd-find` from the image's apt line — this fails.
+  it("carries ripgrep and fd from the distro, so pi's grep and find never fetch helpers", () => {
+    const dockerfile = readFileSync(resolve(root, "docker/companion/Dockerfile"), "utf8");
+    const packages = dockerfile
+      .replace(/\\\n/g, " ")
+      .split("\n")
+      .filter((l) => /^RUN apt-get update && apt-get install /.test(l))
+      .join(" ")
+      .split(/\s+/);
+    expect(packages).toContain("ripgrep");
+    expect(packages).toContain("fd-find");
   });
 });
 
@@ -265,7 +285,14 @@ describe("the companion image build", () => {
       docker,
       { HOME: "/host/home" },
       () => {},
-      { exists: () => true, read: () => undefined, mode: () => undefined },
+      {
+        exists: () => true,
+        read: (p) =>
+          p === "/host/rs/docker/Dockerfile.dockerignore"
+            ? readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8")
+            : undefined,
+        mode: () => undefined,
+      },
       () => "0123456789abcdef",
       "docker",
       // The assembled release context is the checkout itself here, so the
@@ -303,7 +330,14 @@ describe("the companion image build", () => {
   });
 
   it("needs no host build: the release image compiles the app itself", () => {
-    expect(imageBuildProblem("/ctx", (p) => p === "/ctx/docker/Dockerfile")).toBeNull();
+    // A checkout's context, nothing built: no dist/, no node_modules.
+    const ignore = readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8");
+    expect(
+      imageBuildProblem("/ctx", {
+        exists: (p) => p.startsWith("/ctx/") && !/\/(dist|node_modules)(\/|$)/.test(p),
+        read: (p) => (p === "/ctx/docker/Dockerfile.dockerignore" ? ignore : undefined),
+      }),
+    ).toBeNull();
   });
 });
 
@@ -333,7 +367,12 @@ describe("the one-shot entrypoint mode", () => {
     mkdirSync(join(home, ".pi", "agent"), { recursive: true });
     execFileSync(process.execPath, ["-"], {
       input: m[1],
-      env: { PATH: process.env.PATH ?? "", HOME: home, QCR_ENTRY_MODE: "oneshot" },
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        QCR_ENTRY_MODE: "oneshot",
+        QCR_PI_SETTINGS_LIB: resolve(root, "docker/pi-settings-lib.cjs"),
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const settings = JSON.parse(
@@ -450,6 +489,9 @@ describe("the scan container's argv", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       "--env",
       "OPENVIKING_URL=http://198.51.100.1:1933",
       "--env",
@@ -528,10 +570,21 @@ describe("the scan container's argv", () => {
     expect(() => loginInPi("x'; rm -rf /")).toThrow(/provider/);
   });
 
-  it("`qcr scan login` with the companion running: pi inside the companion", async () => {
+  // The running companion is the release image, which carries no pi on the
+  // PATH (docker/Dockerfile asserts that): the login runs the image's one pi.
+  // MUTATION: build the exec route's script with `loginInPi(provider)` — this fails.
+  it("`qcr scan login` with the companion running: the release image's own pi inside the companion", async () => {
     const r = await scanLoginRoute(companionDocker("true"), SANDBOX, companionOf);
     expect(r.route).toBe("exec");
-    expect(r.argv).toEqual(["exec", "-it", "qcr-companion", ...LOGIN]);
+    expect(r.argv).toEqual([
+      "exec",
+      "-it",
+      "qcr-companion",
+      ...loginInPi(undefined, "/opt/qcr/node_modules/.bin/pi"),
+    ]);
+    expect(r.argv.at(-1)).toMatch(
+      /tmux new-session -d -s "\$s" \/opt\/qcr\/node_modules\/\.bin\/pi /,
+    );
     expect(r.say).toMatch(/running/);
     expect(r.say).toMatch(/qcr-companion/);
   });
@@ -729,6 +782,7 @@ describe("asking the scan image over the companion's login", () => {
     expect(envs).toEqual([
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
     ]);
     // The script's own arguments follow it, empty ones kept in place.
     expect(argv.slice(argv.indexOf("img"))).toEqual([
@@ -1007,6 +1061,108 @@ describe("the sandboxed launch", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
   });
 
+  // The deadline is judged after an inspect, which takes time of its own: the
+  // driver may say it started while docker is being asked whether it runs.
+  // MUTATION: remove the read before `rm -f` at the deadline — the driver
+  // that answered in time has its container removed and this fails.
+  it("a driver whose outcome landed while the last inspect ran is not removed: its outcome stands", async () => {
+    const { home, calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => {
+        if (a[0] !== "inspect") return undefined;
+        // This inspect crosses the deadline; the driver answers during it.
+        clock.t += 10_000;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return { ...OK, stdout: "true\n" };
+      },
+      (a) => (a[0] === "rm" ? OK : undefined),
+    ]);
+    expect(await detach(["start", "--key", "K"])).toEqual({
+      ok: true,
+      run: RUN,
+      log: join(home, "scan/driver.log"),
+      container: "qcr-scan-default-tok1",
+    });
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+  });
+
+  // Honest-unknown: a removal docker did not confirm is not reported as one.
+  // MUTATION: ignore the `rm -f` result at the deadline — the refusal says
+  // "its container was removed" over a failed removal and this fails.
+  it("a container the deadline could not remove is said to be possibly still running, with the command", async () => {
+    const { calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) =>
+        a[0] === "rm" ? fail("Error response from daemon: cannot remove: device busy") : undefined,
+    ]);
+    const r = await detach(["start", "--key", "K"]);
+    expect(r).toMatchObject({ ok: false });
+    const why = (r as { errors: string[] }).errors[0]!;
+    expect(why).toMatch(/did not say it started within 10s/);
+    expect(why).not.toMatch(/was removed/);
+    expect(why).toMatch(
+      /could not be removed \(Error response from daemon: cannot remove: device busy\)/,
+    );
+    expect(why).toMatch(/may still be running/);
+    expect(why).toMatch(/docker rm -f qcr-scan-default-tok1/);
+    expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
+  });
+
+  // A removal that failed leaves a driver that said it started in the
+  // meantime running: its run is the outcome, not a refusal.
+  it("a driver that says it started while its removal failed is the outcome", async () => {
+    const { home, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) => {
+        if (a[0] !== "rm") return undefined;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return fail("docker timed out after 20000 ms");
+      },
+    ]);
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+  });
+
+  // Sibling of the deadline: a `docker run` that failed may still have made
+  // its container, and a removal docker refused leaves it there.
+  // MUTATION: ignore the `rm -f` result after a failed `docker run` — the
+  // refusal never says a container may be left, and this fails.
+  it("a failed docker run whose container could not be removed says so; one that made none does not", async () => {
+    const left = setup([
+      stamped("s1"),
+      (a) =>
+        a[0] === "run" && a.includes("--detach")
+          ? fail("docker timed out after 10000 ms")
+          : undefined,
+      (a) => (a[0] === "rm" ? fail("Cannot connect to the Docker daemon") : undefined),
+    ]);
+    const r = await left.detach(["start", "--key", "K"]);
+    expect((r as { errors: string[] }).errors[0]).toMatch(
+      /could not start: docker timed out .*qcr-scan-default-tok1 could not be removed \(Cannot connect to the Docker daemon\).*docker rm -f qcr-scan-default-tok1/,
+    );
+    const none = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" && a.includes("--detach") ? fail("invalid mount config") : undefined),
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
+    ]);
+    expect(await none.detach(["start", "--key", "K"])).toEqual({
+      ok: false,
+      errors: ["the scan container could not start: invalid mount config"],
+    });
+  });
+
   it("refuses an image built from other code, and says how to rebuild it", async () => {
     const { calls, detach } = setup([stamped("old0")]);
     const r = await detach(["start", "--key", "K"]);
@@ -1059,20 +1215,70 @@ describe("the sandboxed launch", () => {
       ok: false,
       errors: [expect.stringMatching(/^no reviewed repo is set/)],
     });
-    const noConfig = setup([], { configSource: () => undefined });
+    const noConfig = setup([], {
+      configSource: () => ({ error: "no config at /x/config.toml (named by QCR_CONFIG)" }),
+    });
     expect(await noConfig.detach(["start", "--key", "K"])).toEqual({
       ok: false,
-      errors: [
-        "no live config to hand the scan container — `qcr install where` shows where it is looked for",
-      ],
+      errors: ["no config at /x/config.toml (named by QCR_CONFIG)"],
     });
     expect(noConfig.calls).toEqual([]);
+  });
+
+  // An install with no config of its own scans on the shipped defaults: the
+  // preview prices that, so the start runs it too. The container is handed no
+  // config (a stale copy is cleared), and reads its own image's shipped
+  // defaults, exactly as the host's scan reads them.
+  // MUTATION: refuse a null configSource in dockerDetach again ("no live
+  // config to hand the scan container") — this fails.
+  it("with no config of the install's own, starts on the shipped defaults, handing the container none", async () => {
+    const mirror = join(dir, ".local/state/qcr-operator/default/scan-config");
+    mkdirSync(mirror, { recursive: true });
+    writeFileSync(join(mirror, "config.toml"), "# a stale copy\n");
+    const { home, calls, detach } = setup(
+      [
+        stamped("s1"),
+        (a) => {
+          if (!isDriverRun(a)) return undefined;
+          const inside = a.find((x) => x.startsWith(`${STARTED_FILE_ENV}=`))!.split("=")[1]!;
+          writeStartedFile(join(home, inside.slice("/qcr-state/".length)), {
+            ok: true,
+            run: RUN as never,
+            log: "/qcr-state/scan/driver.log",
+          });
+          return OK;
+        },
+      ],
+      { configSource: () => null },
+    );
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+    const run = calls.find(isDriverRun)!;
+    expect(run.filter((x) => x.startsWith("QCR_CONFIG="))).toEqual([]);
+    expect(existsSync(join(mirror, "config.toml"))).toBe(false);
+  });
+
+  // The host side of the same rule: the config a scan container is handed is
+  // the one the host's scan reads (oneShotConfigFile).
+  // MUTATION: answer `existsSync(located) ? located : undefined` again in
+  // scanConfigSource — the zero-config case is no longer null and this fails.
+  it("scanConfigSource: the install's own file, null for the shipped defaults, or why there is none", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const env = { HOME: dir, QCR_CONFIG_HOME: configHome };
+    expect(scanConfigSource(env, root)).toBeNull();
+    writeFileSync(join(configHome, "config.toml"), "");
+    expect(scanConfigSource(env, root)).toBe(join(configHome, "config.toml"));
+    expect(scanConfigSource({ ...env, QCR_CONFIG: join(dir, "missing.toml") }, root)).toEqual({
+      error: expect.stringMatching(/named by QCR_CONFIG/),
+    });
   });
 
   it("a refused docker run is a refusal with docker's reason", async () => {
     const { detach } = setup([
       stamped("s1"),
       (a) => (a[0] === "run" ? fail("docker: Error response from daemon: Conflict.") : undefined),
+      // A refused run made no container: docker's answer to its removal.
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
     ]);
     expect(await detach(["start", "--key", "K"])).toEqual({
       ok: false,
@@ -1156,7 +1362,50 @@ describe("the sandboxed launch", () => {
     expect(calls.some(isDriverRun)).toBe(false);
   });
 
-  it("the doctor's probe copy brings the login's models.json along, as the SDK runner does", () => {
+  // Honest-unknown: only a login file that is not there is no login. One that
+  // is there and cannot be read is an error, which the launch and the doctor
+  // report as "cannot be read", never as "no pi login — run qcr scan login".
+  // MUTATION: swallow every read error in LOGIN_SUMMARY_SCRIPT (`catch {}`)
+  // — the unreadable file prints `{}` and this fails.
+  it("the login summary script reads a missing auth.json as no login, an unreadable one as an error", () => {
+    const stub = join(dir, "app");
+    mkdirSync(join(stub, "dist/src"), { recursive: true });
+    writeFileSync(
+      join(stub, "dist/src/piauthcopy.js"),
+      "export function loginSummary(raw) { return JSON.parse(raw); }\n",
+    );
+    const script = LOGIN_SUMMARY_SCRIPT.replace(SCANBOX.app, stub);
+    const summary = (agentDir: string) => {
+      try {
+        const stdout = execFileSync("node", ["--input-type=module", "-e", script, agentDir], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { ok: true, stdout: stdout.trim(), stderr: "" };
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string };
+        return { ok: false, stdout: String(e.stdout ?? "").trim(), stderr: String(e.stderr ?? "") };
+      }
+    };
+    const none = join(dir, "no-login");
+    mkdirSync(none);
+    expect(summary(none)).toEqual({ ok: true, stdout: "{}", stderr: "" });
+    // A file that is there and cannot be read (here: a directory by its name).
+    const unreadable = join(dir, "unreadable");
+    mkdirSync(join(unreadable, "auth.json"), { recursive: true });
+    const r = summary(unreadable);
+    expect(r.ok).toBe(false);
+    expect(r.stdout).toBe("");
+    expect(r.stderr.trim().split("\n").at(-1)).toMatch(/auth\.json cannot be read: .*EISDIR/);
+  });
+
+  // The route the probe asks was resolved over the login's whole catalog
+  // (packages/pi-plugin/src/reviewhost.ts `CATALOG_FILES`, the person's own
+  // providers and the models pi learned since its build): the probe's pi reads
+  // the same one, or it may not know the model the route named.
+  // MUTATION: copy only models.json in SCAN_AUTH_COPY_SCRIPT — the learned
+  // models' overlay is missing from the probe's agent dir and this fails.
+  it("the doctor's probe copy brings the login's whole catalog along, as the route and the SDK runner read it", () => {
     const stub = join(dir, "app");
     mkdirSync(join(stub, "dist/src"), { recursive: true });
     writeFileSync(join(stub, "dist/src/scanauth.js"), "export function syncScanAuthFromEnv() {}\n");
@@ -1164,12 +1413,23 @@ describe("the sandboxed launch", () => {
     const dst = join(dir, "login-dst");
     mkdirSync(src);
     mkdirSync(dst);
-    writeFileSync(join(src, "models.json"), '{"providers":{}}');
+    expect(CATALOG_FILES.length).toBeGreaterThan(1);
+    for (const name of CATALOG_FILES) writeFileSync(join(src, name), `{"from":"${name}"}`);
     const script = SCAN_AUTH_COPY_SCRIPT.replace(SCANBOX.app, stub);
     execFileSync("node", ["--input-type=module", "-e", script], {
       env: { ...process.env, [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
     });
-    expect(readFileSync(join(dst, "models.json"), "utf8")).toBe('{"providers":{}}');
+    for (const name of CATALOG_FILES)
+      expect(readFileSync(join(dst, name), "utf8"), name).toBe(`{"from":"${name}"}`);
+    // A catalog file the login does not have is simply not there.
+    const bare = join(dir, "login-bare");
+    const bareDst = join(dir, "login-bare-dst");
+    mkdirSync(bare);
+    mkdirSync(bareDst);
+    execFileSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, [SCAN_AUTH_SRC_ENV]: bare, PI_CODING_AGENT_DIR: bareDst },
+    });
+    expect(readdirSync(bareDst)).toEqual([]);
   });
 
   it("mounts the profiles beside an explicit QCR_CONFIG where the container's config looks for them", async () => {
@@ -1460,6 +1720,29 @@ describe("the sandboxed launch", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
   });
 
+  // `--mount` reads a source that is not absolute as a volume name: a
+  // relative checkout the host found must reach the container as a bind of
+  // that same checkout, never a volume docker invents by that name.
+  // MUTATION: take `deps.reviewedRepo.trim()` as given in dockerDetach — this fails.
+  it("binds a relative checkout path as the absolute checkout it names", async () => {
+    const asked: string[] = [];
+    const repo = join(dir, "app");
+    const rel = relative(process.cwd(), repo);
+    const { calls, detach } = setup([stamped("s1"), (a) => (a[0] === "run" ? OK : undefined)], {
+      reviewedRepo: rel,
+      gitDirs: (r) => {
+        asked.push(r);
+        return { ok: true, mounts: [] };
+      },
+      timeoutMs: 1_000,
+    });
+    await detach(["start", "--key", "K"]);
+    const run = calls.find(isDriverRun)!;
+    expect(run).toContain(`type=bind,src=${repo},dst=/reviewed-repo,readonly`);
+    expect(run.some((a) => a.startsWith("type=volume,src=") && a.includes(rel))).toBe(false);
+    expect(asked).toEqual([repo]);
+  });
+
   it("refuses a host path docker's --mount cannot spell", async () => {
     const repo = join(dir, "a,b");
     mkdirSync(repo, { recursive: true });
@@ -1487,6 +1770,93 @@ describe("the driver inside the sandbox", () => {
     );
     expect(env.QCR_REVIEWED_REPO).toBe("/reviewed-repo");
     expect(env.QCR_TRACKER_DIR).toBeUndefined();
+  });
+
+  // The release image's wrapper runs every repository's scan in a container
+  // of its own, each checkout mounted at /repo, over one state volume. The
+  // wrapper names the host checkout it mounted, and that keys the repo's own
+  // scan home under the volume's state home: `qcr scan findings` in one
+  // checkout never reads another's. The clone route's scan container names
+  // none: its host already mounted that repo's own home.
+  // MUTATION: drop HOST_CHECKOUT_ENV from scanEnv's sandbox branch — the two
+  // repos share one state home and this fails.
+  it("in the release wrapper's container, each host checkout keeps its own scan home under the volume", () => {
+    const volume = {
+      [IN_SANDBOX_ENV]: "1",
+      QCR_REVIEWED_REPO: "/repo",
+      QCR_ROOT: "/opt/qcr",
+      QCR_STATE_HOME: "/opt/qcr/state/home",
+      HOME: "/home/qcr",
+    };
+    const at = (host: string) =>
+      scanEnv({ ...volume, [HOST_CHECKOUT_ENV]: host }, "/reviewed-repo", () => ({
+        reviewed_repo_dir: "",
+        tracker_dir: "",
+      }));
+    const a = at("/home/u/src/app");
+    const b = at("/home/u/src/other");
+    expect(a.QCR_REVIEWED_REPO).toBe("/repo");
+    expect(a.QCR_STATE_HOME).toBe(repoScanHome(volume, "/home/u/src/app"));
+    expect(a.QCR_STATE_HOME!.startsWith("/opt/qcr/state/home/repos/app-")).toBe(true);
+    expect(b.QCR_STATE_HOME).not.toBe(a.QCR_STATE_HOME);
+    // the clone route's container: the state home its host mounted, as given
+    expect(scanEnv(volume, "/reviewed-repo").QCR_STATE_HOME).toBe("/opt/qcr/state/home");
+    // `qcr open scan` through the wrapper (no sandbox marker) reads where the
+    // scan wrote
+    const { [IN_SANDBOX_ENV]: _marker, QCR_REVIEWED_REPO: _repo, ...openEnv } = volume;
+    expect(
+      scanTranscriptsDir(
+        { ...openEnv, [HOST_CHECKOUT_ENV]: "/home/u/src/app" },
+        "/reviewed-repo",
+        () => ({ reviewed_repo_dir: "", tracker_dir: "" }),
+        () => "/repo",
+      ),
+    ).toBe(join(a.QCR_STATE_HOME!, "scan", "transcripts"));
+  });
+
+  // A scan reads none of Slack: the Slack token files `loadConfig` demands
+  // must not put a valid config's scan sandbox, login volume and companion
+  // checkout on the defaults (the companion does not even mount them).
+  // MUTATION: read `loadConfig` again in scanOwnConfig (or as scanEnv's
+  // default companionOf) — Slack's missing token refuses the whole config,
+  // the defaults stand in, and this fails.
+  it("a Slack set up halfway leaves the scan's own config in force", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const theirs = join(dir, "repo-a");
+    mkdirSync(theirs);
+    writeFileSync(
+      join(configHome, "config.toml"),
+      [
+        "[owner]",
+        'slack_id = "U1"',
+        "[slack]",
+        "enabled = true",
+        'channel = "C1"',
+        "[slack.users]",
+        'U1 = "someone"',
+        "[scan]",
+        'sandbox = "host"',
+        'pihome_volume = "my-pihome"',
+        "[companion]",
+        `reviewed_repo_dir = ${JSON.stringify(theirs)}`,
+        "",
+      ].join("\n"),
+    );
+    const host = {
+      QCR_ROOT: root,
+      HOME: dir,
+      XDG_STATE_HOME: join(dir, "state"),
+      QCR_CONFIG_HOME: configHome,
+    };
+    // the daemon's loader refuses it: no Slack token file
+    expect(() => loadConfig(join(configHome, "config.toml"))).toThrow(/token file/);
+    const cfg = scanOwnConfig(host, root);
+    expect(cfg?.scan_sandbox).toMatchObject({ sandbox: "host", pihome_volume: "my-pihome" });
+    // scanEnv's own read of [companion]: outside any checkout, its checkout
+    expect(scanEnv(host, "/reviewed-repo", undefined, () => null).QCR_REVIEWED_REPO).toBe(theirs);
+    // no config of the install's own: none, and the shipped defaults stand in
+    expect(scanOwnConfig({ ...host, QCR_CONFIG_HOME: join(dir, "none") }, root)).toBeNull();
   });
 
   it("on the host outside any checkout the [companion] checkout and tracker still fill in", () => {
@@ -1536,6 +1906,16 @@ describe("the driver inside the sandbox", () => {
     // a state home the person named is kept
     const named = scanEnv({ ...host, QCR_STATE_HOME: "/mine" }, "/reviewed-repo", noConfig, here);
     expect(named.QCR_STATE_HOME).toBe("/mine");
+    // a relative one names nothing (the locator ignores it): the repo's own
+    // MUTATION: test `env.QCR_STATE_HOME?.trim()` again in scanEnv's `own` —
+    // this fails.
+    const relative = scanEnv(
+      { ...host, QCR_STATE_HOME: "rel/state" },
+      "/reviewed-repo",
+      noConfig,
+      here,
+    );
+    expect(relative.QCR_STATE_HOME).toBe(repoScanHome(host, top));
     // a checkout the env names wins, over the global home
     const set = scanEnv(
       { ...host, QCR_REVIEWED_REPO: "/host/app" },
@@ -1697,6 +2077,20 @@ describe("qcr scan doctor", () => {
     (a: string[]) => (a[0] === "run" ? { ...OK, stdout: "OK\n" } : undefined),
   ];
   const probeOf = (calls: string[][]) => calls.find((c) => c[0] === "run" && !isLoginRead(c));
+  // The probe's pi reads nothing but its one line: no session, extension,
+  // tool, context file, skill, prompt template or MCP server.
+  // MUTATION: drop `--no-context-files` from probeArgv — an AGENTS.md beside
+  // the probe would reach the model, and both probe argv pins fail.
+  const PROBE_ISOLATION = [
+    "-p",
+    "--no-session",
+    "--no-extensions",
+    "--no-tools",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-mcp",
+  ];
 
   it("passes every check on a ready machine, and says what it probed", async () => {
     const { report, calls, repo } = doctor(all);
@@ -1737,6 +2131,9 @@ describe("qcr scan doctor", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       // the copy judges the route's logins only, as the check before it does
       "--env",
       `${SCAN_AUTH_PROVIDERS_ENV}=["made-up"]`,
@@ -1745,9 +2142,7 @@ describe("qcr scan doctor", () => {
       "-c",
       'node --input-type=module -e "$0" && exec pi "$@"',
       SCAN_AUTH_COPY_SCRIPT,
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -1782,6 +2177,30 @@ describe("qcr scan doctor", () => {
       ok: false,
       fix: "qcr scan login",
     });
+    expect(calls.some((c) => c[0] === "run")).toBe(false);
+  });
+
+  // Honest-unknown: an inspect that failed for another reason (docker's
+  // permissions, a daemon that timed out) says nothing of whether the volume
+  // exists, so it is never "never logged in" with the login fix.
+  // MUTATION: report every failed `volume inspect` in pihomeCheck as a
+  // missing volume — this fails.
+  it("a volume docker could not inspect is said so, never read as never logged in", async () => {
+    const { report, calls } = doctor([
+      all[0]!,
+      all[1]!,
+      (a) =>
+        a[0] === "volume"
+          ? fail("permission denied while trying to connect to the Docker daemon socket")
+          : undefined,
+    ]);
+    const pihome = (await report).checks.find((c) => c.check === "pihome")!;
+    expect(pihome.ok).toBe(false);
+    expect(pihome.detail).toMatch(
+      /companion-pihome cannot be inspected: permission denied while trying to connect/,
+    );
+    expect(pihome.detail).not.toMatch(/never logged in|does not exist/);
+    expect(pihome.fix).not.toBe("qcr scan login");
     expect(calls.some((c) => c[0] === "run")).toBe(false);
   });
 
@@ -1906,6 +2325,27 @@ describe("qcr scan doctor", () => {
     expect(r.checks[1]!.detail).toMatch(/not checked/);
   });
 
+  // The doctor checks, and names, the checkout a launch would mount.
+  // MUTATION: take `d.reviewedRepo.trim()` as given in repoCheck — this fails.
+  it("checks a relative checkout path as the absolute checkout it names", async () => {
+    const asked: string[] = [];
+    const repo = join(dir, "app");
+    mkdirSync(repo, { recursive: true });
+    const r = await doctor(all, {
+      reviewedRepo: relative(process.cwd(), repo),
+      gitDirs: (p) => {
+        asked.push(p);
+        return { ok: true, mounts: [] };
+      },
+    }).report;
+    expect(asked).toEqual([repo]);
+    expect(r.reviewed_repo).toBe(repo);
+    expect(r.checks.find((c) => c.check === "reviewed_repo")).toMatchObject({
+      ok: true,
+      detail: repo,
+    });
+  });
+
   it("no reviewed repo, a repo git cannot read, and no saved cut each fail with their fix", async () => {
     const r1 = await doctor(all, { reviewedRepo: "" }).report;
     expect(r1.checks.find((c) => c.check === "reviewed_repo")).toMatchObject({ ok: false });
@@ -1934,9 +2374,7 @@ describe("qcr scan doctor", () => {
     expect(r.checks.map((c) => c.check)).toEqual(["pi", "reviewed_repo", "unit_cut"]);
     expect(r.ok).toBe(true);
     expect(pis[0]).toEqual([
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -1958,6 +2396,57 @@ describe("qcr scan doctor", () => {
     // with none handed, the child has this process's own
     const plain = hostPiProbe(undefined, process.execPath);
     expect((await plain(print, { timeoutMs: 20_000 })).stdout).toBe("unset");
+  });
+
+  // The scan runs the pinned pi (src/picli.ts: the SDK it imports, and that
+  // package's own bin for a child): the probe asks that pi, never one that
+  // happens to be on the PATH (none at all in the release image).
+  // MUTATION: default hostPiProbe's command to `pi` (a PATH lookup) — the
+  // PATH's stand-in answers "path-pi" and this fails.
+  it("the host probe runs the pinned pi under this node, never a pi on the PATH", async () => {
+    expect(hostProbeCommand()).toEqual({ command: process.execPath, prefix: [piCliPath()] });
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "pi"), "#!/bin/sh\necho path-pi\n", { mode: 0o755 });
+    const pinned = join(dir, "pinned-cli.mjs");
+    writeFileSync(pinned, 'process.stdout.write("pinned " + process.argv.slice(2).join(" "));\n');
+    const probe = hostPiProbe(
+      { PATH: `${bin}:${process.env.PATH ?? ""}` },
+      undefined,
+      () => pinned,
+    );
+    const r = await probe(["--version"], { timeoutMs: 20_000 });
+    expect(r).toMatchObject({ ok: true, stdout: "pinned --version" });
+    // Not installed: an answer naming why, never a throw.
+    const missing = hostPiProbe(undefined, undefined, () => {
+      throw new Error("pi SDK package not found");
+    });
+    expect(await missing(["--version"], { timeoutMs: 20_000 })).toMatchObject({
+      ok: false,
+      stderr: expect.stringMatching(/the pinned pi cannot be found: pi SDK package not found/),
+    });
+  });
+
+  // The probe sends a model one fixed line: nothing of the checkout the
+  // doctor was typed in (its AGENTS.md, .pi/ settings, skills, prompts) may
+  // reach that model, and it gets no tool to act with.
+  // MUTATION: drop `cwd` from hostPiProbe's runCommand call — the child runs
+  // in this process's cwd and this fails.
+  it("the host probe's pi runs in an empty private directory, removed after", async () => {
+    const script = join(dir, "where.mjs");
+    writeFileSync(
+      script,
+      'import { readdirSync } from "node:fs";\n' +
+        "process.stdout.write(JSON.stringify({ cwd: process.cwd(), entries: readdirSync(process.cwd()) }));\n",
+    );
+    const probe = hostPiProbe(undefined, undefined, () => script);
+    const r = await probe([], { timeoutMs: 20_000 });
+    expect(r.ok).toBe(true);
+    const seen = JSON.parse(r.stdout) as { cwd: string; entries: string[] };
+    expect(seen.entries).toEqual([]);
+    expect(seen.cwd).not.toBe(process.cwd());
+    expect(seen.cwd).toMatch(/qcr-scan-probe-[^/]+$/);
+    expect(existsSync(seen.cwd)).toBe(false);
   });
 
   it("with sandbox = host and no route: the check fails with the reason, and pi is not run", async () => {

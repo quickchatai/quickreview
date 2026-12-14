@@ -36,7 +36,14 @@ import {
 import { basename, dirname, join } from "node:path";
 import type { StateStore } from "./state.js";
 import type { FileOutcome, ImprovementPayload, IssuePayload } from "./improvements.js";
-import { BRANCH_MAX, BRANCH_RE, isBranchName, SLUG_RE } from "./improvements.js";
+import {
+  BRANCH_MAX,
+  BRANCH_RE,
+  IMPROVEMENT_BUNDLE_MAX,
+  isBranchName,
+  isImprovementBundle,
+  SLUG_RE,
+} from "./improvements.js";
 import type { LeverIssuer } from "./levers.js";
 import type { LessonSwitchChange } from "./lessonledger.js";
 import { validateReceipt, type CurationReceipt } from "./learner/receipt.js";
@@ -58,6 +65,7 @@ export const COMMAND_WHITELIST = [
   "drain",
   "retry-thread-decision",
   "eod-curation-receipt",
+  "eod-digest",
 ] as const;
 
 export type CommandName = (typeof COMMAND_WHITELIST)[number];
@@ -85,8 +93,21 @@ export const CONTROL_COMMANDS = [
 
 export type ControlCommandName = (typeof CONTROL_COMMANDS)[number];
 
+/** The controls whose payload carries a `text` body (steer, follow-up,
+ * message): the one list the validator's `text` cases and the live-control
+ * client's payload builder both follow. */
+export const TEXT_CONTROL_COMMANDS: readonly ControlCommandName[] = [
+  "steer",
+  "follow-up",
+  "message",
+];
+
 /** The longest `text` a steer, follow-up or message carries, in characters. */
 export const CONTROL_TEXT_MAX = 8000;
+
+/** The longest digest `eod-digest` files, in characters — a ceiling far above
+ * the sweep's "scannable in 60 seconds" document, not a target. */
+export const EOD_DIGEST_TEXT_MAX = 100_000;
 
 /**
  * The operator's commands: the lesson kill switch and the archiver's two
@@ -174,6 +195,10 @@ export type Command =
    * candidate, adopted / declined (with a reason) / refused (the write
    * failed). Schema in src/learner/receipt.ts. */
   | ({ command: "eod-curation-receipt" } & CurationReceipt)
+  /** The EOD sweep's digest for `day` (`YYYY-MM-DD`): the daemon files
+   * `text` as `digest/<day>.md` under its own root — the file the dashboard,
+   * the status headline and the pin watch read — wherever the curator ran. */
+  | { command: "eod-digest"; day: string; text: string }
   /** The operator's lesson kill switch (`OPERATOR_COMMANDS`):
    * never valid in a session's file. */
   | { command: "lessons-off" }
@@ -262,6 +287,12 @@ export interface CommandDeps {
   /** The learner's receipt handler. Optional like `drain`: a
    * daemon wired without the learner rejects the command with a reason. */
   curationReceipt?(receipt: CurationReceipt): Promise<FileOutcome | void> | FileOutcome | void;
+  /** Files the EOD sweep's digest as `digest/<day>.md` under the daemon's
+   * root. Optional like `drain`. */
+  eodDigest?(digest: {
+    day: string;
+    text: string;
+  }): Promise<FileOutcome | void> | FileOutcome | void;
   /** The operator's lesson kill switch (state.db). Reached only for an
    * operator-issued command; optional like `drain`. */
   lessonSwitch?(
@@ -462,7 +493,7 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
       return { ok: true, command: { command: "flag-owner", message: obj["message"] } };
     }
     case "file-improvement-pr": {
-      const err = fieldError(obj, ["branch", "title", "body", "slug"]);
+      const err = fieldError(obj, ["branch", "title", "body", "slug", "bundle"]);
       if (err) return { ok: false, reason: err };
       for (const f of ["branch", "title", "body", "slug"]) {
         if (!isNonEmptyString(obj[f]))
@@ -485,6 +516,15 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
           reason: `'branch' must be a plain local branch name matching ${BRANCH_RE.source} (at most ${BRANCH_MAX} chars)`,
         };
       }
+      // A branch prepared where the daemon's clone is not (the EOD sweep's
+      // scratch worktree) rides the command as a git bundle (improvements.ts).
+      const bundle = obj["bundle"];
+      if (bundle !== undefined && !isImprovementBundle(bundle)) {
+        return {
+          ok: false,
+          reason: `'bundle' must be the base64 of a git bundle, one line, at most ${IMPROVEMENT_BUNDLE_MAX} characters`,
+        };
+      }
       return {
         ok: true,
         command: {
@@ -493,6 +533,7 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
           title: obj["title"] as string,
           body: obj["body"] as string,
           slug,
+          ...(bundle !== undefined ? { bundle } : {}),
         },
       };
     }
@@ -569,6 +610,22 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
       const res = validateReceipt(obj);
       if (!res.ok) return res;
       return { ok: true, command: { command: "eod-curation-receipt", ...res.receipt } };
+    }
+    case "eod-digest": {
+      const err = fieldError(obj, ["day", "text"]);
+      if (err) return { ok: false, reason: err };
+      const day = obj["day"];
+      if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day))
+        return { ok: false, reason: "'day' must be the swept day, YYYY-MM-DD" };
+      const text = obj["text"];
+      if (!isNonEmptyString(text))
+        return { ok: false, reason: "'text' must be the digest's markdown, non-empty" };
+      if (text.length > EOD_DIGEST_TEXT_MAX)
+        return {
+          ok: false,
+          reason: `'text' is ${text.length} characters; a digest is at most ${EOD_DIGEST_TEXT_MAX}`,
+        };
+      return { ok: true, command: { command: "eod-digest", day, text } };
     }
     case "slack_reply": {
       const err = fieldError(obj, ["thread", "text"]);
@@ -744,6 +801,8 @@ const TIER_TABLE: Record<
   // The EOD curator's receipt — a daemon (system) turn's, or the
   // owner's; never a Slack author's or anyone's.
   "eod-curation-receipt": { anyone: false, author: false, owner: true, system: true },
+  // The EOD sweep's digest, delivered beside the receipt — the same rights.
+  "eod-digest": { anyone: false, author: false, owner: true, system: true },
   // The operator's round controls reach the daemon only from the sealed
   // operator channel (`validateCommand`), so this row never admits a Slack
   // turn; it is the verb set the owner and the companion share. A daemon turn
@@ -870,6 +929,13 @@ export async function executeCommand(
   // default, and only the operator watcher ever stamps the other one.
   ctx: CommandContext = { file: "", issuer: "session" },
 ): Promise<FileOutcome> {
+  // The belt behind validation's brace: whoever reached this function, only an
+  // operator-stamped context may run an operator command.
+  if (isOperatorCommand(command.command) && ctx.issuer !== "operator")
+    return {
+      ok: false,
+      reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
+    };
   switch (command.command) {
     case "rerun-round":
       return normalize(await deps.rerunRound(command.pr));
@@ -911,6 +977,7 @@ export async function executeCommand(
             title: command.title,
             body: command.body,
             slug: command.slug,
+            ...(command.bundle !== undefined ? { bundle: command.bundle } : {}),
           },
           ...(ctx.delivery_key ? ([ctx.delivery_key] as [string]) : []),
         ),
@@ -969,17 +1036,14 @@ export async function executeCommand(
         await deps.curationReceipt({ day: command.day, decisions: command.decisions }),
       );
     }
+    case "eod-digest": {
+      if (!deps.eodDigest) return { ok: false, reason: "eod-digest is not wired on this daemon" };
+      return normalize(await deps.eodDigest({ day: command.day, text: command.text }));
+    }
     case "lessons-off":
     case "lessons-on":
     case "suppress-lesson":
     case "unsuppress-lesson": {
-      // The belt behind validation's brace: whoever reached this function,
-      // only an operator-stamped context may flip the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.lessonSwitch)
         return { ok: false, reason: `${command.command} is not wired on this daemon` };
       const change: LessonSwitchChange =
@@ -994,12 +1058,6 @@ export async function executeCommand(
     }
     case "archive-run":
     case "archive-restore": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (command.command === "archive-run") {
         if (!deps.archiveRun)
           return { ok: false, reason: "archive-run is not wired on this daemon" };
@@ -1010,12 +1068,6 @@ export async function executeCommand(
       return normalize(await deps.archiveRestore(command.pr, ctx.delivery_key ?? ctx.file));
     }
     case "review-now": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.reviewNow) return { ok: false, reason: "review-now is not wired on this daemon" };
       return normalize(
         await deps.reviewNow(command.pr, ctx.delivery_key ?? ctx.file, {
@@ -1031,12 +1083,6 @@ export async function executeCommand(
     case "takeover":
     case "release":
     case "debug-round": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.operatorControl)
         return { ok: false, reason: `${command.command} is not wired on this daemon` };
       return normalize(await deps.operatorControl(command, ctx.delivery_key ?? ctx.file));
@@ -1248,8 +1294,11 @@ export interface CommandResultFile extends FileOutcome {
 }
 
 // These handlers own richer durable recovery (filing reconciles exact GitHub
-// markers; lever/process handlers journal their effects; the remaining handlers
-// use their own delivery key). Pending recovery must reach those handlers.
+// markers; lever/process handlers journal their effects, both directions of
+// the drain included; a Slack reply dedupes on its own delivery key). Pending
+// recovery must reach those handlers. A handler that keeps no receipt of its
+// own (the lesson switches among them) stays on the watcher's journal: a
+// replayed delivery would otherwise repeat its effect over a newer command's.
 const HANDLER_RECOVERY_COMMANDS = new Set<Command["command"]>([
   "file-improvement-pr",
   "file-issue",
@@ -1257,10 +1306,6 @@ const HANDLER_RECOVERY_COMMANDS = new Set<Command["command"]>([
   "drain",
   "restart-session",
   "slack_reply",
-  "lessons-off",
-  "lessons-on",
-  "suppress-lesson",
-  "unsuppress-lesson",
 ]);
 
 export class CommandWatcher {

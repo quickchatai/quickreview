@@ -24,6 +24,14 @@ it("does not score located paragraphs introduced as unreported findings", () => 
   );
   expect(parsed.findings.map((f) => f.path)).toEqual(["src/b.ts"]);
 });
+// MUTATION: test the located paragraph against STRONG_NEG again (parseClaudeProse) — this fails
+it("a located paragraph whose finding says the reviewed code did not report something is kept", () => {
+  const parsed = parseClaudeProse(
+    "I found one bug.\n\n`pkg/a.ts:372` — the handler did not report the write error to the caller, so a failed save reads as success.",
+  );
+  expect(parsed.findings.map((f) => `${f.path}:${f.start_line}`)).toEqual(["pkg/a.ts:372"]);
+  expect(parsed.skipped.non_finding).toBe(0);
+});
 it("keeps a rejected located paragraph's explicit negative introduction for its following list", () => {
   const parsed = parseClaudeProse(
     "Findings:\n\nsrc/a.ts:12 — I chose not to report:\n\n- src/b.ts:14 — An observation.",
@@ -339,6 +347,15 @@ describe("the parser's rules, one at a time", () => {
     const r = parseClaudeProse(s);
     expect(r.findings).toEqual([]);
     expect(r.skipped.unlocated).toBe(1);
+  });
+
+  // MUTATION: take the first line's `path:line` before the `Line N` anchor again — this fails
+  it("a `Line N` item under a one-file lead-in keeps that anchor over a later citation on its first line", () => {
+    const s =
+      "Two bugs, both in `src/gpu/x.c`:\n\n" +
+      "1. **Line 10533** — the same off-by-one as `src/gpu/y.c:12`.\n" +
+      "2. **Line 20** — the buffer leaks.\n";
+    expect(paths(s)).toEqual(["src/gpu/x.c:10533-10533", "src/gpu/x.c:20-20"]);
   });
 
   it("the first location of the first line is the item's; later ones are body text", () => {

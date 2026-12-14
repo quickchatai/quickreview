@@ -4,7 +4,14 @@
 // successful ssh write and it cannot produce any command except drain on/off.
 import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  pollCommandReceipt,
+  stampedCommandFileName,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 import type { SshRunner } from "./remote.js";
 import { resolveLayout } from "./layout.js";
 
@@ -25,6 +32,10 @@ export interface DrainCommandOutcome {
   /** The daemon's word on the no-auto-lift HOLD: true = no boot lifts
    * it. Absent when the daemon said nothing (an older daemon). */
   hold?: boolean;
+  /** Set on a failure that is not a refusal: the write was never confirmed
+   * (the transport died) and no receipt came, so the daemon may or may not
+   * have taken the command. */
+  unconfirmed?: true;
 }
 
 export interface DeployDrainSender {
@@ -38,9 +49,23 @@ export function drainPayload(on: boolean, hold = false): string {
   return `${JSON.stringify(body, null, 2)}\n`;
 }
 
+/** What a lifted deploy drain left owed, said honestly. The drain dropped
+ * every delivery unread (src/webhook.ts); the reconcile poll re-derives
+ * triggers, heads, closes and the comment record from GitHub, but it answers
+ * no author reply in a bot thread and applies no [feedback] comment that
+ * arrived meanwhile — only a GitHub redelivery serves those. `dropped`
+ * undefined is a count the daemon did not give. */
+export function droppedDeliveriesNote(dropped: number | undefined): string {
+  if (dropped === 0) return "no webhook delivery was dropped";
+  return (
+    `${dropped ?? "an unknown number of"} webhook delivery(ies) were dropped: the reconcile poll re-derives ` +
+    "triggers, heads, closes and the comment record, but answers no author reply in a bot thread and applies " +
+    "no [feedback] comment that arrived meanwhile — redeliver those from the GitHub App's Recent Deliveries"
+  );
+}
+
 export function drainCommandFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-deploy-drain-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "tui-deploy-drain", clientId, seq);
 }
 
 export class CommandDrainSender implements DeployDrainSender {
@@ -61,20 +86,17 @@ export class CommandDrainSender implements DeployDrainSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: drainPayload(on, hold),
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${write.stderr.trim() || `exit ${write.code}`})`,
-      };
+    // A dropped ssh may have published the file: the receipt decides, and a
+    // drain the daemon accepted is never reported as failed (unwedge.ts).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
 
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let value: {
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    if (polled.receipt) {
+      const value = polled.receipt as {
         ok?: unknown;
         reason?: unknown;
         draining?: unknown;
@@ -84,14 +106,6 @@ export class CommandDrainSender implements DeployDrainSender {
         expires_at?: unknown;
         hold?: unknown;
       };
-      try {
-        value = JSON.parse(body) as typeof value;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON that is not an object (null, an array, a number) is no receipt: read again.
-      if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
       if (value.ok !== true)
         return { ok: false, reason: resultReason(value.reason, "no reason given") };
       if (value.draining !== on)
@@ -118,12 +132,21 @@ export class CommandDrainSender implements DeployDrainSender {
           ...(typeof value.hold === "boolean" ? { hold: value.hold } : {}),
         };
       }
+      // A receipt without a count is unknown, never a zero.
       const dropped =
         typeof value.dropped_deliveries === "number" && Number.isInteger(value.dropped_deliveries)
           ? value.dropped_deliveries
-          : 0;
-      return { ok: true, draining: false, dropped_deliveries: dropped };
+          : undefined;
+      return {
+        ok: true,
+        draining: false,
+        ...(dropped !== undefined ? { dropped_deliveries: dropped } : {}),
+      };
     }
-    return { ok: false, reason: "no result before timeout (daemon down?)" };
+    return {
+      ok: false,
+      reason: noReceiptReason(failed),
+      ...(failed !== undefined ? { unconfirmed: true as const } : {}),
+    };
   }
 }

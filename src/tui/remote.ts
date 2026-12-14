@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { TuiConfig } from "../config.js";
 import { tmuxCaptureArgs } from "./termmirror.js";
+import { sendKeysArgs } from "../tmux.js";
 import { INBOX_ID_RE, INBOX_REL_DIR } from "../companioninbox.js";
 import { remoteSandboxRoot } from "./layout.js";
 
@@ -26,6 +27,10 @@ export interface RemoteResult {
   stdout: string;
   stderr: string;
   code: number | null;
+  /** The runner refused before running anything (no ssh host to run on, an
+   * empty argv): nothing was sent, so the failure is definite — unlike a
+   * timeout or a spawn error, whose `code` is null too. */
+  notRun?: true;
 }
 
 /** Runs `ssh <host> <argv…>`. Injectable — tests never spawn.
@@ -74,16 +79,23 @@ export const INBOX_PULL_MAX = 20;
 
 /**
  * Print the pending inbox items, one JSON object per line (an item is written
- * with `JSON.stringify`, so it is a single line), oldest file names first and
- * at most `INBOX_PULL_MAX`. An absent directory prints nothing: a bot that has
+ * with `JSON.stringify`, so it is a single line), the oldest `INBOX_PULL_MAX`
+ * by `created_at` — the order the pull delivers in (`compareInboxItems`), so
+ * the bound never lets a newer item jump an older alert. A file name says
+ * nothing about age (`anomaly-<hash>`, `eod-<date>`). Each item's
+ * `created_at` is read with one awk over the directory; a file without one
+ * cannot be an item (`parseInboxItem` needs it), so it is not listed and never
+ * counts against the bound. An absent directory prints nothing: a bot that has
  * not written an item yet is an empty inbox. Reads only.
  */
 export function inboxListArgv(cfg: TuiConfig): string[] {
   const dir = shellQuote(inboxDirFor(cfg));
   return dockerShArgv(
     cfg,
-    `d=${dir}; [ -d "$d" ] || exit 0; n=0; for f in "$d"/*.json; do [ -f "$f" ] || continue; ` +
-      `[ "$n" -lt ${INBOX_PULL_MAX} ] || break; { cat "$f" && echo; } 2>/dev/null; n=$((n+1)); done; exit 0`,
+    `cd ${dir} 2>/dev/null || exit 0; ` +
+      `awk 'FNR == 1 { if (match($0, /"created_at":"[^"]*"/)) print substr($0, RSTART + 14, RLENGTH - 15) "\t" FILENAME }' ./*.json 2>/dev/null | ` +
+      `LC_ALL=C sort | head -n ${INBOX_PULL_MAX} | cut -f 2- | ` +
+      `while IFS= read -r f; do [ -f "$f" ] || continue; { cat "$f" && echo; } 2>/dev/null; done; exit 0`,
   );
 }
 
@@ -107,12 +119,14 @@ export function statusArgv(cfg: TuiConfig): string[] {
   return stateReadArgv(cfg, "status.json");
 }
 
+/** The command prefix for a read of host-visible state: a local Compose state
+ * volume needs `docker exec`; a VM's state is host-mounted and needs none. */
+function stateExecPrefix(cfg: TuiConfig): string[] {
+  return transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+}
+
 function stateReadArgv(cfg: TuiConfig, path: string): string[] {
-  return [
-    ...(transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : []),
-    "cat",
-    `${cfg.remote_state_dir}/${path}`,
-  ];
+  return [...stateExecPrefix(cfg), "cat", `${cfg.remote_state_dir}/${path}`];
 }
 
 /** In-container `qcr why <n> --json`. */
@@ -148,7 +162,7 @@ function livePath(cfg: TuiConfig, rel: readonly string[]): string {
  * `rel` is the path under `state/live/`, e.g. `["pr-7", "r2", "main.jsonl"]`.
  */
 export function liveReadArgv(cfg: TuiConfig, rel: readonly string[], fromOffset = 0): string[] {
-  const prefix = transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+  const prefix = stateExecPrefix(cfg);
   const path = livePath(cfg, rel);
   return fromOffset > 0
     ? [...prefix, "tail", "-c", `+${Math.floor(fromOffset) + 1}`, path]
@@ -158,18 +172,13 @@ export function liveReadArgv(cfg: TuiConfig, rel: readonly string[], fromOffset 
 /** The names in a directory under `state/live/` (`ls -1`): a PR's rounds, or a
  * round's logs. */
 export function liveListArgv(cfg: TuiConfig, rel: readonly string[]): string[] {
-  const prefix = transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+  const prefix = stateExecPrefix(cfg);
   return [...prefix, "ls", "-1", livePath(cfg, rel)];
 }
 
 /** In-container `qcr events --tail <k> --json`. */
 export function eventsArgv(cfg: TuiConfig, tail: number): string[] {
   return cliArgv(cfg, "events", "--tail", String(tail), "--json");
-}
-
-/** In-container `qcr today --json` (digest tab's spend/rounds source). */
-export function todayArgv(cfg: TuiConfig): string[] {
-  return cliArgv(cfg, "today", "--json");
 }
 
 /** In-container `qcr metrics --json` (the metrics tab's aggregate source). */
@@ -270,8 +279,10 @@ export function scrolledRange(offset: number): CaptureRange | undefined {
 /**
  * Type into a live pi session without attaching to it — the board's mirror pane
  * is an embedded terminal, not a photograph. `parts` comes from `keysToTmux`
- * (termmirror.ts): either `["-l", "--", "<literal text>"]` or a run of tmux key names
- * (`Enter`, `Up`, `C-c`, …).
+ * (termmirror.ts): `["-l", "--", "<literal text>"]`, a run of tmux key names
+ * (`Enter`, `Up`, `C-c`, …), or `["-H", …]` key codes for a trailing `;`
+ * (`literalKeyGroups`). `sendKeysArgs` (src/tmux.ts) aims each at exactly this
+ * session — never a prefix match: `debug-pr-12` is not `debug-pr-123`.
  *
  * This is the one write the TUI makes against a VM tmux session. It touches
  * no GitHub state, so it does not go near the mutation gate — it is the same
@@ -282,7 +293,7 @@ export function sendKeysArgv(
   session: PiTerminalSession,
   parts: string[],
 ): string[] {
-  return [...dockerPrefix(cfg), cfg.container, "tmux", "send-keys", "-t", session, ...parts];
+  return [...dockerPrefix(cfg), cfg.container, "tmux", ...sendKeysArgs(session, parts)];
 }
 
 /**
@@ -345,7 +356,13 @@ export const NO_SSH_HOST_STDERR =
 
 export const realSshRunner: SshRunner = (host, argv, opts) =>
   host.trim() === ""
-    ? Promise.resolve({ ok: false, stdout: "", stderr: NO_SSH_HOST_STDERR, code: null })
+    ? Promise.resolve({
+        ok: false,
+        stdout: "",
+        stderr: NO_SSH_HOST_STDERR,
+        code: null,
+        notRun: true,
+      })
     : runChild("ssh", ["-o", "BatchMode=yes", host, argv.map(shellQuote).join(" ")], opts);
 
 /**
@@ -360,7 +377,13 @@ export const realSshRunner: SshRunner = (host, argv, opts) =>
 export const realLocalCommandRunner: SshRunner = (_host, argv, opts) => {
   const [bin, ...rest] = argv;
   if (bin === undefined)
-    return Promise.resolve({ ok: false, stdout: "", stderr: "empty argv", code: null });
+    return Promise.resolve({
+      ok: false,
+      stdout: "",
+      stderr: "empty argv",
+      code: null,
+      notRun: true,
+    });
   return runChild(bin, rest, opts);
 };
 

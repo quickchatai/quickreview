@@ -21,9 +21,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   rmSync,
   statSync,
@@ -36,6 +38,7 @@ import { parseConfig } from "../src/config.js";
 import { loginInPi } from "../src/scanbox.js";
 import { toolIsolation } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
 import { LoginLockHeld, acquireLoginLock } from "../src/loginrefresh/lock.js";
+import { holdRefresher } from "../src/loginrefresh/handover.js";
 import {
   LEGACY_LOCK_FILE,
   LOCK_FILE,
@@ -95,9 +98,12 @@ function rig(base = tmpdir()): Rig {
   for (const f of [
     "scripts/install-locator.sh",
     "scripts/install-wrapper.sh",
+    "scripts/launcher-common.sh",
+    "scripts/image-from-package.mjs",
     "scripts/qcr-host.sh",
     "config.example.toml",
     "docker/vm/tmux.conf",
+    "docker/pi-settings-lib.cjs",
   ]) {
     mkdirSync(dirname(join(app, f)), { recursive: true });
     copyFileSync(join(root, f), join(app, f));
@@ -271,6 +277,55 @@ describe("dispatch", () => {
     expect(gone.stderr).toContain("qcr login");
   });
 
+  // `docker exec` into a running bot: the daemon's tmux server is already up,
+  // started with the daemon's environment, and a session made on it runs in
+  // that environment (tmux copies only a few named variables from the
+  // client), not the login's PI_CODING_AGENT_DIR. The fake tmux below plays
+  // that server on the socket dir it was started under ($TMUX_TMPDIR), and on
+  // the socket $TMUX names, which tmux prefers; a server on a socket dir of
+  // its own is started from the caller's environment.
+  // MUTATION: drop the TMUX_TMPDIR export from mode_login — the login's pi
+  // runs on the daemon's server, signs in to the container's own pi home, and
+  // this fails.
+  it("login in a container whose tmux server already runs still signs in where the daemon reads its login", () => {
+    const r = rig();
+    const seen = join(r.dir, "tmux-dir");
+    // where the daemon's tmux server keeps its socket
+    const daemonTmux = join(r.dir, "tmux");
+    mkdirSync(daemonTmux);
+    put(
+      join(r.bin, "tmux"),
+      [
+        "#!/bin/sh",
+        `echo "\${TMUX_TMPDIR:-}" > ${JSON.stringify(seen)}`,
+        `[ -z "\${TMUX:-}" ] && [ "\${TMUX_TMPDIR:-/tmp}" != ${JSON.stringify(daemonTmux)} ] && [ -d "$TMUX_TMPDIR" ] || unset PI_CODING_AGENT_DIR`,
+        '[ "$1" = new-session ] || exit 0',
+        "shift 4",
+        'exec "$@"',
+        "",
+      ].join("\n"),
+      0o755,
+    );
+    const script = `tmux new-session -d -s qcr-login sh -c 'echo "agent:\${PI_CODING_AGENT_DIR:-own}"'`;
+    put(
+      join(r.app, "dist/src/scanbox.js"),
+      `export const loginInPi = () => ["sh", "-c", ${JSON.stringify(script)}];\n`,
+    );
+    const shared = join(r.dir, "shared-login");
+    mkdirSync(shared);
+    const out = run(r, ["login"], {
+      QCR_LOGIN_DIR: shared,
+      TMUX_TMPDIR: daemonTmux,
+      TMUX: `${daemonTmux}/tmux-1000/default,1,0`,
+    });
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toBe(`agent:${shared}\n`);
+    // the login's own server dir, under the daemon's, is gone once pi has exited
+    const dir = readFileSync(seen, "utf8").trim();
+    expect(dirname(dir)).toBe(daemonTmux);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("login runs the script scanbox builds: pi's own /login in a tmux session", () => {
     // the stub above stands in for dist/src/scanbox.js; the real one:
     const [sh, c, script] = loginInPi("openai-codex");
@@ -284,7 +339,10 @@ describe("dispatch", () => {
     expect(loginInPi(undefined, "/opt/qcr/node_modules/.bin/pi")[2]).toContain(
       'tmux new-session -d -s "$s" /opt/qcr/node_modules/.bin/pi --no-approve ||',
     );
-    expect(() => loginInPi(undefined, "pi; rm -rf /")).toThrow(/plain path/);
+    // …and a pi path that is not plain is one quoted word: its shell words stay inert
+    expect(loginInPi(undefined, "pi; rm -rf /")[2]).toContain(
+      `tmux new-session -d -s "$s" 'pi; rm -rf /' --no-approve ||`,
+    );
   });
 });
 
@@ -313,6 +371,33 @@ describe("home mode", () => {
     const out = run(r, ["home"]);
     expect(out.status, out.stderr).toBe(0);
     expect(statSync(auth).mode & 0o777).toBe(0o660);
+  });
+
+  // pi keeps programs of its own in its agent dir (the tools it fetches into
+  // bin/): sharing the login opens them to the group without taking away
+  // their execute bit, while the login's files lose any bit for others.
+  // MUTATION: chmod every file 0660 in share_login again — the helper is no
+  // longer executable and this fails.
+  it("sharing the login keeps pi's own programs executable", () => {
+    const r = rig();
+    const agent = join(r.home, ".pi", "agent");
+    const auth = join(agent, "auth.json");
+    const tool = join(agent, "bin", "fd");
+    put(
+      join(r.app, "dist/src/cli.js"),
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        `mkdirSync(${JSON.stringify(join(agent, "bin"))}, { recursive: true });`,
+        `writeFileSync(${JSON.stringify(auth)}, "{}", { mode: 0o644 });`,
+        `writeFileSync(${JSON.stringify(tool)}, "#!/bin/sh\\n", { mode: 0o755 });`,
+        'console.log("{}");',
+        "",
+      ].join("\n"),
+    );
+    const out = run(r, ["home"]);
+    expect(out.status, out.stderr).toBe(0);
+    expect(statSync(auth).mode & 0o777).toBe(0o660);
+    expect(statSync(tool).mode & 0o777).toBe(0o770);
   });
 });
 
@@ -343,6 +428,40 @@ describe("the pi pin", () => {
     expect(bad.stderr).toContain("[pi] version is 1.3.1");
     // …and without a config at all, the baked example answers
     expect(run(r, ["version"]).status).toBe(0);
+  });
+
+  // TOML allows whitespace before a table header and inside its brackets.
+  // MUTATION: match the header at column 0 only (`/^\[/`) in toml_pi — the
+  // indented pin is skipped, the example's answers, and this fails.
+  it("an indented [pi] header still names the pin, and an indented table after it ends it", () => {
+    const r = rig();
+    const example = read("config.example.toml");
+    const indented = example
+      .replace(/^\[pi\]$/m, "  [ pi ]  # indented")
+      .replace(`version = "${VERSION}"`, 'version = "1.3.1"');
+    expect(indented).not.toBe(example);
+    const bad = run(r, ["version"], withConfig(r, indented));
+    expect(bad.status).not.toBe(0);
+    expect(bad.stderr).toContain("[pi] version is 1.3.1");
+    // a [pi] with no version, then an indented table that has one: not pi's
+    const borrowed = example
+      .replace(`version = "${VERSION}"\n`, "")
+      .replace(/^\[pi\]$/m, '[pi]\n  [other]\nversion = "1.3.1"\n[pi.more]');
+    const ok = run(r, ["version"], withConfig(r, borrowed));
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+
+  // TOML's literal strings ('…') are as valid as basic ones ("…").
+  // MUTATION: strip only double quotes in toml_pi — the quotes stay on the
+  // value, the matching pin reads as a mismatch, and this fails.
+  it("a pin spelled as TOML literal strings matches the installed pi", () => {
+    const r = rig();
+    const literal = read("config.example.toml")
+      .replace(`version = "${VERSION}"`, `version = '${VERSION}'  # literal`)
+      .replace(`package = "${PKG}"`, `package = '${PKG}'`);
+    const out = run(r, ["version"], withConfig(r, literal));
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout).argv).toEqual(["version"]);
   });
 
   it("a missing pi is a refusal too", () => {
@@ -804,8 +923,10 @@ describe("the model's tools run as another uid", () => {
 
   it("the engine's launch: setpriv to the tool uid, no capabilities, no new privileges", () => {
     const env = { QCR_TOOL_UID: "65534", QCR_TOOL_GID: "1000" };
-    expect(toolIsolation("pi", ["-p", "--mode", "json"], env)).toEqual({
-      bin: "setpriv",
+    expect(
+      toolIsolation("pi", ["-p", "--mode", "json"], env, (p) => p === "/usr/bin/setpriv"),
+    ).toEqual({
+      bin: "/usr/bin/setpriv",
       isolated: true,
       argv: [
         "--reuid=65534",
@@ -962,7 +1083,10 @@ describe("companion mode", () => {
     const log = join(r.dir, "tmux.log");
     for (let i = 0; i < 200 && !existsSync(log); i++) await new Promise((r2) => setTimeout(r2, 50));
     expect(existsSync(log), stderr).toBe(true);
-    expect(readFileSync(log, "utf8")).toContain("tmux start-server");
+    // The default-socket server stays up with no session, as the socket one does: the
+    // companion e2e (scripts/companion-e2e.sh) and `tmux` over `docker exec` need it answering.
+    // MUTATION: drop `\; set -s exit-empty off` from the default-socket branch — this fails.
+    expect(readFileSync(log, "utf8")).toContain("tmux start-server ; set -s exit-empty off");
     const s = settings(r) as {
       extensions: string[];
       defaultModel?: string;
@@ -1007,6 +1131,36 @@ describe("companion mode", () => {
     await exited;
     return s;
   };
+
+  // MUTATION: put fs.writeFileSync(trustFile, ...) back in PI_COMPANION_MERGE — the
+  // file keeps its inode (written in place, truncatable by an interrupted
+  // boot) and this fails.
+  it("publishes the companion's settings and trust files by rename, leaving no temp file", async () => {
+    const r = rig();
+    const agent = join(r.home, ".pi/agent");
+    put(join(agent, "settings.json"), JSON.stringify({ keep: 1 }));
+    put(join(agent, "trust.json"), JSON.stringify({}));
+    // A second link keeps each original inode alive, so a freed inode cannot
+    // be handed back to the replacement file.
+    mkdirSync(join(r.dir, "keep"), { recursive: true });
+    for (const f of ["settings.json", "trust.json"])
+      linkSync(join(agent, f), join(r.dir, "keep", f));
+    const before = ["settings.json", "trust.json"].map((f) => statSync(join(agent, f)).ino);
+    const child = spawn(ENTRYPOINT, ["companion"], {
+      env: r.env,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const exited = new Promise<number | null>((res) => child.on("exit", (code) => res(code)));
+    const log = join(r.dir, "tmux.log");
+    for (let i = 0; i < 200 && !existsSync(log); i++) await new Promise((r2) => setTimeout(r2, 50));
+    const after = ["settings.json", "trust.json"].map((f) => statSync(join(agent, f)).ino);
+    child.kill("SIGTERM");
+    await exited;
+    expect(after[0]).not.toBe(before[0]);
+    expect(after[1]).not.toBe(before[1]);
+    expect(readdirSync(agent).filter((f) => f.includes(".tmp-"))).toEqual([]);
+    expect(settings(r)["keep"]).toBe(1);
+  });
 
   // No twin: the entrypoint holds no credential logic. A pin is written as
   // pinned whatever the login file holds; which provider can serve it is the
@@ -1451,6 +1605,10 @@ describe("the login mode's handover to the bot's login refresher", () => {
         `flock -n -E 75 "$A/${LOCK_FILE}" true; echo "lockrc=$?" > "${out}"`,
         `grep -c '"paused": true' "$A/loginrefresh.status.json" >> "${out}"`,
         `[ -e "$A/auth.json.pause" ] && echo pause-present >> "${out}"`,
+        // With STUB_GATE set, /login stays open until that file is there: a
+        // login still in progress while another one comes and goes.
+        'if [ -n "${STUB_GATE:-}" ]; then : > "$STUB_GATE.in"; i=0; ' +
+          'while [ ! -e "$STUB_GATE" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; fi',
         // what pi does: its own file, 0600
         `(umask 077; cat "${join(r.dir, "new-auth.json")}" > "$A/auth.json")`,
         "",
@@ -1558,6 +1716,82 @@ describe("the login mode's handover to the bot's login refresher", () => {
       expect(statSync(join(agent, "auth.json")).mode & 0o777).toBe(0o660);
       // and it never let go of the lock
       await expect(acquireLoginLock(join(agent, LOCK_FILE))).rejects.toBeInstanceOf(LoginLockHeld);
+    },
+  );
+
+  /** The shared pause file and every login's own mark beside it. */
+  const pauses = (agent: string): string[] =>
+    readdirSync(agent)
+      .filter((n) => n.startsWith("auth.json.pause"))
+      .sort();
+  const longLogin = (): string =>
+    authText({ access: "a", refresh: "b", expires: Date.now() + 24 * HOUR });
+
+  // MUTATION: have login_handover_end remove the shared pause file whatever
+  // marks are left (or write no mark in login_handover_begin) — the login
+  // that ends first lifts the pause of the one still in pi's /login, and
+  // this fails.
+  it.skipIf(!hasPty)(
+    "two logins at once: the one that ends first leaves the other's pause in place",
+    async () => {
+      const r = rig();
+      const agent = agentOf(r);
+      put(join(agent, "auth.json"), longLogin(), 0o660);
+      stubLogin(r, agent, longLogin());
+      await startRefresher(agent, []);
+      const gate = join(r.dir, "gate-first");
+      const first = loginInPty(r, { STUB_GATE: gate });
+      await until(() => existsSync(`${gate}.in`)); // the first login's /login is open
+      const second = await loginInPty(r);
+      expect(second.status, second.output).toBe(0);
+      // the first login still holds: its own mark and the shared file
+      expect(pauses(agent)).toHaveLength(2);
+      expect(pauses(agent)).toContain("auth.json.pause");
+      expect(status(agent).paused).toBe(true);
+      writeFileSync(gate, "");
+      const done = await first;
+      expect(done.status, done.output).toBe(0);
+      expect(pauses(agent)).toEqual([]);
+      await until(() => !status(agent).paused);
+    },
+  );
+
+  // MUTATION: as above — a login here ends during the home's re-login
+  // (src/loginrefresh/handover.ts), or the home's ends during one here, and
+  // the pause is lifted under the other; this fails.
+  it.skipIf(!hasPty)(
+    "a login here and the home's re-login: neither one's end lifts the other's pause",
+    async () => {
+      const r = rig();
+      const agent = agentOf(r);
+      put(join(agent, "auth.json"), longLogin(), 0o660);
+      stubLogin(r, agent, longLogin());
+      await startRefresher(agent, []);
+      // the home's re-login holds; a login here comes and goes
+      const home = await holdRefresher(agent, { pollMs: 50 });
+      expect(home).toMatchObject({ ok: true, held: true });
+      const here = await loginInPty(r);
+      expect(here.status, here.output).toBe(0);
+      expect(pauses(agent)).toContain("auth.json.pause");
+      expect(status(agent).paused).toBe(true);
+      if (home.ok) home.release();
+      expect(pauses(agent)).toEqual([]);
+      await until(() => !status(agent).paused);
+      // a login here holds; the home's re-login comes and goes
+      const gate = join(r.dir, "gate-here");
+      const held = loginInPty(r, { STUB_GATE: gate });
+      await until(() => existsSync(`${gate}.in`));
+      const again = await holdRefresher(agent, { pollMs: 50 });
+      expect(again).toMatchObject({ ok: true, held: true });
+      if (again.ok) again.release();
+      expect(pauses(agent)).toHaveLength(2); // the login here: its mark and the shared file
+      expect(pauses(agent)).toContain("auth.json.pause");
+      expect(status(agent).paused).toBe(true);
+      writeFileSync(gate, "");
+      const done = await held;
+      expect(done.status, done.output).toBe(0);
+      expect(pauses(agent)).toEqual([]);
+      await until(() => !status(agent).paused);
     },
   );
 

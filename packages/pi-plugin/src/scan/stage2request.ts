@@ -34,7 +34,9 @@
 // engine's), `scan/stage2-start.json` (the TUI's request),
 // `scan/stage2-start-result.json` (the engine's answer).
 import { join } from "node:path";
+import { hardStopWords } from "../pricing.js";
 import { readTextIfPresent, writeAtomic } from "./channelfs.js";
+import { newRequestId } from "./scanreport.js";
 import type { ScanDepth } from "../reviewconfig.js";
 import type { RowPrice, Stage2Floor, Stage2Row, Stage2RowRequest } from "./stage2.js";
 
@@ -68,6 +70,10 @@ export interface StoredStage2Proposal {
    * only files under it, and a start re-plans inside it. Absent = the whole
    * repo. */
   path?: string;
+  /** The scan's model the key covers, when the host that proposed it named
+   * one (`qcr scan`, /qcr-scan). A start that names no model refuses such a
+   * proposal (scanrun.ts). Absent: keyed under no model. */
+  model?: string;
 }
 
 /** The depth a stored proposal was made at. */
@@ -114,7 +120,23 @@ export function parseStage2File(text: string): Stage2File {
       typeof p.sha !== "string" ||
       typeof p.cap_usd !== "number" ||
       !Array.isArray(p.rows) ||
-      !Array.isArray(p.request))
+      !p.rows.every(
+        (r) =>
+          typeof r === "object" &&
+          r !== null &&
+          typeof r.id === "string" &&
+          typeof r.lens === "string" &&
+          typeof r.estimate_usd === "number",
+      ) ||
+      !Array.isArray(p.request) ||
+      !p.request.every(
+        (r) =>
+          typeof r === "object" &&
+          r !== null &&
+          typeof r.lens === "string" &&
+          Array.isArray(r.files) &&
+          r.files.every((f) => typeof f === "string"),
+      ))
   ) {
     throw new Error("`proposal` is not a stage 2 proposal");
   }
@@ -247,7 +269,7 @@ export function requestStage2Start(
   const kept = keptRows(p.rows, keep);
   if (!kept.ok) return kept;
   const request: Stage2StartRequest = {
-    id: `${now.toISOString()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newRequestId(now),
     key,
     at: now.toISOString(),
     by: "tui",
@@ -278,8 +300,6 @@ export function readStage2StartResult(home: string, id: string): Stage2StartResu
 
 // ---- the TUI's click -------------------------------------------------------------
 
-const usd = (n: number): string => `$${n.toFixed(2)}`;
-
 /**
  * The click: ask the companion to start the proposal whose key the TUI
  * showed — its kept rows when the operator toggled some off. The notice line
@@ -296,7 +316,8 @@ export function clickStartStage2(
   return {
     ok: true,
     request: r.request.id,
-    line: `stage 2 asked to start — ${r.rows} row(s), hard stop ${usd(r.cap_usd)}; the companion starts it within seconds`,
+    // A total pi priced at zero is no stop (pricing.ts `hardStopWords`).
+    line: `stage 2 asked to start — ${r.rows} row(s), ${hardStopWords(r.cap_usd)}; the companion starts it within seconds`,
   };
 }
 

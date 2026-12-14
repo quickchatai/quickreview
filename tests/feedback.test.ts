@@ -205,7 +205,32 @@ describe("memoryEntryFor", () => {
       expect(line).not.toContain("\n");
     }
     expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain('"over-specific"');
-    expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain("reply to bot comment 7");
+    expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain("reply to comment 7");
+  });
+
+  // A [feedback] reply is accepted under ANY comment, a teammate's too
+  // (webhook.ts takes the tag before the bot-thread check), and the parent's
+  // id says nothing of its author: the label names the comment, never "bot".
+  // MUTATION: put `bot ` back into whereLabel's reply label — both fail.
+  it("a reply's label names the comment it answered, never claims the bot wrote it", () => {
+    const reply: FeedbackEvent = {
+      kind: "feedback_comment",
+      pr: 5325,
+      comment_id: 9,
+      in_reply_to_id: 7,
+      author: "pmercier",
+      body: "[feedback] the teammate's ask is over-specific",
+      scope: "review_comment",
+    };
+    const entry = memoryEntryFor(reply, "2026-08-20");
+    expect(entry).toContain("(reply to comment 7, comment 9)");
+    expect(entry).not.toContain("bot comment 7");
+    const a = feedbackDayAddendum(
+      [row({ scope: "review_comment", in_reply_to_id: 7 })],
+      "2026-08-20",
+    )!;
+    expect(a.text).toContain("- PR #5325 (reply to comment 7):");
+    expect(a.text).not.toContain("bot comment 7");
   });
 
   it("every kind is a TAGGED EVENT entry: kind/pr/day/signal as k=v", () => {
@@ -608,10 +633,11 @@ describe("applyInterpretation — feedback routing", () => {
     expect(store.reviewedHead(4242)?.last_author_reply_at ?? null).toBeNull();
   });
 
-  it("emits merged_over_block only for a MERGED close over a standing REQUEST_CHANGES", async () => {
+  it("ledgers merged_over_block only for a MERGED close over a standing REQUEST_CHANGES — in the close, never through the sink", async () => {
     const calls: unknown[] = [];
     const onFeedbackSignal = (e: unknown) => void calls.push(e);
     const meta = { number: 4242, title: "t", author: "alice", head_sha: "s" };
+    const signals = () => store.feedbackSignalsFor(4242).map((r) => r.kind);
 
     store.upsertPr(prRow("awaiting_author"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
@@ -620,9 +646,10 @@ describe("applyInterpretation — feedback routing", () => {
       merged: true,
       meta,
     });
-    expect(calls).toEqual([{ kind: "merged_over_block", pr: 4242 }]);
+    expect(signals()).toEqual(["merged_over_block"]);
+    expect(calls).toEqual([]);
 
-    calls.length = 0;
+    store.db.prepare("DELETE FROM feedback_signals").run();
     store.upsertPr(prRow("awaiting_author"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
       kind: "closed",
@@ -630,7 +657,7 @@ describe("applyInterpretation — feedback routing", () => {
       merged: false,
       meta,
     });
-    expect(calls).toEqual([]);
+    expect(signals()).toEqual([]);
 
     store.upsertPr(prRow("reviewing"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
@@ -639,7 +666,100 @@ describe("applyInterpretation — feedback routing", () => {
       merged: true,
       meta,
     });
+    expect(signals()).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  // A boot that cannot open memory (a failed boot migration) still owes the
+  // signal its entry; only the operator's off is `skipped`.
+  // MUTATION: ledger the close's signal with `cfg.openviking.enabled` in place
+  // of `feedbackMemoryOwed` in webhook.ts — this fails.
+  it("a merge over a block in a boot whose memory cannot open is ledgered OWED, not skipped", async () => {
+    const meta = { number: 4242, title: "t", author: "alice", head_sha: "s" };
+    const unopenable = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    store.upsertPr(prRow("awaiting_author"));
+    await applyInterpretation({ cfg: unopenable, store, feedbackMemoryOwed: true } as never, {
+      kind: "closed",
+      pr: 4242,
+      merged: true,
+      meta,
+    });
+    expect(store.feedbackSignalsFor(4242)).toMatchObject([
+      { kind: "merged_over_block", memory_state: "pending" },
+    ]);
+  });
+
+  // A host with no Docker switched memory off while the config says on: the
+  // close's signal is skipped as the operator's off is, and says why.
+  // MUTATION: drop `memoryOffNote` from the close's ledgerFeedbackSignal call
+  // in webhook.ts — this fails.
+  it("a merge over a block on a host with memory off says the host's reason, not the config's", async () => {
+    const meta = { number: 4242, title: "t", author: "alice", head_sha: "s" };
+    const off = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    store.upsertPr(prRow("awaiting_author"));
+    await applyInterpretation(
+      {
+        cfg: off,
+        store,
+        feedbackMemoryOwed: false,
+        feedbackMemoryOffNote: "memory off (no Docker): the host's reason",
+      } as never,
+      { kind: "closed", pr: 4242, merged: true, meta },
+    );
+    expect(store.feedbackSignalsFor(4242)).toMatchObject([
+      {
+        kind: "merged_over_block",
+        memory_state: "skipped",
+        memory_last_error: "memory off (no Docker): the host's reason",
+      },
+    ]);
+  });
+
+  // An accepted close whose cleanup failed is retried from the inbox, maybe
+  // on a later ops day. Its close transaction ledgered the signal once, under
+  // the day the close was applied; the retry replays the transaction's cached
+  // answer and must not ledger the same signal again under its own day.
+  // MUTATION: hand merged_over_block to onFeedbackSignal again after the
+  // close transaction in webhook.ts — this fails.
+  it("a merged close retried on a later ops day records its merge-over-block signal once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-08-20T10:00:00Z"));
+      store.upsertPr(prRow("awaiting_author"));
+      expect(store.acceptWebhookDelivery("close-1", "pull_request", "closed", "{}")).toBe(true);
+      const engine = new FeedbackEngine({
+        store,
+        timezone: TZ,
+        rebuildAgents: () => {},
+        memory: new FakeMemoryStore(),
+      });
+      let closes = 0;
+      const deps = {
+        cfg,
+        store,
+        deliveryGuid: "close-1",
+        onFeedbackSignal: async (e: FeedbackEvent) => void (await engine.ingest(e)),
+        onClosed: () => {
+          closes += 1;
+          if (closes === 1) throw new Error("cleanup failed");
+        },
+      };
+      const close: Interpretation = {
+        kind: "closed",
+        pr: 4242,
+        merged: true,
+        meta: { number: 4242, title: "t", author: "alice", head_sha: "s" },
+      };
+      await expect(applyInterpretation(deps as never, close)).rejects.toThrow("cleanup failed");
+      vi.setSystemTime(new Date("2026-08-21T10:00:00Z"));
+      await applyInterpretation(deps as never, close);
+      expect(closes).toBe(2);
+      expect(
+        store.feedbackSignalsFor(4242).filter((r) => r.kind === "merged_over_block"),
+      ).toMatchObject([{ day: "2026-08-20" }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

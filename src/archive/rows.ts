@@ -1,4 +1,4 @@
-// The live ledger of per-PR archiving (docs/archiving.md §8.1):
+// The live ledger of per-PR archiving:
 // `archive_prs`, one row per PR the archiver has started on. Its writes, in
 // one place:
 //
@@ -126,7 +126,7 @@ export function setRestoreState(
     .run({ pr, state, at: input.at, error: input.error ?? null });
 }
 
-/** Rows that may have left temporaries behind (§7.6): a crash mid-archive
+/** Rows that may have left temporaries behind: a crash mid-archive
  * (`archiving`) or mid-restore (`restoring`), or a restore that failed
  * (`restore_failed` — its own clean-up removes its `.restore-partial`, and
  * this is the belt for one that could not). */
@@ -138,7 +138,7 @@ export function inFlightRows(store: StateStore): ArchiveRow[] {
     .all() as ArchiveRow[];
 }
 
-/** Rows whose PR is no longer closed and that are not restored yet (§8.3):
+/** Rows whose PR is no longer closed and that are not restored yet:
  * the tick restores these first. A row whose restore failed is listed too;
  * the archiver decides when it is retried. */
 export function reopenedRows(store: StateStore): ArchiveRow[] {

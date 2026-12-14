@@ -247,10 +247,69 @@ describe("the facts: assembled into the state home", () => {
     expect(third.diff).toEqual(second.diff);
   });
 
+  /** A saved cut over REPO that claims every file it has now. */
+  function savedCut(e: SetupEngine, order: string[] = ["backend", "web", "meta"]): void {
+    const roots: Record<string, string[]> = {
+      backend: ["backend"],
+      web: ["frontend"],
+      meta: [".github", "README.md", "AGENTS.md"],
+    };
+    expect(e.propose({ units: order.map((name) => ({ name, roots: roots[name] })) }).ok).toBe(true);
+    expect(e.save().ok).toBe(true);
+  }
+
+  it("the saved cut's diagnosis over more or other files is the same shape — the key holds and nothing rotates", () => {
+    const { e, repo } = engine();
+    savedCut(e);
+    repo.files["scripts/one.py"] = "1\n";
+    const first = assembled(e);
+    expect(first.current.facts.problems.join("\n")).toMatch(/unassigned/);
+    expect(e.storePortraitNarrative({ facts_key: first.current.key, narrative: "Prose." }).ok).toBe(
+      true,
+    );
+    // One more unassigned file, then another in another place: a count and a
+    // sample moving, never a new diagnosis.
+    repo.files["scripts/two.py"] = "2\n";
+    const second = assembled(e);
+    repo.files["tools/three.py"] = "3\n";
+    const third = assembled(e);
+    for (const r of [second, third]) {
+      expect(r.unchanged).toBe(true);
+      expect(r.current.key).toBe(first.current.key);
+      expect(r.previous).toEqual(first.previous);
+    }
+    expect(e.portrait().stale).toBe(false);
+    // The diagnosis going away is a change of shape.
+    delete repo.files["scripts/one.py"];
+    delete repo.files["scripts/two.py"];
+    delete repo.files["tools/three.py"];
+    const fixed = assembled(e);
+    expect(fixed.unchanged).toBe(false);
+    expect(fixed.current.facts.problems).toEqual([]);
+  });
+
+  it("the same units saved in another order are the same shape — the key holds and the narrative stays current", () => {
+    const { e } = engine();
+    savedCut(e, ["backend", "web", "meta"]);
+    const first = assembled(e);
+    expect(e.storePortraitNarrative({ facts_key: first.current.key, narrative: "Prose." }).ok).toBe(
+      true,
+    );
+    now = new Date("2026-09-29T11:00:00Z");
+    savedCut(e, ["meta", "web", "backend"]);
+    const second = assembled(e);
+    expect(second.current.facts.units.units.map((u) => u.name)).toEqual(["meta", "web", "backend"]);
+    expect(second.diff).toEqual(first.diff);
+    expect(second.unchanged).toBe(true);
+    expect(second.current.key).toBe(first.current.key);
+    expect(second.previous).toEqual(first.previous);
+    expect(e.portrait().stale).toBe(false);
+  });
+
   it("carries the saved history THEMES, never the digest", async () => {
     const { e } = engine();
     stateHomeFs(stateDir()).write(HISTORY_DIGEST_FILE, JSON.stringify(digest()));
-    const saved = await e.saveHistoryThemes([THEME]);
+    const saved = await e.saveHistoryThemes([THEME], "2026-09-29T09:00:00.000Z");
     expect(saved.ok).toBe(true);
     const r = assembled(e);
     expect(r.current.facts.history).toEqual({
@@ -391,6 +450,26 @@ describe("the narrative: stored in the config home against the facts' key", () =
     expect(v.has_previous_narrative).toBe(false);
     // The narrative never goes to the state home.
     expect(existsSync(join(stateDir(), NARRATIVE_FILE))).toBe(false);
+  });
+
+  it("a narrative file resaved with CRLF line endings keeps its header: still current, the same text", () => {
+    const { e } = engine();
+    const key = assembled(e).current.key;
+    expect(e.storePortraitNarrative({ facts_key: key, narrative: BODY }).ok).toBe(true);
+    const file = join(configDir(), NARRATIVE_FILE);
+    writeFileSync(file, readFileSync(file, "utf8").replace(/\n/g, "\r\n"));
+    const v = e.portrait();
+    expect(v.narrative).toEqual({
+      state: "ok",
+      doc: { facts_key: key, written_at: now.toISOString(), body: BODY },
+    });
+    expect(v.stale).toBe(false);
+    expect(e.storePortraitNarrative({ facts_key: key, narrative: BODY })).toMatchObject({
+      ok: true,
+      unchanged: true,
+      replaced: false,
+    });
+    expect(existsSync(join(configDir(), NARRATIVE_PREVIOUS_FILE))).toBe(false);
   });
 
   it("keeps the narrative it replaces, diffs it, and a re-store of the same text rotates nothing", () => {
@@ -537,6 +616,18 @@ describe("the honest unknowns and the refusals at the disk (review fixes)", () =
     const bad = factsOnDisk();
     for (const s of ["stack", "units", "conventions", "enforced", "history"] as const)
       (bad.current.facts as unknown as Record<string, unknown>)[s] = {};
+    stateHomeFs(stateDir()).write(PORTRAIT_FACTS_FILE, JSON.stringify(bad));
+    const v = e.portrait({ diff: true });
+    expect(v.facts.state).toBe("unreadable");
+    expect(() => renderPortrait(v)).not.toThrow();
+    expect(e.portraitAssemble()).toMatchObject({ ok: false });
+  });
+
+  it("a scan section marked unreadable but carrying no findings is unreadable facts — refused, never a crash in a reader", () => {
+    const { e } = engine();
+    assembled(e);
+    const bad = factsOnDisk();
+    (bad.current.facts as unknown as Record<string, unknown>).scan = { state: "unreadable" };
     stateHomeFs(stateDir()).write(PORTRAIT_FACTS_FILE, JSON.stringify(bad));
     const v = e.portrait({ diff: true });
     expect(v.facts.state).toBe("unreadable");

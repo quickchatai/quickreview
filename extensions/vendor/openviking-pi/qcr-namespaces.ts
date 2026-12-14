@@ -7,7 +7,7 @@
 // hold) — because the ratified design is that the companion and the TUI can do
 // EVERYTHING with memory, read and write, over every piece of it, while
 // automated review sessions hold the reviewer key alone and stay confined
-// server-side (docs/companion-memory-access.md).
+// server-side (docs/architecture/memory.md, "Keys and confinement").
 //
 // The second key was already delivered to the companion container as
 // `OPENVIKING_REVIEWER_KEY` and proven usable; nothing consumed it. This file

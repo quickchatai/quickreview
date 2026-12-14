@@ -17,7 +17,7 @@
 //                                    sidecar binds its private network)
 //
 // The rules: no `vlm` section; api_key mode needs the root
-// key from the secrets mount (missing => dev, loudly); the embedder is always
+// key from the secrets mount (missing => no ov.conf, loudly: memory degrades, auth is never dropped); the embedder is always
 // written explicitly so the migration check can compare it with the store;
 // `local` is the pinned model over the loopback service, a hosted provider
 // reads ITS OWN key file and is never switched silently.
@@ -55,16 +55,15 @@ export function renderOvConf(env, secretsDir) {
   };
   if (conf.server.auth_mode === "api_key") {
     const rootFile = join(secretsDir, env.QCR_OV_ROOT_KEY_FILE);
-    if (existsSync(rootFile)) {
-      conf.server.root_api_key = readFileSync(rootFile, "utf8").trim();
-    } else {
-      conf.server.auth_mode = "dev";
-      warnings.push(
-        "openviking: NO " +
+    // Fail closed: api_key mode with no root key renders NOTHING (the entrypoint
+    // keeps the sidecar up and memory degrades), never a silently open server.
+    if (!existsSync(rootFile))
+      throw new Error(
+        "auth_mode=api_key but " +
           env.QCR_OV_ROOT_KEY_FILE +
-          " in the secrets mount — falling back to auth_mode=dev. Per-user confinement is NOT enforced in that mode: provision the root key and restart.",
+          " is NOT in the secrets mount — refusing to render an unauthenticated server: provision the root key and restart.",
       );
-    }
+    conf.server.root_api_key = readFileSync(rootFile, "utf8").trim();
   }
   conf.embedding = {
     max_concurrent: Number(env.QCR_OV_QUEUE_CONCURRENCY),

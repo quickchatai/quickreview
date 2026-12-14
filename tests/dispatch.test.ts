@@ -3243,3 +3243,361 @@ describe("the round's file facts describe the prepared head", () => {
     },
   );
 });
+
+/** An adapter that reports GitHub's word on the PR (`state`, `head_sha`) as
+ * the real one does, the head moving when a test pushes. */
+class Reporting extends FakeAdapter {
+  heads = new Map<number, string>();
+  states = new Map<number, "open" | "closed">();
+  onFiles: ((n: number) => void) | undefined;
+  override async getPr(
+    n: number,
+  ): Promise<{ base_ref: string; head_sha?: string; state?: "open" | "closed" }> {
+    const ref = await super.getPr(n);
+    return {
+      ...ref,
+      ...(this.heads.has(n) ? { head_sha: this.heads.get(n)! } : {}),
+      state: this.states.get(n) ?? "open",
+    };
+  }
+  override async listPrFiles(n: number): Promise<PrFileEntry[]> {
+    const files = await super.listPrFiles(n);
+    this.onFiles?.(n);
+    return files;
+  }
+}
+
+describe("a live adapter's already-absent label is a consumed trigger", () => {
+  // MUTATION: drop the `labelAlreadyAbsent` branch in consumeTriggers — the
+  // real adapter's answer to GitHub's 404 (`{ executed: false, response:
+  // { already_absent } }`, pinned in tests/github.test.ts) reads as "not
+  // executed", and round_dispatched says the label is still on the PR.
+  it(
+    "reports the label consumed, logged as already consumed, not as not-executed",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(300, "2026-08-13T09:00:00Z");
+      class Live extends FakeAdapter {
+        override async removeLabel(n: number, label: string): Promise<GateResult> {
+          await super.removeLabel(n, label);
+          return { executed: false, response: { already_absent: label } };
+        }
+        override async deleteTeamReviewRequest(n: number): Promise<GateResult> {
+          await super.deleteTeamReviewRequest(n);
+          return { executed: true };
+        }
+      }
+      const { hooks } = recordingHooks();
+      await dispatchOnce({ cfg: baseCfg, store, adapter: new Live(), hooks });
+
+      const payload = (kind: string) =>
+        (
+          store.db
+            .prepare("SELECT payload FROM events WHERE kind = ? AND pr = 300")
+            .all(kind) as Array<{ payload: string }>
+        ).map((r) => JSON.parse(r.payload) as Record<string, unknown>);
+      expect(payload("round_dispatched")[0]?.triggers_consumed).toEqual(["label", "team_request"]);
+      expect(payload("trigger_already_consumed")).toEqual([{ which: "label" }]);
+      expect(payload("trigger_consume_not_executed")).toEqual([]);
+    },
+  );
+
+  // MUTATION: let alreadyConsumed match any "→ 404" again — the credential's
+  // 404 (an App whose installation is gone), thrown before any DELETE was
+  // sent, reads as both triggers already consumed.
+  it(
+    "a 404 from getting the credential is a failed consumption, never an already-consumed trigger",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(301, "2026-08-13T09:00:00Z");
+      const mintGone = () =>
+        new GitHubRequestError(
+          "POST",
+          "/app/installations/9/access_tokens",
+          404,
+          '{"message":"Not Found","status":"404"}',
+        );
+      class MintGone extends FakeAdapter {
+        override async removeLabel(n: number, label: string): Promise<GateResult> {
+          await super.removeLabel(n, label);
+          throw mintGone();
+        }
+        override async deleteTeamReviewRequest(n: number): Promise<GateResult> {
+          await super.deleteTeamReviewRequest(n);
+          throw mintGone();
+        }
+      }
+      const { hooks } = recordingHooks();
+      await dispatchOnce({ cfg: baseCfg, store, adapter: new MintGone(), hooks });
+
+      const payload = (kind: string) =>
+        (
+          store.db
+            .prepare("SELECT payload FROM events WHERE kind = ? AND pr = 301")
+            .all(kind) as Array<{ payload: string }>
+        ).map((r) => JSON.parse(r.payload) as Record<string, unknown>);
+      expect(payload("round_dispatched")[0]?.triggers_consumed).toEqual([]);
+      expect(payload("trigger_already_consumed")).toEqual([]);
+      expect(payload("trigger_consume_failed").map((p) => p.which)).toEqual([
+        "label",
+        "team_request",
+      ]);
+    },
+  );
+});
+
+describe("a PR GitHub reports closed is not dispatched", () => {
+  // MUTATION: drop the `ref.state === "closed"` check — the triggers are
+  // removed and the in-progress label is added to a closed PR.
+  it(
+    "consumes no trigger and paints nothing: no label write, no round, still queued",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(301, "2026-08-13T09:00:00Z");
+      const reporting = new Reporting();
+      reporting.states.set(301, "closed");
+      const { hooks, orders } = recordingHooks();
+
+      await dispatchOnce({ cfg: baseCfg, store, adapter: reporting, hooks });
+
+      expect(orders).toEqual([]);
+      expect(store.roundsFor(301)).toEqual([]);
+      expect(store.getPr(301)?.state).toBe("queued");
+      expect(
+        reporting.calls.filter((c) =>
+          ["removeLabel", "deleteTeamReviewRequest", "addLabel"].includes(c.fn),
+        ),
+      ).toEqual([]);
+      expect(
+        store.db
+          .prepare(
+            "SELECT COUNT(*) AS c FROM events WHERE kind = 'dispatch_pr_closed' AND pr = 301",
+          )
+          .get(),
+      ).toEqual({ c: 1 });
+    },
+  );
+});
+
+describe("the worktree is prepared at the head GitHub just reported", () => {
+  // MUTATION: hand prepareWorktree `row.head_sha` again — the pull-ref lag
+  // recovery is asked for the queued head, so a lagging ref is never
+  // recovered to the PR's current one.
+  it(
+    "hands the fresh head, not the queued one, to the preparation",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(302, "2026-08-13T09:00:00Z", { head: "a".repeat(40) });
+      const reporting = new Reporting();
+      reporting.heads.set(302, "b".repeat(40));
+      const expected: string[] = [];
+      const { hooks, orders } = recordingHooks();
+
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter: reporting,
+        hooks,
+        prepareWorktree: async (_pr, baseRef, expectedHead) => {
+          expected.push(expectedHead);
+          return { head_sha: expectedHead, base_ref: baseRef, base_sha: "b", merge_base: "m" };
+        },
+      });
+
+      expect(expected).toEqual(["b".repeat(40)]);
+      expect(orders.map((o) => o.order.head_sha)).toEqual(["b".repeat(40)]);
+    },
+  );
+});
+
+describe("the row names the head the round reviews", () => {
+  // MUTATION: apply `dispatched` with no head — the row keeps the older queued
+  // head, and the verdict's settlement owes a successor for a head the PR left.
+  it(
+    "a round dispatched at a fresher fetched head leaves the row at that head",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(305, "2026-08-13T09:00:00Z", { head: "a".repeat(40) });
+      const reporting = new Reporting();
+      reporting.heads.set(305, "b".repeat(40));
+      const { hooks } = recordingHooks();
+
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter: reporting,
+        hooks,
+        prepareWorktree: async (_pr, baseRef, expectedHead) => ({
+          head_sha: expectedHead,
+          base_ref: baseRef,
+          base_sha: "b",
+          merge_base: "m",
+        }),
+      });
+
+      expect(store.getPr(305)).toMatchObject({ state: "reviewing", head_sha: "b".repeat(40) });
+    },
+  );
+});
+
+describe("the files list must describe the prepared head", () => {
+  // MUTATION: drop the head re-read after listPrFiles — a push landing after
+  // the fetch has the plan, the migration gate and the pre-check describe the
+  // new head's files while the tree and the order hold the old one.
+  it(
+    "a push landing after the fetch supersedes the attempt: no round, no backoff, still queued",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(303, "2026-08-13T09:00:00Z", { head: "h1" });
+      const reporting = new Reporting();
+      reporting.heads.set(303, "h1");
+      reporting.files.set(303, [file("src/views.py"), file("app/migrations/0042_x.py")]);
+      // The push lands while the files are listed: the list is the new head's.
+      reporting.onFiles = (n) => reporting.heads.set(n, "h2");
+      const { hooks, orders } = recordingHooks();
+
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter: reporting,
+        hooks,
+        prepareWorktree: async () => ({
+          head_sha: "h1",
+          base_ref: "master",
+          base_sha: "b",
+          merge_base: "m",
+        }),
+      });
+
+      expect(orders).toEqual([]);
+      expect(store.roundsFor(303)).toEqual([]);
+      expect(store.getPr(303)?.state).toBe("queued");
+      expect(dispatchBackoffHold(store, 303, Date.now())).toBeNull();
+      const superseded = store.db
+        .prepare("SELECT payload FROM events WHERE kind = 'dispatch_superseded' AND pr = 303")
+        .all() as Array<{ payload: string }>;
+      expect(superseded.map((r) => JSON.parse(r.payload))).toEqual([
+        expect.objectContaining({
+          reason: "files_head_moved",
+          prepared_head: "h1",
+          head_sha: "h2",
+        }),
+      ]);
+      expect(
+        reporting.calls.filter(
+          (c) => c.fn === "removeLabel" && c.arg === baseCfg.github.in_progress_label,
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  it(
+    "a head that held still through the listing dispatches as before",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(304, "2026-08-13T09:00:00Z", { head: "h1" });
+      const reporting = new Reporting();
+      reporting.heads.set(304, "h1");
+      const { hooks, orders } = recordingHooks();
+      await dispatchOnce({ cfg: baseCfg, store, adapter: reporting, hooks });
+      expect(orders.map((o) => o.order.head_sha)).toEqual(["h1"]);
+    },
+  );
+});
+
+describe("a truncated files list is not the PR's size", () => {
+  // MUTATION: drop the `truncated` branch in diffstatOf — the round row
+  // records the partial sum as the PR's size.
+  it(
+    "records the size as unknown, never the partial sum",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(305, "2026-08-13T09:00:00Z");
+      const cut = Object.assign([file("src/a.py", 10, 2), file("src/b.py", 5, 1)], {
+        truncated: true,
+      });
+      adapter.files.set(305, cut);
+      const { hooks } = recordingHooks();
+      await dispatchOnce({ cfg: baseCfg, store, adapter, hooks });
+      expect(store.roundsFor(305)[0]).toMatchObject({
+        additions: null,
+        deletions: null,
+        changed_files: null,
+      });
+    },
+  );
+});
+
+describe("a push recorded while the round is prepared is never spent on the old head", () => {
+  // MUTATION: drop the headMovedOff check at the handoff — the order for h1
+  // is handed off and the `dispatched` transition clears the trigger a person
+  // raised at h2.
+  it(
+    "before the handoff: the attempt is superseded, the h2 request stays queued",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(306, "2026-08-13T09:00:00Z", { head: "h1" });
+      const { hooks, orders } = recordingHooks();
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter,
+        hooks,
+        prepareWorktree: async () => ({
+          head_sha: "h1",
+          base_ref: "master",
+          base_sha: "b",
+          merge_base: "m",
+        }),
+        // A push to h2 and a person's request for it land while the order is
+        // built (the prompt is rendered after every await of preparation).
+        renderPrompt: (o) => {
+          applyEvent(store, 306, { type: "trigger", source: "label" }, { head_sha: "h2" });
+          return JSON.stringify(o);
+        },
+      });
+
+      expect(orders).toEqual([]);
+      expect(store.roundsFor(306)).toEqual([]);
+      const live = store.getPr(306)!;
+      expect(live).toMatchObject({ state: "queued", head_sha: "h2", trigger_provenance: "human" });
+      expect(live.trigger_ts).not.toBeNull();
+      expect(dispatchBackoffHold(store, 306, Date.now())).toBeNull();
+    },
+  );
+
+  // MUTATION: drop the successor record after the `dispatched` transition —
+  // a push landing during the handoff itself is cleared with the trigger and
+  // h2 is never reviewed.
+  it(
+    "during the handoff: the round runs at h1 and h2 is owed as successor work",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(307, "2026-08-13T09:00:00Z", { head: "h1" });
+      const orders: RoundOrder[] = [];
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter,
+        hooks: {
+          async dispatchRound(order) {
+            orders.push(order);
+            applyEvent(store, 307, { type: "trigger", source: "label" }, { head_sha: "h2" });
+          },
+          async inject() {},
+          async archiveAndClose() {},
+        },
+        prepareWorktree: async () => ({
+          head_sha: "h1",
+          base_ref: "master",
+          base_sha: "b",
+          merge_base: "m",
+        }),
+      });
+
+      expect(orders.map((o) => o.head_sha)).toEqual(["h1"]);
+      expect(store.getPr(307)?.state).toBe("reviewing");
+      expect(store.successorFor(307)).toMatchObject({ head_sha: "h2", provenance: "human" });
+    },
+  );
+});

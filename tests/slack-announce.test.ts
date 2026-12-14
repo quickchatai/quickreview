@@ -249,6 +249,26 @@ describe("root-on-first-event (DP-2a)", () => {
     });
   });
 
+  it("a later round at the head the previous round reviewed never claims a push", async () => {
+    queuedPr(5263);
+    const a = announcer();
+    store.startRound(5263, "first", ["pass-baseline"], 45, { head_sha: round.head_sha });
+    await a.roundStarted(round);
+    // CI went green at the same head: the withheld approval's retry round.
+    store.startRound(5263, "re-review", ["pass-baseline"], 45, { head_sha: round.head_sha });
+    await a.roundStarted({ ...round, round_no: 2, round_type: "re-review" });
+    expect(slack.posts[1]!.text).toBe("🔄 round 2 started — same commit, rechecking (`abcdef1`)");
+    // A head that did move still says so.
+    store.startRound(5263, "re-review", ["pass-baseline"], 45, { head_sha: "fedcba9876543210" });
+    await a.roundStarted({
+      ...round,
+      round_no: 3,
+      round_type: "re-review",
+      head_sha: "fedcba9876543210",
+    });
+    expect(slack.posts[2]!.text).toBe("🔄 round 3 started — you pushed new commits (`fedcba9`)");
+  });
+
   it("a replayed round 1 says nothing at all — never a 🔄 line for the first round", async () => {
     const a = announcer();
     await a.roundStarted(round);
@@ -282,6 +302,38 @@ describe("root-on-first-event (DP-2a)", () => {
     await a.verdict({ pr: 77, round_no: 1, verdict: "APPROVE", summary: null, duration_s: 60 });
     expect(slack.posts[0]!.thread_ts).toBeUndefined();
     expect(store.slackThreadForPr(77)?.root_ts).toBe("1700000001.0001");
+  });
+});
+
+describe("what GitHub holds for the round", () => {
+  function postedRound(cols: { posted_event?: string; gh_review_id?: number }): void {
+    queuedPr(5263);
+    const id = store.startRound(5263, "first", ["pass-baseline"], 45);
+    store.db
+      .prepare("UPDATE rounds SET posted_event = ?, gh_review_id = ? WHERE id = ?")
+      .run(cols.posted_event ?? null, cols.gh_review_id ?? null, id);
+  }
+
+  it("a verdict posted as a COMMENT is announced as one", async () => {
+    postedRound({ posted_event: "COMMENT", gh_review_id: 987 });
+    await announcer().verdict({
+      pr: 5263,
+      round_no: 1,
+      verdict: "REQUEST_CHANGES",
+      summary: "s",
+      duration_s: 60,
+    });
+    expect(slack.posts[0]!.text.split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *CHANGES NEEDED (posted as a comment, not a change request)* — round 1, 1 min",
+    );
+  });
+
+  it("a malformed verdict whose review GitHub confirmed never claims nothing was posted", async () => {
+    postedRound({ posted_event: "COMMENT", gh_review_id: 987 });
+    await announcer().anomaly({ pr: 5263, round_no: 1, kind: "malformed", deadline_min: 45 });
+    expect(slack.posts[0]!.text).toBe(
+      "⚠️ #5263 round 1 ended without a usable verdict — its review was posted (GitHub review 987), but what it decided is unknown.",
+    );
   });
 });
 
@@ -459,6 +511,78 @@ describe("scanNotPickedUp", () => {
       max_concurrent: cfg.daemon.max_concurrent_rounds,
     });
   });
+
+  // A FAILED_LOUD hold keeps a queued PR from dispatching even with a slot
+  // free: it waits for its retry or for the operator, and its own alert says so.
+  it("leaves out a PR held by an open FAILED_LOUD incident — it is not waiting for a slot", async () => {
+    at("2026-08-17T07:30:00.000Z");
+    queuedPr(7, "2026-08-17T07:30:00.000Z");
+    store.openReviewFailure({
+      pr: 7,
+      command_id: "cmd-7",
+      round_id: null,
+      round_no: 1,
+      head_sha: "abcdef1234567890",
+      stage: "command_start",
+      detail: "no start",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    at(T0.toISOString());
+    expect(store.getPr(7)?.state).toBe("queued");
+    expect(scanNotPickedUp(store, cfg, clock)).toEqual([]);
+    expect(await announcer().announceNotPickedUp()).toEqual([]);
+    expect(slack.posts).toEqual([]);
+  });
+
+  it("counts only the PRs queued for a slot — an incident-held one is not in that queue", async () => {
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(7, "2026-08-17T08:00:00.000Z");
+    store.openReviewFailure({
+      pr: 7,
+      command_id: "cmd-7",
+      round_id: null,
+      round_no: 1,
+      head_sha: "abcdef1234567890",
+      stage: "command_start",
+      detail: "no start",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    expect(store.getPr(7)?.state).toBe("queued");
+    const hits = scanNotPickedUp(store, cfg, clock);
+    expect(hits.map((h) => h.pr)).toEqual([1]);
+    expect(hits[0]!.queue_depth).toBe(1);
+    await announcer().announceNotPickedUp();
+    expect(slack.posts[0]!.text).toContain("(1 queued, ");
+  });
+});
+
+describe("announceNotPickedUp", () => {
+  it("returns the PRs whose notice Slack confirmed — never an unknown delivery, always a retried one", async () => {
+    cfg.slack.policy.causes["pr.not_picked_up"] = { enabled: true, cooldown_min: 0 };
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(2, "2026-08-17T08:00:00.000Z");
+    const a = announcer();
+    // #1's create is ambiguous (Slack may hold it); #2's is refused outright.
+    const original = slack.postMessage.bind(slack);
+    vi.spyOn(slack, "postMessage")
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "response lost",
+        ambiguous: true,
+      } as SlackPostResult)
+      .mockResolvedValueOnce({ ok: false, error: "rate_limited" })
+      .mockImplementation(original);
+    expect(await a.announceNotPickedUp()).toEqual([]);
+    expect(store.slackPost(`pr.not_picked_up:1:2026-08-17T09`)).toMatchObject({ ok: 1, ts: null });
+    expect(store.slackPost(`pr.not_picked_up:2:2026-08-17T09`)).toMatchObject({ ok: 0 });
+
+    // The next sweep: #1 is not re-posted (the ledger holds its claim), and
+    // #2's retry is delivered — that one counts.
+    expect(await a.announceNotPickedUp()).toEqual([2]);
+    expect(slack.posts.map((p) => p.text.slice(0, 5))).toEqual(["🐢 #2"]);
+  });
 });
 
 describe("daemon lifecycle", () => {
@@ -605,6 +729,40 @@ describe("pinned heartbeat", () => {
       ts: incidentTs2,
       text: expect.stringContaining("recovered via operator-rerun"),
     });
+  });
+
+  it("the pinned heartbeat never says a review retrying on its own needs u", async () => {
+    store.upsertPr({
+      number: 5413,
+      state: "reviewing",
+      head_sha: "abc",
+      title: "PR",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const roundId = store.startRound(5413, "first", ["pass-baseline"], 75);
+    store.openReviewFailure({
+      pr: 5413,
+      command_id: "cmd-5413",
+      round_id: roundId,
+      round_no: 1,
+      head_sha: "abc",
+      stage: "provider_unavailable",
+      detail: "429",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    store.db
+      .prepare(
+        "UPDATE review_failures SET next_action='retry_wait', next_retry_at='2026-08-17T09:45:00.000Z' WHERE pr=5413",
+      )
+      .run();
+    await announcer().heartbeat();
+    const pinned = slack.posts.find((post) => post.text.startsWith("💓"));
+    expect(pinned?.text).toContain("PIPELINE FAILED · 1 review retrying automatically");
+    expect(pinned?.text).not.toContain("needs u");
   });
 
   // MUTATION: drop the retry_wait branch from anomalyMessage's failed_loud case —
@@ -786,6 +944,27 @@ describe("pinned heartbeat", () => {
       expect(store.slackPost(ID)).toMatchObject({ ok: 1 });
     });
 
+    // verdicts.ts announces an overdue incident on the automatic retry ladder
+    // as FAILED_LOUD; the re-post is owed under that switch, not round.overdue.
+    it("an overdue incident waiting on its automatic retry is owed under review.failed_loud", async () => {
+      openIncident("round_deadline");
+      store.db
+        .prepare(
+          "UPDATE review_failures SET next_action='retry_wait', next_retry_at='2026-08-17T09:45:00.000Z' WHERE pr=5420",
+        )
+        .run();
+      cfg.slack.policy.causes["review.failed_loud"] = { enabled: false, cooldown_min: 0 };
+      cfg.slack.policy.causes["round.overdue"] = { enabled: true, cooldown_min: 0 };
+      await announcer().heartbeat();
+      expect(slack.posts.filter((p) => p.text.includes("#5420"))).toEqual([]);
+
+      cfg.slack.policy.causes["review.failed_loud"] = { enabled: true, cooldown_min: 0 };
+      await announcer().heartbeat();
+      const posted = slack.posts.filter((p) => p.text.includes("#5420"));
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.text).toContain("Automatic retry at 09:45Z");
+    });
+
     // MUTATION: restore `if (failure.round_no === null) continue` in
     // owedIncidentAlerts — a failed wake's lost alert is never posted again;
     // this fails.
@@ -884,6 +1063,23 @@ describe("pinned heartbeat", () => {
       deadline_min: 75,
       incident_id: "review-failure:cmd-5410",
     };
+
+    it("repairs a reopening whose announcement was lost: the heartbeat edits the message back to owed, once", async () => {
+      const a = announcer();
+      const ts = await recoveredIncident(a);
+      await a.heartbeat();
+      const incidentEdits = () => slack.updates.filter((update) => update.ts === ts);
+      expect(incidentEdits().at(-1)?.text).toContain("recovered via");
+      at("2026-08-17T09:02:00.000Z");
+      // The incident reopens; its announcement never runs (it died with a
+      // process, or the call was lost).
+      reopenFailure();
+      await a.heartbeat();
+      expect(incidentEdits().at(-1)?.text).toContain("work is still owed");
+      const edits = incidentEdits().length;
+      await a.heartbeat();
+      expect(incidentEdits()).toHaveLength(edits);
+    });
 
     it("honours the cause switch before editing a reopened incident", async () => {
       const a = announcer();
@@ -1257,6 +1453,23 @@ describe("duplicate socket consumers", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("re-raises an unchanged count after the anomaly signal failed (655c56866ef4)", async () => {
+    let calls = 0;
+    const a = announcer({
+      onAnomalySignal: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("inject failed");
+      },
+    });
+    a.noteConnections(2);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    a.noteConnections(2); // same count, but the first signal never landed
+    expect(calls).toBe(2);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    a.noteConnections(2); // delivered now: quiet again
+    expect(calls).toBe(2);
+  });
+
   it("says nothing during a deploy window or for a single connection", () => {
     const seen: string[] = [];
     const a = announcer({ onAnomalySignal: (m) => void seen.push(m) });
@@ -1292,6 +1505,28 @@ describe("concurrent posts", () => {
     const root = store.slackThreadForPr(5263)!.root_ts;
     expect(slack.posts[1]!.thread_ts).toBe(root);
     expect(root).toBe("1700000001.0001");
+  });
+
+  it("a PR the sweep listed, then dispatch picked up while it waited on Slack, gets no waiting notice", async () => {
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(5263, "2026-08-17T08:00:00.000Z");
+    const a = announcer();
+    const release = holdSlack();
+    const sweep = a.announceNotPickedUp(); // #1's notice in flight; #5263 listed behind it
+    await Promise.resolve();
+    // Dispatch starts #5263's round (recorded first) and announces it.
+    store.startRound(5263, "first", ["pass-baseline"], 45);
+    const pickup = a.roundStarted(round);
+    await Promise.resolve();
+    release();
+    await Promise.all([sweep, pickup]);
+
+    expect(slack.posts.some((p) => p.text.startsWith("🐢 #1 "))).toBe(true);
+    expect(
+      slack.posts.filter((p) => p.text.includes("#5263")).map((p) => Array.from(p.text)[0]),
+    ).toEqual(["👀"]);
+    // The dropped notice paid no cooldown: should the PR wait again, it may say so.
+    expect(store.slackCooldown(announcementKey("pr.not_picked_up", 5263))).toBeUndefined();
   });
 
   it("two heartbeat ticks retrying a failed first post deliver ONE message", async () => {

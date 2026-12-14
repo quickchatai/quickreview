@@ -140,11 +140,15 @@ export function assembleScan(p: ScanHostPorts): AssembledScan {
 
 /** The runner's runs, newest first, as the triage sees them: a run left
  * `running` by a driver that is gone reads as interrupted. */
-export function scanRuns(scan: ScanRunner): Array<{ id: string; sha: string; state: string }> {
+export function scanRuns(
+  scan: ScanRunner,
+): Array<{ id: string; sha: string; state: string; started_at: string }> {
   const s = scan.status();
-  const out: Array<{ id: string; sha: string; state: string }> = [];
-  if (s.run) out.push({ id: s.run.id, sha: s.run.sha, state: s.run.display });
+  const out: Array<{ id: string; sha: string; state: string; started_at: string }> = [];
+  if (s.run)
+    out.push({ id: s.run.id, sha: s.run.sha, state: s.run.display, started_at: s.run.started_at });
   for (const h of s.history)
-    if (!out.some((r) => r.id === h.id)) out.push({ id: h.id, sha: h.sha, state: h.state });
+    if (!out.some((r) => r.id === h.id))
+      out.push({ id: h.id, sha: h.sha, state: h.state, started_at: h.started_at });
   return out;
 }

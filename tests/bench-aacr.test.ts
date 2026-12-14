@@ -54,6 +54,13 @@ import {
   type PrefetchMeta,
 } from "../src/bench/aacr.js";
 import { parseReferenceLabels, recallByQuality, renderReport } from "../src/bench/report.js";
+import { caseCostUsd } from "../src/bench/cost.js";
+import {
+  lensSessionsOf,
+  mainSessionOf,
+  readOpenMeta,
+  writeOpenMeta,
+} from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { renderReviewFromRecord } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import {
   AuthExpiring,
@@ -61,8 +68,10 @@ import {
   DISABLED_REFRESH,
   syncBenchAuth,
   BENCH_RETRY,
+  bridgeEndpoint,
 } from "../src/bench/auth.js";
 import {
+  assertArm,
   bridgeDelta,
   OCR_HARNESS_DEFAULTS,
   ocrEnv,
@@ -71,10 +80,12 @@ import {
   ocrReviewArgv,
   runArmOf,
   scoredOcrComments,
+  settledBridgeStats,
   summarizeOcrRun,
   unprefetchedOcrCase,
   type BridgeStats,
   type OcrCaseSummary,
+  ocrFingerprint,
   type OcrFingerprint,
 } from "../src/bench/ocr.js";
 import { latestMetrics, metricsFiles, renderOcrReport, roundMetrics } from "../src/bench/report.js";
@@ -83,8 +94,10 @@ import {
   boundBody,
   buildBenchAgents,
   benchConfig,
+  clearAttemptFiles,
   collectComments,
   prepareReviewCases,
+  priorCaseSummary,
   recordHostFailure,
   recordUnprefetched,
   HEAD_PATCHES_FILE,
@@ -172,6 +185,18 @@ describe("case sets", () => {
     expect(selectCases(s, [b, a]).map((c) => c.instance_id)).toEqual([b, a]);
     expect(() => selectCases(s, ["nope@1234567"])).toThrow(/not in set/);
     expect(selectCases(s, undefined)).toHaveLength(10);
+  });
+
+  // MUTATION: return set.cases for an empty `only` list — this fails
+  it("--only that names no case selects nothing: it is refused, never read as the whole set", () => {
+    expect(() => selectCases(parseCaseSet(SMOKE), [])).toThrow(/names no case/);
+  });
+
+  // MUTATION: map every id of `only` without dropping a repeat — this fails
+  it("--only naming a case twice selects it once, at its first place", () => {
+    const s = parseCaseSet(SMOKE);
+    const [a, b] = [s.cases[3]!.instance_id, s.cases[1]!.instance_id];
+    expect(selectCases(s, [a, b, a, b]).map((c) => c.instance_id)).toEqual([a, b]);
   });
 
   it.each(["smoke10", "holdout10", "dev10"])(
@@ -467,9 +492,9 @@ describe("what the session wrote → what the scorer reads", () => {
     };
     expect(all.review.comments).toEqual([
       { path: "a.py", start_line: 10, end_line: 10, content: "[blocker] x" },
-      // Single-line even though the session wrote start_line 18: production's
-      // posting script drops start_line, so the span never reaches GitHub.
-      { path: "a.py", start_line: 20, end_line: 20, content: "[question] y" },
+      // The span the session wrote (18-20): production posts a multi-line
+      // comment with its start_line.
+      { path: "a.py", start_line: 18, end_line: 20, content: "[question] y" },
       { path: "b.py", start_line: 3, end_line: 3, content: "[nit] z" },
     ]);
     expect(all.review.summary).toEqual({ input_tokens: 6000, output_tokens: 200 });
@@ -562,6 +587,24 @@ describe("what the session wrote → what the scorer reads", () => {
     });
     expect(moved.reanchored).toBe(1);
     expect(moved.comments[0]?.side).toBe("RIGHT");
+  });
+
+  // MUTATION: read only `record.findings` in bodyPostedFindings — this fails
+  it("reads a legacy `candidates` record's body findings, as the production renderer does", () => {
+    const entry = {
+      path: "f.ts",
+      line: 12,
+      inline: false,
+      disposition: "posted",
+      posted_as: "blocker",
+      reason: "Guard removed",
+    };
+    const comments = bodyPostedFindings({ candidates: [entry] }, "", []);
+    expect(comments.map((c) => [c.path, c.line, c.tag, c.source, c.body])).toEqual([
+      ["f.ts", 12, "blocker", "body", "[blocker] Guard removed"],
+    ]);
+    // `findings` comes first when a record carries both, as it does there.
+    expect(bodyPostedFindings({ findings: [], candidates: [entry] }, "", [])).toEqual([]);
   });
 
   describe("body findings on the rendered route (render_outputs)", () => {
@@ -1332,6 +1375,62 @@ describe("the open-code-review baseline arm", () => {
     expect(bridgeDelta(null, at(1, {}))).toBeNull();
   });
 
+  // MUTATION: return the first /stats answer in settledBridgeStats, busy or not — this fails
+  it("a case's bridge snapshot waits for the model requests OCR left in flight", async () => {
+    const stats = (answers: Array<Record<string, number>>, asked: string[] = []) =>
+      (async (url: string) => {
+        asked.push(String(url));
+        const a = answers.length > 1 ? answers.shift() : answers[0];
+        return new Response(JSON.stringify(a), { status: 200 });
+      }) as unknown as typeof fetch;
+    const asked: string[] = [];
+    const waits: number[] = [];
+    const warnings: string[] = [];
+    const settled = await settledBridgeStats(
+      {
+        bridgeUrl: "http://127.0.0.1:8766/",
+        fetchImpl: stats(
+          [
+            { requests: 4, inflight: 2 },
+            { requests: 5, inflight: 1 },
+            { requests: 6, inflight: 0 },
+          ],
+          asked,
+        ),
+      },
+      warnings,
+      { sleep: async (ms) => void waits.push(ms) },
+    );
+    // the stragglers are counted before the snapshot: this case's cost holds them
+    expect(settled).toMatchObject({ requests: 6, inflight: 0 });
+    expect(asked).toEqual(Array(3).fill("http://127.0.0.1:8766/stats"));
+    expect(waits).toHaveLength(2);
+    expect(warnings).toEqual([]);
+    // still busy at the deadline: no snapshot (the cost is unknown), and the case says so
+    let clock = 0;
+    expect(
+      await settledBridgeStats(
+        { bridgeUrl: "http://b", fetchImpl: stats([{ requests: 1, inflight: 1 }]) },
+        warnings,
+        {
+          drainMs: 3_000,
+          pollMs: 1_000,
+          now: () => clock,
+          sleep: async (ms) => void (clock += ms),
+        },
+      ),
+    ).toBeNull();
+    expect(warnings).toEqual([
+      "bridge: 1 model request(s) still in flight after 3s — this case's bridge cost is unknown",
+    ]);
+    // a bridge that does not count them is read as it answers
+    expect(
+      await settledBridgeStats({ bridgeUrl: "http://b", fetchImpl: stats([{ requests: 9 }]) }, [], {
+        sleep: () => Promise.reject(new Error("no wait")),
+      }),
+    ).toMatchObject({ requests: 9 });
+  });
+
   it("the report shows every judge round and the average, and the per-case cost", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-ocr-"));
     try {
@@ -1349,6 +1448,9 @@ describe("the open-code-review baseline arm", () => {
           line_match_rate: 0.5,
           line_recall_rate: 0.3,
         },
+        // The cases the eval scored: exactly this report's one (the harness
+        // lists them; a report of other cases shows no score).
+        eval_res: [{ instance_id: c.instance_id, comments: [] }],
       });
       writeFileSync(join(all, "metrics_ocr_20260925_100000_round_1.json"), JSON.stringify(m(8)));
       writeFileSync(join(all, "metrics_ocr_20260925_100100_round_2.json"), JSON.stringify(m(6)));
@@ -1438,6 +1540,27 @@ describe("the open-code-review baseline arm", () => {
     }
   });
 
+  // MUTATION: drop the harvested-run refusal from assertArm — this fails
+  it("a harvested upstream run reads as a QuickReview run but no command may rewrite its result files", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-arm-"));
+    try {
+      // bench/aacr/harvest_upstream.py's run.json: no reviewer, scored like a QuickReview run.
+      writeFileSync(
+        join(tmp, "run.json"),
+        JSON.stringify({ reviewer: null, kind: "harvested-upstream-reviews" }),
+      );
+      expect(() => assertArm(tmp, "qcr")).not.toThrow();
+      expect(() => assertArm(tmp, "qcr", { rewrites: true })).toThrow(
+        /harvested upstream-review run/,
+      );
+      expect(() => assertArm(tmp, "ocr", { rewrites: true })).toThrow();
+      writeFileSync(join(tmp, "run.json"), JSON.stringify({ set: "smoke10" }));
+      expect(() => assertArm(tmp, "qcr", { rewrites: true })).not.toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("each arm refuses the other's run dir (a quickreviewd rebuild would wipe OCR's scored files)", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-arm-"));
     try {
@@ -1450,9 +1573,13 @@ describe("the open-code-review baseline arm", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
     const cli = readFileSync(join(ROOT, "src", "bench", "cli.ts"), "utf8");
-    for (const cmd of ["review", "results", "report"]) {
+    for (const [cmd, guard] of [
+      ["review", 'assertArm(outDir, "qcr", { rewrites: true })'],
+      ["results", 'assertArm(outDir, "qcr", { rewrites: true })'],
+      ["report", 'assertArm(outDir, "qcr")'],
+    ] as const) {
       const at = cli.indexOf(`if (f.cmd === "${cmd}")`);
-      expect(cli.slice(at, at + 600), cmd).toContain('assertArm(outDir, "qcr")');
+      expect(cli.slice(at, at + 600), cmd).toContain(guard);
     }
     for (const cmd of ["ocr-review", "ocr-report"]) {
       const at = cli.indexOf(`if (f.cmd === "${cmd}")`);
@@ -1689,6 +1816,40 @@ describe("reanchorLeftLine / reanchorLeftComments", () => {
       rmSync(out, { recursive: true, force: true });
     }
   });
+
+  it("a results rebuild keeps a case whose dir holds only its summary (the slim bundle's shape)", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-rebuild-slim-"));
+    try {
+      const c = { instance_id: "o__r@1234567" } as BenchCase;
+      const caseDir = join(out, "cases", c.instance_id);
+      mkdirSync(caseDir, { recursive: true });
+      const summary = {
+        instance_id: c.instance_id,
+        status: "ok",
+        duration_seconds: 1,
+        usage: { input: 0, output: 0, cacheRead: 0, children: 0 },
+        comments: { total: 1, by_tag: { blocker: 1 }, left_side: 0, unparseable: 0, body: 0 },
+        bench_cost_usd: 0.5,
+      };
+      const summaryText = JSON.stringify(summary);
+      writeFileSync(join(caseDir, "case-summary.json"), summaryText);
+      const all = join(out, "results", "all");
+      mkdirSync(all, { recursive: true });
+      const result = JSON.stringify({
+        review: { comments: [{ path: "f.ts", start_line: 3, content: "[blocker] x" }] },
+      });
+      writeFileSync(join(all, `${c.instance_id}.json`), result);
+      writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+      const lines: string[] = [];
+      rebuildResults(out, [c], (l) => lines.push(l));
+      expect(readFileSync(join(all, `${c.instance_id}.json`), "utf8")).toBe(result);
+      expect(readFileSync(join(caseDir, "case-summary.json"), "utf8")).toBe(summaryText);
+      expect(existsSync(join(all, "metrics_ocr_round_1.json"))).toBe(true);
+      expect(lines.join("\n")).toContain("no review files in its case dir");
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("prepareReviewCases: what a review run keeps of an earlier invocation", () => {
@@ -1765,6 +1926,28 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       });
   });
 
+  it("an invalidated case loses what its cost is read from, so an unreached case prices nothing", () => {
+    for (const resume of [true, false])
+      run((out) => {
+        const dir = join(out, "cases", safeId(cases[1]!.instance_id));
+        const call = JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: 3 } } },
+        });
+        writeFileSync(join(dir, "pi-events.jsonl"), call + "\n");
+        writeFileSync(
+          join(dir, "lens-ledger.jsonl"),
+          JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "a", usage: { cost: 1 } }) + "\n",
+        );
+        expect(caseCostUsd(dir)).toEqual({ usd: 4, source: "pi" });
+        // MUTATION: in removeCaseFiles (runner.ts), remove only the review
+        // body and comments again — this fails
+        prepareReviewCases(out, cases, { resume, fingerprint: fp }, () => {});
+        // the defect report's dollars sum caseCostUsd over every selected case dir
+        expect(caseCostUsd(dir)).toBeNull();
+      });
+  });
+
   it("a host failure stays empty through a results rebuild, whatever the dead host wrote", () => {
     run((out) => {
       const c = cases[1]!;
@@ -1794,8 +1977,11 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
         { resume: true, fingerprint: fp },
         (l) => lines.push(l),
       );
-      expect(dropped).toEqual([]);
-      expect(lines).toEqual([]);
+      // (the seed's other cases lie outside this selection: the sweep's test is below)
+      for (const c of [cases[0]!, cases[4]!]) {
+        expect(dropped, c.instance_id).not.toContain(c.instance_id);
+        expect(lines.join("\n"), c.instance_id).not.toContain(c.instance_id);
+      }
       expect(has(out, cases[0]!)).toEqual([true, true]);
       // the failed summary AND its empty result file: the scorer's denominator keeps it
       expect(has(out, cases[4]!)).toEqual([true, true]);
@@ -1823,20 +2009,75 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       const lines: string[] = [];
       expect(
         prepareReviewCases(out, cases, { resume: true, fingerprint: fp }, (l) => lines.push(l)),
-      ).toEqual(["o__r@2", "o__r@3"]);
+      ).toEqual(["o__r@2", "o__r@3", "o__r@4"]);
       expect(has(out, cases[0]!)).toEqual([true, true]);
       expect(has(out, cases[1]!)).toEqual([false, false]);
       expect(has(out, cases[2]!)).toEqual([false, false]);
-      // no summary claims it for any configuration: left as it is
-      expect(has(out, cases[3]!)).toEqual([false, true]);
+      // MUTATION: skip a case with no summary in dropForeignCases (runner.ts) — this fails
+      // no summary vouches for its result files: the scorer must not read them
+      expect(has(out, cases[3]!)).toEqual([false, false]);
       expect(has(out, cases[4]!)).toEqual([true, true]);
-      expect(lines).toHaveLength(2);
+      expect(lines).toHaveLength(3);
+      expect(lines[2]).toContain("o__r@4 has result files but no summary");
       // and under the OTHER configuration, the same seed loses everything `fp` produced
       expect(prepareReviewCases(out, cases, { resume: true, fingerprint: old }, () => {})).toEqual([
         "o__r@1",
         "o__r@5",
       ]);
     });
+  });
+
+  // MUTATION: JSON.parse the summary directly in priorCaseSummary (runner.ts) — the truncated case throws
+  it("a resumed case finds its prior summary tolerantly and knows whether its results are there", () => {
+    run((out) => {
+      expect(priorCaseSummary(out, cases[0]!)).toMatchObject({
+        summary: { instance_id: "o__r@1" },
+        resultsPresent: true,
+      });
+      // a summary write cut short is no summary, not a throw
+      writeFileSync(
+        join(out, "cases", safeId(cases[0]!.instance_id), "case-summary.json"),
+        '{"instance_id": "o__r@1", "stat',
+      );
+      expect(priorCaseSummary(out, cases[0]!)).toMatchObject({ summary: null });
+      // a summary whose result file is gone cannot be skipped on resume
+      rmSync(join(out, "results", "all", `${safeId(cases[1]!.instance_id)}.json`));
+      expect(priorCaseSummary(out, cases[1]!)).toMatchObject({
+        summary: { instance_id: "o__r@2" },
+        resultsPresent: false,
+      });
+    });
+  });
+
+  // MUTATION: skip the out-of-selection sweep in prepareReviewCases (runner.ts) — this fails
+  it("a case outside the selection keeps its results only when this configuration made them", () => {
+    for (const resume of [true, false])
+      run((out) => {
+        const all = join(out, "results", "all");
+        writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+        const judged = join(out, "cases", safeId(cases[1]!.instance_id), "review.md");
+        writeFileSync(judged, "old body\n");
+        const lines: string[] = [];
+        // an --only run of cases[0]: every other case's results are in the variant dirs
+        const dropped = prepareReviewCases(out, [cases[0]!], { resume, fingerprint: fp }, (l) =>
+          lines.push(l),
+        );
+        // another fingerprint, none, or no summary at all: every variant's result goes
+        for (const c of [cases[1]!, cases[2]!, cases[3]!]) {
+          const id = safeId(c.instance_id);
+          expect(dropped, id).toContain(c.instance_id);
+          expect(existsSync(join(out, "cases", id, "case-summary.json")), id).toBe(false);
+          for (const v of Object.keys(VARIANTS))
+            expect(existsSync(join(out, "results", v, `${id}.json`)), `${id} ${v}`).toBe(false);
+          expect(lines.join("\n")).toContain(`review: ${id} (not in this run) was reviewed by`);
+        }
+        expect(existsSync(judged)).toBe(false);
+        // what this configuration produced stays, a never-prefetched case's empty result too
+        expect(has(out, cases[4]!)).toEqual([true, true]);
+        expect(dropped).not.toContain(cases[4]!.instance_id);
+        // the score counted the dropped results
+        expect(existsSync(join(all, "metrics_ocr_round_1.json"))).toBe(false);
+      });
   });
 
   it("a fresh run clears every case it owns, whatever produced it", () => {
@@ -1987,6 +2228,143 @@ describe("report and result bookkeeping", () => {
     }
   });
 
+  it("a variant's saved scores show only for the cases its evaluation scored", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-population-"));
+    try {
+      const c2 = set.cases[1]!;
+      const metrics = (ids: string[]): string =>
+        JSON.stringify({
+          summary: {
+            evaluated_instances: ids.length,
+            generated_notes: 4,
+            matched_semantic_notes: 1,
+            expected_notes: 5,
+            semantic_match_rate: 0.25,
+            semantic_recall_rate: 0.2,
+            semantic_f1: 0.222,
+            line_match_rate: 0.5,
+            line_recall_rate: 0.4,
+          },
+          eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+        });
+      for (const [v, ids] of [
+        ["all", [c.instance_id, c2.instance_id]],
+        ["blockers", [c.instance_id]],
+      ] as const) {
+        mkdirSync(join(tmp, "results", v), { recursive: true });
+        writeFileSync(join(tmp, "results", v, "metrics_ocr_20261201.json"), metrics([...ids]));
+      }
+      // `report --only <c>` after an eval of both cases (`all`) and of c alone (`blockers`).
+      const one = renderReport(set, tmp, [c]);
+      expect(one).toContain("| all | — | — | — | — | — | — | — | — |");
+      expect(one).toContain(
+        "- `all`: _Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.",
+      );
+      expect(one).toContain("| blockers | 1/1 | 4 | 1/5 | 0.25 | 0.2 | 0.222 | 0.5 | 0.4 |");
+      const both = renderReport(set, tmp, [c, c2]);
+      expect(both).toContain("| all | 2/2 | 4 | 1/5 |");
+      expect(both).toContain("| blockers | — |");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a variant the last eval left out keeps the judge that scored it", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-variant-judge-"));
+    try {
+      const metrics = JSON.stringify({
+        summary: { evaluated_instances: 1 },
+        eval_res: [{ instance_id: c.instance_id, comments: [] }],
+      });
+      const NEW = "`judge-new` through the local pi shim, 1 round(s) averaged";
+      const OLD = "`judge-old` through the local pi shim, 3 round(s) averaged";
+      writeFileSync(join(tmp, "judge.txt"), `${NEW}\n`);
+      const variant = (v: string, judge: string | null): void => {
+        mkdirSync(join(tmp, "results", v), { recursive: true });
+        writeFileSync(join(tmp, "results", v, "metrics_ocr_20261201.json"), metrics);
+        if (judge !== null) writeFileSync(join(tmp, "results", v, "judge.txt"), judge);
+      };
+      // No variant records its judge (an eval before the records): the Judge line stands.
+      for (const v of Object.keys(VARIANTS)) variant(v, null);
+      expect(renderReport(set, tmp, [c])).not.toContain("Scored by an earlier eval");
+      // `--variants all` re-scored `all` under a new judge; `blockers` was scored before, and
+      // `no-nits` before any record.
+      variant("all", `${NEW}\n`);
+      variant(
+        "blockers",
+        `${OLD}\n- WARNING (blockers): 2 judge call(s) FAILED and were scored as non-matches\n`,
+      );
+      const md = renderReport(set, tmp, [c]);
+      expect(md).toContain(`- Judge: ${NEW}`);
+      expect(md).toContain("Scored by an earlier eval, not by the Judge above:");
+      expect(md).toContain(
+        `- \`blockers\`: ${OLD}\n  - WARNING (blockers): 2 judge call(s) FAILED`,
+      );
+      expect(md).toContain("- `no-nits`: judge not recorded");
+      expect(md).not.toContain(`- \`all\`: ${NEW}`);
+      // The eval step writes that record beside each variant's metrics, its warnings too.
+      const ic = readFileSync(join(ROOT, "bench", "aacr", "in-container.sh"), "utf8");
+      const body = ic.slice(ic.indexOf("eval_variant() {"), ic.indexOf("vpids=()"));
+      expect(body).toContain('head -n 1 /bench-out/judge.txt > "$dir/judge.txt"');
+      expect(body.match(/\| tee -a "\$dir\/judge\.txt" >> \/bench-out\/judge\.txt/g)).toHaveLength(
+        2,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("the AACR preamble says agents labelled the references, with no human check", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-provenance-"));
+    try {
+      const pre = renderReport(set, tmp, [c])
+        .split("\n")
+        .find((l) => l.startsWith("_What this measures:"))!;
+      expect(pre).toContain("253 on 30 PRs");
+      expect(pre).toContain("agents labelled them; no human checked it");
+      expect(pre).not.toContain("hand check");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("names as reviewed without the PR text only a case reviewed on prefetched metadata", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-degraded-"));
+    try {
+      const c2 = set.cases[1]!;
+      recordUnprefetched(tmp, c, "not prefetched", {
+        qcr_commit: "x",
+      } as unknown as RunFingerprint);
+      const s: CaseSummary = {
+        instance_id: c2.instance_id,
+        status: "ok",
+        verdict: "APPROVE",
+        duration_seconds: 1,
+        usage: { input: 0, output: 0, cacheRead: 0, children: 0 },
+        planned_lenses: [],
+        executed_passes: [],
+        comments: { total: 0, by_tag: {}, left_side: 0, unparseable: 0, body: 0 },
+        pr_meta: { title: false, body: false, base_ref_source: "github-api" },
+        diff: { files: 1, additions: 1, deletions: 1 },
+        continued: false,
+        warnings: [],
+      };
+      mkdirSync(join(tmp, "cases", safeId(c2.instance_id)), { recursive: true });
+      writeFileSync(
+        join(tmp, "cases", safeId(c2.instance_id), "case-summary.json"),
+        JSON.stringify(s),
+      );
+      const line = renderReport(set, tmp, [c, c2])
+        .split("\n")
+        .find((l) => l.startsWith("- Reviewed WITHOUT"));
+      expect(line).toBe(
+        `- Reviewed WITHOUT the PR title/description (API unavailable at prefetch — no pass-intent, unlike production): \`${c2.instance_id}\``,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("the latest metrics are the average's, else the highest round's — round 10 after round 9", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-report-rounds-"));
     try {
@@ -2091,6 +2469,54 @@ describe("report and result bookkeeping", () => {
     }
   });
 
+  it("an attempt starts without an earlier attempt's lens ledger: the case is priced from its own runs", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-attempt-ledger-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(caseDir, { recursive: true });
+      const call = (usd: number): string =>
+        JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: usd } } },
+        }) + "\n";
+      // The earlier attempt: its stream, and a lens run only its ledger priced.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(1));
+      writeFileSync(
+        join(caseDir, "lens-ledger.jsonl"),
+        JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "pass-a", usage: { cost: 0.5 } }) +
+          "\n",
+      );
+      // MUTATION: drop LENS_LEDGER_FILE from clearAttemptFiles (runner.ts) — this fails
+      clearAttemptFiles(caseDir);
+      expect(existsSync(join(caseDir, "lens-ledger.jsonl"))).toBe(false);
+      // This attempt's own stream is all the case cost.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(2));
+      expect(caseCostUsd(caseDir)).toEqual({ usd: 2, source: "pi" });
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("an unprefetched attempt leaves no earlier attempt's conversation for `qcr open`", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-unprefetched-sessions-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(join(caseDir, "session"), { recursive: true });
+      mkdirSync(join(caseDir, "lens-sessions", "r1"), { recursive: true });
+      writeFileSync(join(caseDir, "session", "earlier.jsonl"), '{"type":"session"}\n');
+      writeFileSync(join(caseDir, "lens-sessions", "r1", "earlier.jsonl"), '{"type":"session"}\n');
+      writeOpenMeta(caseDir, { version: 1, sessionName: "s", cwd: out, model: "", env: {} });
+      expect(mainSessionOf(caseDir)).not.toBeNull();
+      // MUTATION: drop MAIN_SESSION_DIR from clearAttemptFiles (runner.ts) — this fails
+      recordUnprefetched(out, c, "no store", { qcr_commit: "x" } as unknown as RunFingerprint);
+      expect(mainSessionOf(caseDir)).toBeNull();
+      expect(lensSessionsOf(caseDir)).toEqual([]);
+      expect(readOpenMeta(caseDir)).toBeNull();
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it("an unprefetched OCR attempt leaves no earlier attempt's argv, stdout or stderr behind", () => {
     const out = mkdtempSync(join(tmpdir(), "bench-ocr-unprefetched-clear-"));
     try {
@@ -2100,6 +2526,33 @@ describe("report and result bookkeeping", () => {
       for (const f of earlier) writeFileSync(join(caseDir, f), "earlier attempt\n");
       unprefetchedOcrCase(out, c, {} as unknown as OcrFingerprint, "no store");
       for (const f of earlier) expect(existsSync(join(caseDir, f)), f).toBe(false);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("a rebuild scores a timed-out round's written comments as an empty review, as the live run did", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-rebuild-timeout-"));
+    try {
+      const fp = { qcr_commit: "x" } as unknown as RunFingerprint;
+      const s = recordUnprefetched(out, c, "x", fp);
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      writeFileSync(
+        join(caseDir, "case-summary.json"),
+        JSON.stringify({ ...s, status: "timeout", error: undefined }),
+      );
+      writeFileSync(
+        join(caseDir, "comments.json"),
+        JSON.stringify([{ path: "f.ts", line: 12, side: "RIGHT", body: "[blocker] partial" }]),
+      );
+      // MUTATION: make scoresSessionFiles (runner.ts) return true — this fails
+      rebuildResults(out, [c], () => {});
+      const result = JSON.parse(
+        readFileSync(join(out, "results", "all", `${safeId(c.instance_id)}.json`), "utf8"),
+      );
+      expect(result.review.comments).toEqual([]);
+      const rebuilt = JSON.parse(readFileSync(join(caseDir, "case-summary.json"), "utf8"));
+      expect(rebuilt.comments.total).toBe(0);
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
@@ -2159,6 +2612,17 @@ describe("report and result bookkeeping", () => {
     ).not.toEqual(same);
     expect(fp((x) => (x.review.lint_conformance = !x.review.lint_conformance))).not.toEqual(same);
     expect(fp((x) => (x.engine.lens_max_concurrency += 1))).not.toEqual(same);
+    // MUTATION: leave pass_deadline_min, state_machines or small_diff_lines out
+    // of reviewSettingsDigest (runner.ts) — this fails
+    expect(fp((x) => (x.engine.lens_pass_deadline_min += 1))).not.toEqual(same);
+    expect(
+      fp(
+        (x) =>
+          (x.state_machines.triggers = x.state_machines.triggers === "strong" ? "off" : "strong"),
+      ),
+    ).not.toEqual(same);
+    expect(fp((x) => (x.state_machines.only = !x.state_machines.only))).not.toEqual(same);
+    expect(fp((x) => (x.models.small_diff_lines += 1))).not.toEqual(same);
   });
 
   it("`--config models.effort` takes the config file's spellings", () => {
@@ -2175,5 +2639,37 @@ describe("report and result bookkeeping", () => {
     const out = withPresetInToml(toml, "max");
     expect(out.match(/^\[review\]/gm)).toHaveLength(1);
     expect(out).toContain('[review] # review settings\npreset = "max"\nnits = "strict"');
+  });
+});
+
+describe("OCR's run fingerprint and the bridge endpoint line", () => {
+  const base = {
+    qcrCommit: "abc",
+    ocrVersion: "1",
+    model: "m",
+    effort: "high",
+    flags: { concurrency: 1, timeoutMin: 2, maxTools: 3 },
+    prText: false,
+  };
+
+  // MUTATION: leave verbosity out of ocrFingerprint (ocr.ts) — this fails
+  it("a review made under another text verbosity never resumes as this run's", () => {
+    const low = ocrFingerprint({ ...base, verbosity: "low" });
+    const high = ocrFingerprint({ ...base, verbosity: "high" });
+    expect(JSON.stringify(low)).not.toBe(JSON.stringify(high));
+    expect(low.verbosity).toBe("low");
+    // a bridge that reports none keeps the published fingerprint shape
+    expect("verbosity" in ocrFingerprint({ ...base, verbosity: null })).toBe(false);
+  });
+
+  // MUTATION: restore a copy of the sentence in one arm's run record — the arms disagree
+  it("every bridge arm describes its endpoint through one function, by credential route", () => {
+    expect(bridgeEndpoint("api-key")).toContain("public OpenAI API");
+    expect(bridgeEndpoint("login")).toContain("ChatGPT Codex backend");
+    for (const f of ["cli", "opencode", "pragent"])
+      expect(
+        readFileSync(new URL(`../src/bench/${f}.ts`, import.meta.url), "utf8"),
+        f,
+      ).not.toContain("the public OpenAI API (API key)");
   });
 });

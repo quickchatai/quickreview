@@ -1,5 +1,5 @@
 /** Setup-family price rendering; a missing measurement stays unknown. */
-export const usd = (n: number | null): string => (n === null ? "unknown" : `$${n.toFixed(2)}`);
+export { usd } from "../pricing.js";
 
 /** A source location with an inclusive line range. */
 export const findingLocation = (f: { path: string; start: number; end: number }): string =>

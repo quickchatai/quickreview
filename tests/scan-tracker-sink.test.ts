@@ -33,15 +33,38 @@ import {
 } from "../src/setup/trackersink.js";
 
 const ticketFault = vi.hoisted(() => ({ active: false }));
+/** A lock whose owner line cannot be written, and the lock descriptors
+ * opened and closed. */
+const lockFault = vi.hoisted(() => ({
+  active: false,
+  opened: [] as number[],
+  closed: [] as number[],
+}));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      if (/[\\/]\.locks[\\/]/.test(String(args[0]))) lockFault.opened.push(fd);
+      return fd;
+    },
+    closeSync: (fd: number) => {
+      lockFault.closed.push(fd);
+      return fs.closeSync(fd);
+    },
     writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
       if (ticketFault.active && String(args[1]).includes("Scan-fingerprint:")) {
         fs.writeFileSync(args[0], "# Partial ticket\n");
         throw new Error("disk full");
       }
+      if (
+        lockFault.active &&
+        typeof args[0] === "number" &&
+        typeof args[1] === "string" &&
+        args[1].startsWith("companion@")
+      )
+        throw new Error("disk full");
       return fs.writeFileSync(...args);
     },
   };
@@ -196,6 +219,33 @@ describe("the issue tracker sink: filing", () => {
     expect(filed).toMatchObject({ ok: true });
   });
 
+  it("a ticket it cannot read for its stamp refuses the filing — no id is claimed while one might already be this finding's", async () => {
+    if (process.getuid?.() === 0) return; // root reads a 000 file anyway
+    const sealed = join(root, "efforts", "billing", "tickets", "FT-0050-sealed.md");
+    writeFileSync(sealed, `# sealed\n\nId: FT-0050\n\n${FINGERPRINT_LINE} ${FP("a")}\n`);
+    const archive = join(root, "efforts", "billing", "tickets", "archive");
+    mkdirSync(archive);
+    chmodSync(sealed, 0o000);
+    try {
+      expect(await sink().file(ticket())).toEqual({
+        ok: false,
+        reason: expect.stringMatching(/FT-0050-sealed\.md cannot be read .* nothing was filed/),
+      });
+      chmodSync(sealed, 0o644);
+      chmodSync(archive, 0o000);
+      expect(await sink().file(ticket({ fingerprint: FP("b") }))).toEqual({
+        ok: false,
+        reason: expect.stringMatching(/archive cannot be read/),
+      });
+    } finally {
+      chmodSync(sealed, 0o644);
+      chmodSync(archive, 0o755);
+    }
+    expect(readdirSync(join(root, ".ids"))).toEqual(["0100"]);
+    // readable again: the stamped ticket answers
+    expect(await sink().file(ticket())).toEqual({ ok: true, ref: "FT-0050", existing: true });
+  });
+
   it("refuses an effort that does not exist (listing the ones that do), and one without a map unless it is inbox", async () => {
     expect(await sink().file(ticket({ effort: "nope" }))).toEqual({
       ok: false,
@@ -272,6 +322,26 @@ describe("the issue tracker sink: closing", () => {
       reason: expect.stringMatching(/no ticket FT-0999/),
     });
   });
+});
+
+it("a lock it could not stamp with its owner is released and its descriptor closed", async () => {
+  await sink().file(ticket());
+  lockFault.opened.length = 0;
+  lockFault.closed.length = 0;
+  try {
+    lockFault.active = true;
+    expect(await sink().close("FT-0101", "n")).toEqual({
+      ok: false,
+      reason: expect.stringMatching(/cannot take the edit lock for FT-0101: disk full/),
+    });
+  } finally {
+    lockFault.active = false;
+  }
+  expect(lockFault.opened).toHaveLength(1);
+  expect(lockFault.closed).toContain(lockFault.opened[0]);
+  expect(existsSync(join(root, ".locks", "FT-0101"))).toBe(false);
+  // not locked out for the stale-lock window
+  expect(await sink().close("FT-0101", "n")).toEqual({ ok: true, ref: "FT-0101" });
 });
 
 describe("the markdown fallback", () => {

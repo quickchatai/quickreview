@@ -27,7 +27,7 @@
 // heartbeat stale, so the sweep can never be the thing that saturates the
 // container.
 //
-// The closed-PR archiver (docs/archiving.md §4, §14): a round
+// The closed-PR archiver: a round
 // copied after its PR's files were archived (14 days closed — a TUI that was
 // off that long) finds them in `archive/pr-<n>/` instead. The transcript is
 // read from its archived gzip (`zcat | head -c`, after `zcat -t` proves the
@@ -35,7 +35,7 @@
 // role whose file sits only inside a bundle is recorded as `archived`
 // with its pointer — the bundle and the path in it — never as `missing`.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { TUI_DEFAULTS, type TuiConfig } from "../config.js";
 import type { StatusSnapshot } from "../state.js";
 import {
@@ -80,18 +80,20 @@ export const ROUNDS_PER_SWEEP = 3;
 
 /**
  * Roles whose remote file is the PR's CURRENT one, not the round's: the ledger
- * and session-prompt live at `pr-<n>.md` and the transcript is "the newest
- * JSONL in the session dir". Copying them into `round-<k>/` is honest only for
- * a round that finished under this copier's watch — for a backlog round the
- * copy would stamp today's files into an old round's dir and silently corrupt
- * the adjudication evidence. Only `verdict` is genuinely round-scoped.
+ * lives at `pr-<n>.md` and the transcript is "the newest JSONL in the session
+ * dir". Copying them into `round-<k>/` is honest only for a round that
+ * finished under this copier's watch — for a backlog round the copy would
+ * stamp today's files into an old round's dir and silently corrupt the
+ * adjudication evidence. `prompt` and `verdict` are round-scoped: the prompt
+ * is the round order the daemon dispatched, saved per round
+ * (`state/round-prompts/pr-<n>-round-<k>.md`).
  */
-export const PR_CURRENT_ROLES: readonly EvidenceRole[] = ["transcript", "ledger", "prompt"];
+export const PR_CURRENT_ROLES: readonly EvidenceRole[] = ["transcript", "ledger"];
 
 /** Recorded verbatim in every manifest so a reader of the store never has to
  * know the copier's version to interpret what it holds. */
 export const ROLES_NOTE =
-  "transcript, ledger and prompt are the PR's CURRENT files at copy time (scope: pr-current), not artefacts of this round; only verdict.json is round-scoped. Rounds that finished before this copier first saw the PR carry those roles under skipped_stale instead of a misleading copy.";
+  "transcript and ledger are the PR's CURRENT files at copy time (scope: pr-current), not artefacts of this round; prompt.md (the round order the daemon dispatched to the session) and verdict.json are round-scoped. Rounds that finished before this copier first saw the PR carry the pr-current roles under skipped_stale instead of a misleading copy.";
 
 export interface EvidenceFile {
   role: EvidenceRole;
@@ -130,8 +132,10 @@ export interface RoundManifest {
   /** Absent at copy time: not live, and not in the PR's archive either. */
   missing: EvidenceRole[];
   /** PR-current roles deliberately NOT copied: the round finished before this
-   * copier first saw the PR, so the current ledger/prompt/transcript would be
-   * stamped into an old round's dir as if they were its own. */
+   * copier first saw the PR, so the current ledger/transcript would be
+   * stamped into an old round's dir as if they were its own. (An older
+   * copier's manifest may list `prompt` here: it copied the session's
+   * system prompt, a pr-current file, under that name.) */
   skipped_stale: EvidenceRole[];
 }
 
@@ -149,19 +153,29 @@ export function completedRoundDirs(prDir: string): string[] {
  * Locate a round's artefacts on the VM in ONE call, printing `role<space>path`
  * for each that exists.
  *
- * Resolution is done remotely on purpose: the transcript is "the newest JSONL in
- * the session dir" and the verdict may be either still in `verdict/` or already
- * moved to `verdict/processed/<ts>-…` by the watcher. Guessing either one
- * client-side would produce a copier that works until the daemon moves a file.
+ * Resolution is done remotely on purpose: the transcript is the JSONL the
+ * worker resumes — `newestSessionFile`'s rule (src/sessionjsonl.ts): the
+ * newest `*.jsonl` anywhere under the PR's session dir, a tie going to the
+ * greater file name — and the verdict may be either still in `verdict/` or
+ * already moved to `verdict/processed/<ts>-…` by the watcher. Guessing either
+ * one client-side would produce a copier that works until the daemon moves a
+ * file.
  *
- * The archive fallback: with no live transcript, the newest archived
- * one — `archive/pr-<n>/transcripts/*.gz`, whose mtime the archiver keeps at
- * the original's; never a `session-at-close-*` legacy copy. And when the PR
+ * The archive fallback: with no live transcript, the newest archived one by
+ * the same rule — under `archive/pr-<n>/transcripts/`, whose mtimes the
+ * archiver keeps at the originals'; never a `session-at-close-*` legacy
+ * copy. And when the PR
  * has an archive manifest it is listed (`archive-manifest <path>`), so a role
  * found nowhere live can be looked up in it instead of read as missing.
  *
  * Ends `exit 0`: a trailing `[ -f … ] && echo` that finds nothing would
  * otherwise exit non-zero and make an entirely successful listing look failed.
+ *
+ * Opens by proving the root is a sandbox root (it holds `state/`): a root
+ * that is not there lists nothing, and "could not look" read as "every role
+ * missing" would write a manifest that marks the round copied — no later
+ * sweep would fetch it once the root is right. It fails the listing instead,
+ * so the round is retried.
  */
 export function manifestArgv(
   cfg: TuiConfig,
@@ -172,11 +186,12 @@ export function manifestArgv(
   const root = remoteSandboxRoot(cfg);
   const script = [
     `r="${root}"`,
-    `t=$(ls -1t "$r/${sessionDir}/pr-${pr}"/*.jsonl 2>/dev/null | head -1)`,
-    `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${pr}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
+    `[ -d "$r/state" ] || { echo "no state/ under the sandbox root $r" >&2; exit 3; }`,
+    `t=$(${newestUnder(`$r/${sessionDir}/pr-${pr}`, `-name '*.jsonl'`)})`,
+    `[ -z "$t" ] && t=$(${newestUnder(`$r/archive/pr-${pr}/transcripts`, `-name '*.gz' ! -name 'session-at-close-*'`)})`,
     `[ -n "$t" ] && echo "transcript $t"`,
     `[ -f "$r/${ledgerSource(pr)}" ] && echo "ledger $r/${ledgerSource(pr)}"`,
-    `[ -f "$r/${promptSource(pr)}" ] && echo "prompt $r/${promptSource(pr)}"`,
+    `[ -f "$r/${promptSource(pr, round)}" ] && echo "prompt $r/${promptSource(pr, round)}"`,
     `v=$(ls -1t "$r/verdict/pr-${pr}-round-${round}.json" "$r"/verdict/processed/*pr-${pr}-round-${round}.json 2>/dev/null | head -1)`,
     `[ -n "$v" ] && echo "verdict $v"`,
     `[ -f "$r/archive/pr-${pr}/manifest.json" ] && echo "${ARCHIVE_MANIFEST_LINE} $r/archive/pr-${pr}/manifest.json"`,
@@ -185,11 +200,22 @@ export function manifestArgv(
   return dockerShArgv(cfg, script);
 }
 
+/** A shell pipeline printing the newest regular file at any depth under `dir`
+ * that the find predicates `filter` admit, a tie in mtime going to the
+ * greater file name: `newestSessionFile`'s rule, run on the VM (GNU find and
+ * sort — the image is Debian). Prints nothing when there is none. */
+function newestUnder(dir: string, filter: string): string {
+  return `find "${dir}" -type f ${filter} -printf '%T@ %f %p\\n' 2>/dev/null | LC_ALL=C sort -k1,1gr -k2,2r | head -1 | cut -d' ' -f3-`;
+}
+
 /** The listing line naming the PR's archive manifest. */
-/** A PR's ledger and session prompt, relative to the sandbox root: the live
- * listing and the archive lookup both name them through these. */
+/** A PR's ledger and a round's dispatched order (the exact bytes the
+ * daemon sent the session, `SessionManager.dispatchRound`), relative to the
+ * sandbox root: the live listing and the archive lookup both name them
+ * through these. */
 const ledgerSource = (pr: number): string => `state/ledgers/pr-${pr}.md`;
-const promptSource = (pr: number): string => `state/session-prompts/pr-${pr}.md`;
+const promptSource = (pr: number, round: number): string =>
+  `state/round-prompts/pr-${pr}-round-${round}.md`;
 
 export const ARCHIVE_MANIFEST_LINE = "archive-manifest";
 
@@ -268,7 +294,7 @@ export function parseArchiveManifest(text: string): Manifest | null {
 /**
  * Where a role's file sits in the PR's archive, by its manifest:
  * the latest record of the path the live listing would have found — the
- * ledger, the session prompt, this round's processed verdict, or the newest
+ * ledger, this round's order, this round's processed verdict, or the newest
  * PR transcript — or null when the archive holds none. `pointer` is the
  * archive file relative to the sandbox root; `path` the live path it was
  * archived from (its record's name inside a bundle).
@@ -286,7 +312,7 @@ export function archivedRole(
       case "ledger":
         return r.source === ledgerSource(pr);
       case "prompt":
-        return r.source === promptSource(pr);
+        return r.source === promptSource(pr, round);
       case "verdict":
         return verdictRe.test(r.source);
       case "transcript":
@@ -298,9 +324,16 @@ export function archivedRole(
         );
     }
   };
+  // Newest wins, a tie to the greater file name — the live listing's rule.
   let best: SettledRecord | null = null;
   for (const r of settledIndex(manifest).values())
-    if (match(r) && (!best || r.mtime_ms > best.mtime_ms)) best = r;
+    if (
+      match(r) &&
+      (!best ||
+        r.mtime_ms > best.mtime_ms ||
+        (r.mtime_ms === best.mtime_ms && basename(r.source) > basename(best.source)))
+    )
+      best = r;
   return best ? { pointer: `archive/pr-${pr}/${best.archive}`, path: best.source } : null;
 }
 
@@ -506,11 +539,72 @@ export class SweepProgressFile implements SweepProgressStore {
 }
 
 /** The local store: one dir per PR, one dir per round, manifest written last. */
-export class EvidenceStore {
-  constructor(readonly dir: string) {}
+/** The store's owner file: the repository whose rounds it holds. A round is
+ * `pr-<n>/round-<k>`, so a store read for two repositories would let one's
+ * manifest stand in for the other's round of the same numbers. */
+export const STORE_OWNER_FILE = "store.json";
 
+const repoId = (repo: string): string => repo.trim().toLowerCase();
+
+export class EvidenceStore {
+  /** `repo` (`owner/name`) is the repository this store is for; absent
+   * (the unit harness) = no owner check. */
+  constructor(
+    readonly dir: string,
+    readonly repo?: string,
+  ) {}
+
+  /** Create the dir, and make sure it is this repository's: an unclaimed
+   * store (a new dir, or one an older TUI filled) is claimed; one that
+   * holds another repository's rounds is refused with a throw — nothing is
+   * read from or written into it for this one. */
   ensure(): void {
     mkdirSync(this.dir, { recursive: true });
+    if (this.repo === undefined) return;
+    const want = repoId(this.repo);
+    const have = this.owner();
+    if (have === undefined) writeJsonFile(join(this.dir, STORE_OWNER_FILE), { repo: want });
+    else if (have !== want)
+      throw new Error(
+        `the store holds ${have}'s rounds, not ${want}'s — give this repository its own [companion] evidence_dir`,
+      );
+  }
+
+  /** May this repository's files go into the store — unclaimed, or its
+   * own? The candidate list lands here too, and must never land in another
+   * repository's store. Never throws. */
+  claimable(): boolean {
+    if (this.repo === undefined) return true;
+    try {
+      const have = this.owner();
+      return have === undefined || have === repoId(this.repo);
+    } catch {
+      return false;
+    }
+  }
+
+  /** The repository this store's rounds belong to; undefined when unclaimed.
+   * An owner file that cannot be read as one throws: whose the rounds are is
+   * then unknown, never assumed. */
+  owner(): string | undefined {
+    let text: string;
+    try {
+      text = readFileSync(join(this.dir, STORE_OWNER_FILE), "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error(`its owner file ${STORE_OWNER_FILE} cannot be read: ${errText(err)}`, {
+        cause: err,
+      });
+    }
+    let repo: unknown;
+    try {
+      repo = (JSON.parse(text) as { repo?: unknown } | null)?.repo;
+    } catch {
+      repo = undefined;
+    }
+    if (typeof repo !== "string" || repo.trim() === "")
+      throw new Error(`its owner file ${STORE_OWNER_FILE} names no repository`);
+    return repoId(repo);
   }
 
   roundDir(pr: number, round: number): string {
@@ -621,8 +715,8 @@ export class EvidenceCopier {
   private lastWhyEndMs: number | undefined;
   /** When THIS copier first saw each PR (ms since epoch). A round that
    * finished before that moment is a BACKFILL: its pr-current roles (ledger,
-   * prompt, transcript) are skipped rather than stamped in as if today's
-   * files were that round's — only verdict.json is copied. In-memory on
+   * transcript) are skipped rather than stamped in as if today's files were
+   * that round's — only its round-scoped prompt and verdict are copied. In-memory on
    * purpose: after a TUI restart everything already copied has a manifest,
    * and anything not yet copied is honestly "first seen now". */
   private readonly firstSeen = new Map<number, number>();
@@ -633,7 +727,7 @@ export class EvidenceCopier {
    * before this moment did not finish under its watch either — a backfill,
    * exactly as one that finished before `firstSeen`. It matters most after a
    * drain: new rounds start the moment it lifts, so by the time the held
-   * rounds are copied the PR's current ledger, prompt and transcript may
+   * rounds are copied the PR's current ledger and transcript may
    * already be the next round's. */
   private watchResumedMs = 0;
   /** Rounds whose failure has already been announced — so a VM that stays
@@ -664,9 +758,10 @@ export class EvidenceCopier {
     if (!snapshot || this.busy) return report;
     this.busy = true;
     try {
-      this.store.ensure();
-      this.loadProgress(report);
-      await this.visit(snapshot, report);
+      if (this.storeReady(report)) {
+        this.loadProgress(report);
+        await this.visit(snapshot, report);
+      }
     } catch (err) {
       report.failures.push(`evidence sweep failed: ${msg(err)}`);
     } finally {
@@ -677,6 +772,19 @@ export class EvidenceCopier {
     for (const note of report.copied) this.deps.onNotice?.(note);
     for (const note of report.failures) this.deps.onNotice?.(note);
     return report;
+  }
+
+  /** The store exists and is this repository's. One that is not (another
+   * repository's rounds) is said once and left alone until it is. */
+  private storeReady(report: SweepReport): boolean {
+    try {
+      this.store.ensure();
+    } catch (err) {
+      this.fail(report, "store", `evidence: not copying into ${this.store.dir} — ${msg(err)}`);
+      return false;
+    }
+    this.announced.delete("store");
+    return true;
   }
 
   /** The sweep's one pass over the snapshot (the caller owns busy, the
@@ -890,7 +998,7 @@ export class EvidenceCopier {
     // A round that finished before this copier first saw the PR — or before
     // it came back from a hold — is a backfill: the pr-current
     // roles on the VM are the PR's files as of TODAY, not that round's, so
-    // copying them would fabricate round evidence. Verdict only. An
+    // copying them would fabricate round evidence. Round-scoped roles only. An
     // unparseable/absent finished_at is treated as backfill — the honest
     // direction, since freshness cannot be shown.
     const watchedFrom = Math.max(this.firstSeen.get(pr) ?? 0, this.watchResumedMs);

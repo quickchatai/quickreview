@@ -14,6 +14,8 @@
 //   * the heartbeat carries the embedder block beside the server's.
 import { describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { StateStore, buildStatusSnapshot } from "../src/state.js";
 import {
   OPENVIKING_DEFAULTS,
@@ -31,6 +33,18 @@ import {
   type OpenVikingStatus,
   type SupervisedChild,
 } from "../src/openviking/index.js";
+
+/** Every `scripts/deploy.sh <mode>` a diagnostic names must be a mode the
+ * script accepts: `sync`, `dev` and `rebuild` are refused there. */
+function expectDeployModesAccepted(text: string): void {
+  const usage = /^USAGE="([^"]+)"/m.exec(
+    readFileSync(join(process.cwd(), "scripts/deploy.sh"), "utf8"),
+  )?.[1];
+  expect(usage).toBeDefined();
+  const modes = [...text.matchAll(/scripts\/deploy\.sh (\w+)/g)].map((m) => m[1]!);
+  expect(modes).not.toEqual([]);
+  for (const mode of modes) expect(usage!.split(/[\s|[\]]+/), mode).toContain(mode);
+}
 
 const cfg = (over: Partial<OpenVikingConfig> = {}): OpenVikingConfig =>
   resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS, ...over });
@@ -174,7 +188,9 @@ describe("when the daemon runs the local embedder", () => {
     expect(h.sup.gateOpen()).toBe(true);
   });
 
-  it("an ov.conf from an entrypoint that predates it (a sync without the rebuild) ⇒ off, loudly, naming the rebuild", () => {
+  // MUTATION: name `scripts/deploy.sh rebuild` in the reason again — deploy.sh
+  // refuses that mode, and this fails.
+  it("an ov.conf from an entrypoint that predates it ⇒ off, loudly, naming a release deploy.sh accepts", () => {
     const h = harness({}, { ovConf: RENDERED_OLD });
     h.sup.start();
     expect(h.spawns).toHaveLength(0);
@@ -182,7 +198,8 @@ describe("when the daemon runs the local embedder", () => {
     expect(reason).toMatch(
       /does not route embeddings to http:\/\/127\.0\.0\.1:1934\/v1 \(it says provider 'local'\)/,
     );
-    expect(reason).toMatch(/scripts\/deploy\.sh rebuild/);
+    expect(reason).toContain("scripts/deploy.sh release <version>");
+    expectDeployModesAccepted(reason);
     expect(h.lines.join("\n")).toMatch(/local embedder NOT started/);
     expect(h.sup.gateOpen()).toBe(true);
   });
@@ -208,7 +225,7 @@ describe("when the daemon runs the local embedder", () => {
 
     const old = localEmbedderOffReason(cfg(), RENDERED_OLD) ?? "";
     expect(old).toMatch(/predates the local English embedder/);
-    expect(old).toMatch(/scripts\/deploy\.sh rebuild/);
+    expectDeployModesAccepted(old);
 
     const hosted =
       localEmbedderOffReason(
@@ -239,11 +256,25 @@ describe("when the daemon runs the local embedder", () => {
       expect(h.clock.live()).toHaveLength(0);
       expect(h.sup.status()).toMatchObject({ state: "unavailable", running: false, ready: false });
       expect(h.sup.status().reason).toContain(`${what} not found`);
+      // The model file is the image's: the way to it is a release deploy.sh accepts.
+      if (what === "model file") expectDeployModesAccepted(h.sup.status().reason ?? "");
       expect(h.lines.filter((l) => l.includes("unavailable"))).toHaveLength(1);
       // Never waited for: the server starts at once.
       expect(h.sup.gateOpen()).toBe(true);
     });
   }
+});
+
+// The runbook the diagnostics send an operator to spells the same deploy:
+// every `scripts/deploy.sh <mode>` in it is a mode the script accepts.
+describe("the operator's runbook, docs/memory-embeddings.md", () => {
+  // MUTATION: put `scripts/deploy.sh rebuild` back into any step of
+  // docs/memory-embeddings.md — deploy.sh refuses that mode, and this fails.
+  it("names only deploy.sh modes the script accepts", () => {
+    expectDeployModesAccepted(
+      readFileSync(join(process.cwd(), "docs/memory-embeddings.md"), "utf8"),
+    );
+  });
 });
 
 describe("readiness and the restart ladder", () => {
@@ -538,7 +569,7 @@ describe("the heartbeat", () => {
         };
         expect(read.openviking.embedder).toMatchObject(want);
       }
-      expect(off.sup.status().reason).toMatch(/rebuild/);
+      expect(off.sup.status().reason).toMatch(/predates the local English embedder/);
     } finally {
       store.close();
     }
@@ -679,5 +710,18 @@ describe("memoryServing — does memory serve search?", () => {
     const down = memoryServing("openai", server({ ready: false, last_error: "ready 503" }), off);
     expect(down.ok).toBe(false);
     expect(down.reason).not.toMatch(/local embedder/);
+  });
+
+  // MUTATION: `if (this.stopping) return;` back at the top of stop() - this fails.
+  it("a second stop() resolves only once the first has finished", async () => {
+    const h = harness();
+    h.sup.start();
+    const child = h.children[0]!;
+    const first = h.sup.stop();
+    const second = h.sup.stop();
+    expect(second).toBe(first);
+    await second;
+    expect(child.killed).toEqual(["SIGTERM"]);
+    expect(h.sup.status().running).toBe(false);
   });
 });

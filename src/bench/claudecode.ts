@@ -61,16 +61,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeId, selectCases, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
 import {
-  aacrScoreTable,
   checkMergeBase,
   dropStaleMetrics,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
-import { datasetLine, reportPreamble, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, reportPreamble } from "./report.js";
 import { claudeRowsForJudge, claudeScoredFindings } from "./claudeshape.js";
 import { parseClaudeProse, PROSE_PARSER_VERSION } from "./claudeprose.js";
 import { prepareTree } from "./runner.js";
@@ -951,49 +951,37 @@ export async function claudeReviewRun(o: ClaudeReviewCommand): Promise<number> {
     finished_at: null as string | null,
   };
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: ClaudeCaseSummary[] = [];
-  for (const c of cases) {
-    const prior = readClaudeSummary(o.outDir, c);
-    // A prior summary left here is this configuration's (the rest went above).
-    if (o.resume && prior && prior.status === "ok") {
-      o.log(`claude: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
-    }
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = o.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      o.log(error);
-      summaries.push(unprefetchedClaudeCase(o.outDir, c, fingerprint, error));
-      continue;
-    }
-    const s = await reviewCaseClaude(c, meta, {
-      workRoot: o.workRoot,
-      store: o.store,
-      outDir: o.outDir,
-      python: o.python,
-      driver: o.driver,
-      path: o.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-      homeRoot: o.homeRoot,
-      credential: cred.vars,
-      model,
-      maxRetries: o.env["CLAUDE_CODE_MAX_RETRIES"],
-      timeoutMin: o.timeoutMin,
-      fingerprint,
-      keepTree: o.keepTree,
-      log: o.log,
-    });
-    summaries.push(s);
-    if (s.status === "auth-failed") {
-      o.log(
-        `claude: STOPPED — Claude Code could not authenticate (${s.error ?? "?"}). Renew the token in bench/aacr/claude.env (\`claude setup-token\`), then re-run with --resume.`,
-      );
-      break;
-    }
-  }
+  const { summaries } = await runArmCases<ClaudeCaseSummary>({
+    cases,
+    resume: o.resume,
+    arm: "claude",
+    log: o.log,
+    readPrior: (c) => readClaudeSummary(o.outDir, c),
+    beforeReview: () => prep.beforeReview(),
+    readMeta: o.readMeta,
+    unprefetched: (c, error) => unprefetchedClaudeCase(o.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCaseClaude(c, meta, {
+        workRoot: o.workRoot,
+        store: o.store,
+        outDir: o.outDir,
+        python: o.python,
+        driver: o.driver,
+        path: o.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+        homeRoot: o.homeRoot,
+        credential: cred.vars,
+        model,
+        maxRetries: o.env["CLAUDE_CODE_MAX_RETRIES"],
+        timeoutMin: o.timeoutMin,
+        fingerprint,
+        keepTree: o.keepTree,
+        log: o.log,
+      }),
+    stopAfter: (s) =>
+      s.status === "auth-failed"
+        ? `claude: STOPPED — Claude Code could not authenticate (${s.error ?? "?"}). Renew the token in bench/aacr/claude.env (\`claude setup-token\`), then re-run with --resume.`
+        : null,
+  });
   runRecord.finished_at = new Date().toISOString();
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;
@@ -1031,7 +1019,7 @@ export function renderClaudeReport(set: CaseSet, outDir: string, cases: BenchCas
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader on the `review.comments` view)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all"), "ocr"), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

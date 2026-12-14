@@ -13,7 +13,9 @@
 //     or a markdown file without one), stamped with the fingerprint. NEVER
 //     TWICE: a finding with a ticket record is never filed again (a matched,
 //     fixed-then-returned or re-dismissed-then-promoted finding keeps its
-//     record); the sink's fingerprint stamp is the backstop.
+//     record); the sink's fingerprint stamp is the backstop. Promoting a
+//     dismissed finding retires its dismissal note — the operator changed
+//     their mind, and PR rounds must stop reading "not a problem here".
 //   * CLOSE ON FIXED: a promoted finding a re-scan found `fixed` has its
 //     ticket closed with the scan's sha. It runs at the end of every scan run
 //     and after every match answer; a close the sink refused (a claimed
@@ -34,9 +36,15 @@
 // memory (spec, out of scope).
 import { createHash } from "node:crypto";
 import { dehash, formatEventTags } from "../memory/eventtags.js";
-import type { MemoryStore } from "../memory/store.js";
+import { refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import type { Refusal, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
-import { goneDismissal, settled, type FindingsStore, type ScanFinding } from "./findings.js";
+import {
+  canDismiss,
+  goneDismissal,
+  settled,
+  type FindingsStore,
+  type ScanFinding,
+} from "./findings.js";
 import { DISMISS_REASON_MAX, isDoubted, validityOf } from "./scanreport.js";
 import { findingLocation } from "./presentation.js";
 
@@ -63,6 +71,11 @@ const tagValue = (v: string): string => v.trim().replace(/\s+/g, "_") || "-";
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 const where = findingLocation;
+
+/** The memory name a scan note is written under: its text's hash, so a
+ * replay of the same note finds its own entry instead of minting a second. */
+const noteName = (text: string): string =>
+  `scan-${createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
 
 // ---- memory spellings -------------------------------------------------------------
 
@@ -126,7 +139,7 @@ export function findingTicket(
     "",
     `A whole-repo scan (${(f.lenses?.length ?? 0) > 1 ? `lenses ${f.lenses!.map((l) => `\`${l}\``).join(", ")}` : `lens \`${f.lens}\``}, unit \`${f.unit}\`) reported this at \`${where(f)}\`, ` +
       `first at ${f.first_seen.sha.slice(0, 12)}, last at ${f.last_seen.sha.slice(0, 12)} (${f.seen} scan(s)). ` +
-      "The companion promoted it; a re-scan that no longer reports it closes this ticket with its sha.",
+      "The companion promoted it; a re-scan that reads its unit and no longer reports it closes this ticket with its sha (one that reads the unit unchanged leaves it open).",
     "",
     `- **Severity:** ${f.severity}${f.confidence !== null ? ` (confidence ${f.confidence})` : ""}`,
     `- **Kind:** ${f.kind}`,
@@ -151,6 +164,24 @@ export function findingTicket(
 }
 
 // ---- the scan memory ledger -------------------------------------------------------
+
+/** Patterns counted against the cap: the written ones plus a pending reservation. */
+function patternsReserved(
+  rec: { patterns: unknown[]; pending?: { kind: string } } | undefined,
+): number {
+  return (rec?.patterns.length ?? 0) + (rec?.pending?.kind === "pattern" ? 1 : 0);
+}
+
+/** Whether a unit has a written hotspot note or a pending reservation for one. */
+function hotspotReserved(
+  rec: { hotspots: Record<string, unknown>; pending?: { kind: string; unit?: string } },
+  unit: string,
+): boolean {
+  return (
+    Object.hasOwn(rec.hotspots, unit) ||
+    (rec.pending?.kind === "hotspot" && rec.pending.unit === unit)
+  );
+}
 
 type PendingScanNote =
   | { kind: "pattern"; text: string; occurrences: number; at: string }
@@ -190,6 +221,20 @@ export function readScanMemory(state: StateFs): { file: ScanMemoryFile; error: s
     ) {
       throw new Error("not a version-1 scan memory record");
     }
+    for (const [sha, r] of Object.entries(raw.scans)) {
+      const rec = r as Partial<ScanMemoryRecord> | null;
+      if (
+        typeof rec !== "object" ||
+        rec === null ||
+        typeof rec.run !== "string" ||
+        !Array.isArray(rec.patterns) ||
+        typeof rec.hotspots !== "object" ||
+        rec.hotspots === null ||
+        Array.isArray(rec.hotspots)
+      ) {
+        throw new Error(`the record for scan ${sha.slice(0, 12)} is malformed`);
+      }
+    }
     return {
       file: { version: SCAN_MEMORY_VERSION, scans: raw.scans },
       error: null,
@@ -209,6 +254,8 @@ export interface ScanRunRef {
   id: string;
   sha: string;
   state: string;
+  /** When the run started (ISO); absent when the record does not say. */
+  started_at?: string;
 }
 
 export interface TriagePorts {
@@ -219,6 +266,9 @@ export interface TriagePorts {
   clock: () => Date;
   /** The saved unit cut's unit names, or null when none is saved. */
   units: () => string[] | null;
+  /** When the saved unit cut was saved (ISO), or null when not known. A run
+   * that started before it was cut by an earlier one. */
+  cutSavedAt?: () => string | null;
   /** The scan runs this state home knows, newest first. */
   runs: () => ScanRunRef[];
 }
@@ -235,8 +285,14 @@ export type PromoteResult =
       sink: string;
       existing: boolean;
       closed: ClosedTicket | null;
+      /** The finding's dismissal note: retired now, none to retire (never
+       * dismissed, or already gone), or why it may still be live — a
+       * promote again retries it. */
+      dismissal_note: NoteRetirement;
     }
   | Refusal;
+
+export type NoteRetirement = "retired" | "none" | { problem: string };
 
 type ClosedTicket = NonNullable<NonNullable<ScanFinding["ticket"]>["closed"]>;
 
@@ -259,7 +315,9 @@ export type ScanMemoryResult =
       run: string;
       written: { patterns: number; hotspots: number };
       problems: string[];
-      left: { patterns: number; units_without_hotspot: string[] };
+      /** `units_without_hotspot` is null when the run's unit cut is not
+       * known (none saved, or saved again after the run started). */
+      left: { patterns: number; units_without_hotspot: string[] | null };
     }
   | Refusal;
 
@@ -274,12 +332,50 @@ export class ScanTriage {
         const ready = await memory.ensureWritable();
         if (!ready.ok) return { problem: `reviewer memory is not writable: ${ready.message}` };
       }
-      const name = `scan-${createHash("sha256").update(text).digest("hex").slice(0, 32)}`;
-      const r = await memory.apply({ op: "note", text, name });
-      return r.ok ? "written" : { problem: r.message };
+      const r = await memory.apply({ op: "note", text, name: noteName(text) });
+      // A refusal and a lost answer read alike (store.ts): a note that was
+      // sent and not acknowledged may have landed.
+      return r.ok ? "written" : { problem: r.message, uncertain: true };
     } catch (err) {
       return { problem: `memory unreachable: ${clean(err)}`, uncertain: true };
     }
+  }
+
+  /**
+   * Retire the live note written under `name`, found by its text's hash (the
+   * name a note is written under), so nothing about where the store keeps
+   * it is assumed. `none` only when memory was read whole and holds no such
+   * note; a read that skipped files, or a retire memory refused, is a
+   * problem — the note may still be live.
+   */
+  private async retireNote(name: string): Promise<NoteRetirement> {
+    const memory = this.ports.memory;
+    if (memory === null) return { problem: "no reviewer memory in this assembly" };
+    try {
+      const read = (await sweepIfAble(memory)) ?? { entries: await memory.read(), unread: [] };
+      const live = read.entries.filter(
+        (e) => e.text.startsWith(`#${SCAN_TAG} `) && noteName(e.text.trim()) === name,
+      );
+      for (const e of live) {
+        const r = await memory.apply({ op: "retire", ...refOf(e) });
+        if (!r.ok) return { problem: `memory would not retire it: ${r.message}` };
+      }
+      if (live.length > 0) return "retired";
+      return read.unread.length === 0
+        ? "none"
+        : { problem: "reviewer memory could not be read whole — the note may still be live" };
+    } catch (err) {
+      return { problem: `memory unreachable: ${clean(err)}` };
+    }
+  }
+
+  /** Retire the note `f`'s dismissal wrote (its recorded name; a record from
+   * before names were kept is named from its text as it reads now). */
+  private retireDismissalNote(f: ScanFinding): Promise<NoteRetirement> {
+    if (!f.dismissal) return Promise.resolve("none");
+    return this.retireNote(
+      f.dismissal.note ?? noteName(dismissalMemoryText(f, f.dismissal.reason)),
+    );
   }
 
   /**
@@ -322,17 +418,35 @@ export class ScanTriage {
     const sameReason = again && f.dismissal?.reason === reason;
     // The memory note is written once per reason: a repeat with the same
     // reason only retries a note that did not land.
-    const memory =
-      sameReason && f.dismissal?.memory === "written"
-        ? "written"
-        : await this.note(dismissalMemoryText(f, reason));
+    const kept = sameReason && f.dismissal?.memory === "written";
+    const text = dismissalMemoryText(f, reason);
+    const note = kept ? (f.dismissal?.note ?? noteName(text)) : noteName(text);
+    const outcome = kept ? "written" : await this.note(text);
+    const memory: "written" | { problem: string } =
+      outcome === "written" ? outcome : { problem: outcome.problem };
     const at = this.ports.clock().toISOString();
     const saved = this.ports.findings.update(f.fingerprint, (cur) =>
-      cur.state === "new" || cur.state === "dismissed"
-        ? { ...cur, state: "dismissed", dismissal: { reason, at, memory } }
+      canDismiss(cur)
+        ? { ...cur, state: "dismissed", dismissal: { reason, at, memory, note } }
         : `${cur.fingerprint.slice(0, 12)} became ${cur.state} meanwhile — list the findings again`,
     );
-    if (!saved.ok) return saved;
+    if (!saved.ok) {
+      // A note this call sent (or may have) says "dismissed" of a finding
+      // that is not: it goes again (best effort — the refusal says when it
+      // may not have).
+      const sent = !kept && (outcome === "written" || outcome.uncertain === true);
+      if (!sent) return saved;
+      const undone = await this.retireNote(note);
+      return typeof undone === "object"
+        ? {
+            ok: false,
+            errors: [
+              ...saved.errors,
+              `its dismissal note may still be in reviewer memory: ${undone.problem}`,
+            ],
+          }
+        : saved;
+    }
     return { ok: true, finding: saved.finding, memory, again };
   }
 
@@ -411,6 +525,7 @@ export class ScanTriage {
         sink: ticket.sink,
         existing: true,
         closed: ticket.closed ?? null,
+        dismissal_note: await this.retireDismissalNote(saved.finding),
       };
     }
     const effort = typeof args.effort === "string" ? args.effort.trim() : "";
@@ -436,12 +551,35 @@ export class ScanTriage {
       filed_at: at,
       closed: null,
     };
-    const saved = this.ports.findings.update(f.fingerprint, (cur) =>
-      settled(cur)
-        ? `it became fixed, or no longer reported, meanwhile — ${filed.ref} was filed; close it by hand`
-        : { ...cur, state: "promoted", ticket },
-    );
-    if (!saved.ok) return saved;
+    let orphaned = false;
+    const saved = this.ports.findings.update(f.fingerprint, (cur) => {
+      if (!settled(cur)) return { ...cur, state: "promoted", ticket };
+      orphaned = true;
+      return `it became fixed, or no longer reported, meanwhile — ${filed.ref} was filed; close it by hand`;
+    });
+    if (!saved.ok) {
+      // A ticket this call created for a finding that settled meanwhile
+      // would be orphaned (no finding points at it, so no scan closes it):
+      // close it now, best effort; the refusal still says when it stays.
+      if (orphaned && filed.existing !== true) {
+        const closed = await this.ports.tracker.close(
+          filed.ref,
+          "Closed at once: the finding settled (fixed or no longer reported) while this ticket was being filed.",
+        );
+        if (closed.ok) {
+          return {
+            ok: false,
+            errors: saved.errors.map((e) =>
+              e.replace(
+                / — .* was filed; close it by hand$/,
+                ` — ${filed.ref} was filed and closed again`,
+              ),
+            ),
+          };
+        }
+      }
+      return saved;
+    }
     return {
       ok: true,
       finding: saved.finding,
@@ -449,6 +587,9 @@ export class ScanTriage {
       sink: ticket.sink,
       existing: filed.existing === true,
       closed: null,
+      // The operator changed their mind: the "not a problem here" note a
+      // dismissal left would keep PR rounds from raising it.
+      dismissal_note: await this.retireDismissalNote(saved.finding),
     };
   }
 
@@ -529,7 +670,7 @@ export class ScanTriage {
       ok: true,
       sha: r.run.sha,
       run: r.run.id,
-      patterns: (rec?.patterns.length ?? 0) + (rec?.pending?.kind === "pattern" ? 1 : 0),
+      patterns: patternsReserved(rec),
       hotspots: [
         ...new Set([
           ...Object.keys(rec?.hotspots ?? {}),
@@ -559,9 +700,25 @@ export class ScanTriage {
         };
   }
 
+  /** The unit names of the cut `run` scanned: the saved cut's, unless it was
+   * saved after the run started — then the run's own cut is not known. */
+  private runUnits(run: ScanRunRef): { units: string[]; why: null } | { units: null; why: string } {
+    const units = this.ports.units();
+    if (units === null) return { units: null, why: "no saved unit cut to name a unit from" };
+    const saved = Date.parse(this.ports.cutSavedAt?.() ?? "");
+    const started = Date.parse(run.started_at ?? "");
+    if (!Number.isNaN(saved) && !Number.isNaN(started) && saved > started)
+      return {
+        units: null,
+        why: `the unit cut was saved again after ${run.id} started — its units are not the ones that run scanned`,
+      };
+    return { units, why: null };
+  }
+
   /** Why `text` reads as ONE finding rather than something that recurs, or null. */
   private individual(text: string, findings: readonly ScanFinding[]): string | null {
-    if (/[\w./-]+\.[A-Za-z0-9]+:\d+/.test(text))
+    // A path — with or without an extension (`Makefile:12`) — then a line.
+    if (/[\w./-]*[A-Za-z][\w./-]*:\d+/.test(text))
       return "anchors to one line (path:line) — that is a finding, and findings never become memory";
     const lower = text.toLowerCase();
     for (const hex of lower.match(/[0-9a-f]{12,}/g) ?? []) {
@@ -585,8 +742,9 @@ export class ScanTriage {
    * Write the companion's recurring patterns and per-unit hotspots for one
    * scan (default: the latest finished run) into reviewer memory, within the
    * scan's caps. Refused whole when any item is bad or the caps would be
-   * exceeded; a note memory refuses is reported and not counted, so it can be
-   * written again.
+   * exceeded. A note memory did not acknowledge is reported and its cap slot
+   * held — it may have landed — and the next call re-sends that same note
+   * before any other.
    */
   writeMemory(req: ScanMemoryRequest): Promise<ScanMemoryResult> {
     // Serialized: each call reads the cap record, awaits memory, then writes
@@ -612,7 +770,8 @@ export class ScanTriage {
     if (error !== null) return { ok: false, errors: [error] };
     const { findings, error: fErr } = this.ports.findings.load();
     if (fErr !== null) return { ok: false, errors: [fErr] };
-    const units = this.ports.units();
+    const cut = this.runUnits(run);
+    const units = cut.units;
     const rec: ScanMemoryRecord = file.scans[run.sha] ?? {
       run: run.id,
       patterns: [],
@@ -630,8 +789,10 @@ export class ScanTriage {
         p.kind === "pattern" ? patternMemoryText(p, run.sha) : hotspotMemoryText(p, run.sha),
       );
       if (result !== "written") {
-        // A newly refused note is not counted. A recovered reservation may
-        // already have landed before the prior process lost its checkpoint.
+        // A note never sent is not counted. One that was sent and not
+        // acknowledged may have landed — and a recovered reservation may
+        // have before the prior process lost its checkpoint — so its
+        // reservation stays, and the next call re-sends the same note first.
         if (!recovering && !result.uncertain) {
           delete rec.pending;
           try {
@@ -698,10 +859,13 @@ export class ScanTriage {
           `patterns[${i}].occurrences must be an integer ≥ 2 — a pattern recurs; one occurrence is a finding`,
         );
       }
-      if (
-        !rec.patterns.some((p) => p.text === text && p.occurrences === occ) &&
-        !patterns.some((p) => p.text === text && p.occurrences === occ)
-      )
+      // One note per text (its memory name is derived from the text): a repeat
+      // within the request or against the record takes no second cap slot.
+      const same = patterns.find((p) => p.text === text);
+      if (same !== undefined) {
+        if (same.occurrences !== occ)
+          errors.push(`patterns[${i}]: the same text is given twice with different occurrences`);
+      } else if (!rec.patterns.some((p) => p.text === text && p.occurrences === occ))
         patterns.push({ text, occurrences: occ as number });
     }
     const seenUnits = new Set<string>();
@@ -710,7 +874,7 @@ export class ScanTriage {
       const unit = typeof o.unit === "string" ? o.unit.trim() : "";
       const text = typeof o.text === "string" ? oneLine(o.text) : "";
       textError(`hotspots[${i}]`, text);
-      if (units === null) errors.push(`hotspots[${i}]: no saved unit cut to name a unit from`);
+      if (units === null) errors.push(`hotspots[${i}]: ${cut.why}`);
       else if (!units.includes(unit))
         errors.push(`hotspots[${i}].unit ${JSON.stringify(unit)} is not a unit of the saved cut`);
       else if (
@@ -768,13 +932,9 @@ export class ScanTriage {
       written,
       problems,
       left: {
-        patterns:
-          MAX_PATTERNS_PER_SCAN - rec.patterns.length - (rec.pending?.kind === "pattern" ? 1 : 0),
-        units_without_hotspot: (units ?? []).filter(
-          (u) =>
-            !Object.hasOwn(rec.hotspots, u) &&
-            !(rec.pending?.kind === "hotspot" && rec.pending.unit === u),
-        ),
+        patterns: MAX_PATTERNS_PER_SCAN - patternsReserved(rec),
+        units_without_hotspot:
+          units === null ? null : units.filter((u) => !hotspotReserved(rec, u)),
       },
     };
   }

@@ -23,7 +23,7 @@
 // lives in `changelog-store.ts`.
 import { proposalKey } from "../setup/pins.js";
 import { FEEDBACK_FULL_TEXT_LABEL, readFencedData } from "../memory/datafence.js";
-import { parseEventTags, parseHashTags } from "../memory/eventtags.js";
+import { FEEDBACK_WHERE_LABEL, parseEventTags, parseHashTags } from "../memory/eventtags.js";
 import { lessonHeadline, lessonSectionTitle, lessonTierLine } from "../memory/shadowstatus.js";
 import type { StatusSnapshot } from "../state.js";
 import type { App } from "./app.js";
@@ -71,14 +71,23 @@ import { isActionableTicket } from "./trackertickets.js";
 
 // ---- the signal, as a card ----------------------------------------------------
 
-export type FeedbackStatus = "unprocessed" | "settled" | "needs-attention" | "acted-on";
+/** `unknown`: memory answered only in part and no disposition was found in
+ * the part that did — it may be in the part that did not, so the signal is
+ * not known to be unprocessed. */
+export type FeedbackStatus = "unprocessed" | "settled" | "needs-attention" | "acted-on" | "unknown";
 
 export interface FeedbackPresentation {
   pr?: string;
   episode: string;
-  /** Looked-at is independent of whether the episode reached a verdict. */
-  processed: boolean;
+  /** Looked-at is independent of whether the episode reached a verdict.
+   * `null`: unknown (a partial read found no disposition). */
+  processed: boolean | null;
   status: FeedbackStatus;
+  /** Memory answered in part, and a record in the part that did not could
+   * change `status`: nothing found (`unknown`), or a disposition that a later
+   * one supersedes (`settled`, `needs-attention`). False on a full read, and
+   * for `acted-on`, which nothing supersedes. */
+  partial: boolean;
   listTitle: string;
   title: string;
   summary: string;
@@ -102,11 +111,28 @@ const isDisposition = (e: MemoryEntry): boolean =>
  * action receipt is the archive transition: the original signal remains
  * durable in memory but leaves the active inbox unless `showArchived`.
  */
-export function feedbackInbox(entries: MemoryEntry[], showArchived = false): MemoryEntry[] {
+export function feedbackInbox(
+  entries: MemoryEntry[],
+  showArchived = false,
+  complete = true,
+): MemoryEntry[] {
   return timelineOrder(entries).filter((e) => {
     if (!hasTag(e, "feedback") || isDisposition(e)) return false;
-    return showArchived || feedbackPresentation(e, entries)?.status !== "acted-on";
+    return showArchived || feedbackPresentation(e, entries, complete)?.status !== "acted-on";
   });
+}
+
+/** The PR a signal names: its `pr=` tag, else the sentence's `PR #<n>`. */
+function signalPr(e: MemoryEntry): string | undefined {
+  return parseEventTags(e.text)["pr"] ?? /\bPR\s+#?(\d+)\b/i.exec(e.text)?.[1];
+}
+
+/** Which signal an entry is: its `signal=` tag, else read off an older sentence. */
+function signalKind(e: MemoryEntry): string {
+  return (
+    parseEventTags(e.text)["signal"] ??
+    (e.text.includes("merged while") ? "merged_over_block" : "feedback")
+  );
 }
 
 function feedbackRaw(text: string): string {
@@ -119,10 +145,47 @@ function feedbackRaw(text: string): string {
   return text.replace(/^(?:#[^\s]+\s+)*(?:[a-z][a-z0-9_-]*=[^\s]+\s+)*/, "").trim();
 }
 
+/** A `[feedback]` comment's id and the GitHub object it numbers, read back
+ * off its sentence (`whereLabel` in src/feedback.ts): issue comments, review
+ * comments and reviews are numbered apart, so the id alone names none of
+ * them. A sentence without the label is the historical review-comment one. */
+function feedbackCommentRef(
+  text: string,
+): { id: string; scope: "review_comment" | "issue_comment" | "review" } | undefined {
+  const labelled = new RegExp(`\\((${FEEDBACK_WHERE_LABEL}), comment (\\d+)\\)`).exec(text);
+  if (labelled)
+    return {
+      id: labelled[2]!,
+      scope:
+        labelled[1] === "top-level"
+          ? "issue_comment"
+          : labelled[1] === "review body"
+            ? "review"
+            : "review_comment",
+    };
+  const id = /\bcomment\s+(\d+)\)/.exec(text)?.[1];
+  return id ? { id, scope: "review_comment" } : undefined;
+}
+
+/** The episode a receipt written before episodes named the object type
+ * used for a top-level comment or a review body: `comment-<id>`, now the
+ * review comment's alone. Undefined for every other signal. */
+function legacyCommentEpisode(e: MemoryEntry, signal: string): string | undefined {
+  if (signal !== "feedback_comment") return undefined;
+  const ref = feedbackCommentRef(e.text);
+  return ref && ref.scope !== "review_comment" ? `comment-${ref.id}` : undefined;
+}
+
 function feedbackEpisode(e: MemoryEntry, signal: string): string {
   if (signal === "feedback_comment") {
-    const id = /\bcomment\s+(\d+)\)/.exec(e.text)?.[1];
-    if (id) return `comment-${id}`;
+    const ref = feedbackCommentRef(e.text);
+    // A review comment keeps the historical unscoped name.
+    if (ref)
+      return ref.scope === "issue_comment"
+        ? `issue-comment-${ref.id}`
+        : ref.scope === "review"
+          ? `review-body-${ref.id}`
+          : `comment-${ref.id}`;
   }
   if (signal === "review_set_aside") {
     const id = /\bbot review\s+(\d+)\b/.exec(e.text)?.[1];
@@ -142,12 +205,12 @@ function feedbackEpisode(e: MemoryEntry, signal: string): string {
 function dispositionFor(
   all: MemoryEntry[],
   pr: string | undefined,
-  episode: string,
-): { status: Exclude<FeedbackStatus, "unprocessed">; entry: MemoryEntry } | undefined {
+  episodes: readonly string[],
+): { status: Exclude<FeedbackStatus, "unprocessed" | "unknown">; entry: MemoryEntry } | undefined {
   if (!pr) return undefined;
   const exact = (candidate: MemoryEntry): boolean => {
     const tags = parseEventTags(candidate.text);
-    return tags["pr"] === pr && tags["episode"] === episode;
+    return tags["pr"] === pr && episodes.includes(tags["episode"] ?? "");
   };
   // An action receipt supersedes every intermediate disposition. A reached
   // verdict supersedes an earlier needs-attention marker.
@@ -171,18 +234,42 @@ function dispositionFor(
 export function feedbackPresentation(
   e: MemoryEntry,
   all: MemoryEntry[],
+  /** Memory answered in full. A partial read may have left the disposition
+   * unread, so a signal with none found is `unknown`, not `unprocessed`. */
+  complete = true,
 ): FeedbackPresentation | undefined {
   if (!hasTag(e, "feedback") || isDisposition(e)) return undefined;
-  const tags = parseEventTags(e.text);
-  const pr = tags["pr"] ?? /\bPR\s+#?(\d+)\b/i.exec(e.text)?.[1];
-  const signal =
-    tags["signal"] ?? (e.text.includes("merged while") ? "merged_over_block" : "feedback");
+  const pr = signalPr(e);
+  const signal = signalKind(e);
   const raw = feedbackRaw(e.text);
   const lower = raw.toLowerCase();
   const episode = feedbackEpisode(e, signal);
-  const disposition = dispositionFor(all, pr, episode);
-  const status: FeedbackStatus = disposition?.status ?? "unprocessed";
+  // A receipt written before episodes named the object type still counts —
+  // unless another signal on the PR claims that old name too, when it cannot
+  // be told whose it was (tests/legacy-acceptance.test.ts).
+  const legacy = legacyCommentEpisode(e, signal);
+  const legacyOwned =
+    legacy !== undefined &&
+    !all.some(
+      (o) =>
+        o !== e &&
+        hasTag(o, "feedback") &&
+        !isDisposition(o) &&
+        signalPr(o) === pr &&
+        signalKind(o) === "feedback_comment" &&
+        (feedbackEpisode(o, "feedback_comment") === legacy ||
+          legacyCommentEpisode(o, "feedback_comment") === legacy),
+    );
+  const disposition = dispositionFor(all, pr, legacyOwned ? [episode, legacy] : [episode]);
+  const status: FeedbackStatus = disposition?.status ?? (complete ? "unprocessed" : "unknown");
   const actor = /human \[feedback\] by ([^\s]+) on PR/i.exec(e.text)?.[1];
+  // A keyword says what a comment is ABOUT, never which side its author
+  // takes: "not rare at all" carries `rare` as surely as "too rare to fix"
+  // does. So these cards name the topic, quote the word that put the card
+  // here, and leave the position to RAW FEEDBACK — the human's own words.
+  const rarity = /\b(?:rare|narrow|unlikely)\b|\bimprobabl\w*/.exec(lower)?.[0];
+  const mentions = (topic: string, word?: string): string =>
+    `${actor ?? "A human reviewer"} disputes a finding${pr ? ` on #${pr}` : ""}, and the comment mentions ${topic}${word ? ` ("${word}")` : ""} — RAW FEEDBACK says which side they take.`;
 
   let title: string;
   let summary: string;
@@ -208,18 +295,18 @@ export function feedbackPresentation(
     learning =
       "Inspect timing and work already produced before attributing this to review quality.";
   } else if (lower.includes("prompt injection")) {
-    title = "Prompt-injection blocker disputed";
-    summary = `${actor ?? "A human reviewer"} says the prompt-injection finding${pr ? ` on #${pr}` : ""} should be ignored as a false positive.`;
+    title = "Dispute mentions prompt injection";
+    summary = mentions("prompt injection");
     learning =
-      "Test the claimed execution boundary against the code and the standing injection bright line; do not infer safety merely from prior testing.";
-  } else if (/\brare\b|\bnarrow\b|\bunlikely\b|\bimprobabl/.test(lower)) {
-    title = "Narrow edge case judged non-actionable";
-    summary = `${actor ?? "A human reviewer"} says the finding${pr ? ` on #${pr}` : ""} concerns a production path too rare or narrow to belong in this feature PR.`;
+      "Test the finding's execution boundary against the code and the standing injection bright line; neither prior testing nor the comment alone settles it.";
+  } else if (rarity !== undefined) {
+    title = "Dispute mentions rarity";
+    summary = mentions("how rare or narrow the path is", rarity);
     learning =
       "Re-derive reachability and impact separately: the bug may be real while its severity or delivery is wrong.";
   } else if (lower.includes("small impact")) {
-    title = "Low-impact finding judged non-actionable";
-    summary = `${actor ?? "A human reviewer"} says the finding${pr ? ` on #${pr}` : ""} has too little impact to justify action.`;
+    title = "Dispute mentions impact";
+    summary = mentions("the impact", "small impact");
     learning =
       "Check whether the evidence supports a present defect, then whether its delivery exceeded the practical maintenance bar.";
   } else {
@@ -251,8 +338,11 @@ export function feedbackPresentation(
   return {
     pr,
     episode,
-    processed: status !== "unprocessed",
+    processed: status === "unknown" ? null : status !== "unprocessed",
     status,
+    // Only an action receipt is final: an adjudication or an action receipt
+    // supersedes a needs-attention mark, and an action receipt an adjudication.
+    partial: !complete && status !== "acted-on",
     listTitle: `${pr ? `#${pr} · ` : ""}${title}`,
     title,
     summary,
@@ -264,23 +354,33 @@ export function feedbackPresentation(
 /** Each status's glyph and its card line — the list row shows the glyph. */
 const STATUS: Record<FeedbackStatus, { mark: string; line: string }> = {
   unprocessed: { mark: "○", line: "UNPROCESSED — needs review" },
+  unknown: {
+    mark: "?",
+    line: "DISPOSITION UNKNOWN — memory answered in part; its record may be in the part that did not",
+  },
   settled: { mark: "✓", line: "PROCESSED · SETTLED" },
   "needs-attention": { mark: "!", line: "PROCESSED · NEEDS ATTENTION" },
   "acted-on": { mark: "◆", line: "ACTED ON · ARCHIVED" },
 };
 
-const statusLine = (status: FeedbackStatus): string =>
-  `${STATUS[status].mark} ${STATUS[status].line}`;
+/** The card's status line. A disposition read from part of memory is
+ * marked `?` and said to be as read so far: a later record that supersedes
+ * it may be in the part that did not answer. */
+const statusLine = (card: Pick<FeedbackPresentation, "status" | "partial">): string =>
+  card.partial && card.status !== "unknown"
+    ? `? ${STATUS[card.status].line} as read so far — memory answered in part; a later record may be in the part that did not`
+    : `${STATUS[card.status].mark} ${STATUS[card.status].line}`;
+
+/** The list row's glyph: `?` for any status a partial read leaves open. */
+const statusMark = (card: Pick<FeedbackPresentation, "status" | "partial">): string =>
+  card.partial ? "?" : STATUS[card.status].mark;
 
 export function feedbackEntryLine(
   e: MemoryEntry,
   presentation: FeedbackPresentation,
   width: number,
 ): string {
-  return truncate(
-    `  ${e.day} ${STATUS[presentation.status].mark} ${presentation.listTitle}`,
-    width,
-  );
+  return truncate(`  ${e.day} ${statusMark(presentation)} ${presentation.listTitle}`, width);
 }
 
 // ---- the change register, as rows -----------------------------------------------
@@ -350,7 +450,10 @@ export interface FeedbackTabState {
   selKey?: string;
   propSel: number;
   propSlug?: string;
+  /** Ordinal into the change register; `changeSha` its identity, kept at
+   * every move so a refresh re-binds to the change the operator chose. */
   changeSel: number;
+  changeSha?: string;
   showArchived: boolean;
   /** The sha `R` armed; `y` runs it, anything else cancels. */
   armed?: string;
@@ -358,6 +461,15 @@ export interface FeedbackTabState {
   result?: string;
   /** A register refresh is in flight. */
   changesLoading: boolean;
+  /** Rows scrolled into the right pane — the card, then the rest of the loop. */
+  scroll: number;
+  /** The range `scroll` may take, as the LAST PAINT laid the pane out —
+   * written by the render (a property of the painted frame, like the click
+   * zones), read by the keys: `[` / `]` are offered only in a direction the
+   * pane can still move. While a verb's rows are focused the range keeps
+   * them on screen, so a scroll never hides the row a verb acts on. */
+  scrollMin: number;
+  scrollMax: number;
 }
 
 export type FeedbackAction =
@@ -389,6 +501,11 @@ export function feedbackKeys(
   }
   if (st.focus === "changed" && (changes.register?.entries ?? [])[st.changeSel] !== undefined)
     bar.push({ key: "R", label: "R revert" });
+  // The right pane is taller than the terminal on a short one: what is below
+  // the fold (or above, once scrolled) is reached here, and only offered
+  // while there is somewhere to go.
+  if (st.scroll > st.scrollMin) bar.push({ key: "[", label: "[ scroll up" });
+  if (st.scroll < st.scrollMax) bar.push({ key: "]", label: "] scroll down" });
   return { bar, inline: st.armed !== undefined ? ["y", "Y"] : [] };
 }
 
@@ -406,10 +523,14 @@ export function renderFeedbackTab(
   snapshot?: StatusSnapshot,
 ): Frame {
   const frame = new Frame(cols, rows);
-  const inbox = feedbackInbox(store.entries, st.showArchived);
-  const unprocessed = inbox.filter(
-    (e) => feedbackPresentation(e, store.entries)?.status === "unprocessed",
-  ).length;
+  // A partial read cannot prove a signal unprocessed: its disposition may be
+  // in the part that did not answer (status `unknown`).
+  const complete = store.memWarn === undefined;
+  const inbox = feedbackInbox(store.entries, st.showArchived, complete);
+  const statusOf = (e: MemoryEntry): FeedbackStatus | undefined =>
+    feedbackPresentation(e, store.entries, complete)?.status;
+  const unprocessed = inbox.filter((e) => statusOf(e) === "unprocessed").length;
+  const undetermined = inbox.filter((e) => statusOf(e) === "unknown").length;
   frame.set(
     0,
     rule(cols, "┌", "┐", [
@@ -417,11 +538,13 @@ export function renderFeedbackTab(
       modeBadge(dryRun),
       "feedback",
       `${MUTED}signal ▸ adjudication ▸ proposal ▸ change ▸ revert${RESET}`,
-      ...(store.memError ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`] : []),
+      ...(store.memOff !== undefined
+        ? [`${MUTED}○ memory off${RESET}`]
+        : store.memError
+          ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
+          : []),
     ]),
   );
-  const live = feedbackKeys(store, st, changes);
-  const bodyRows = rows - 2 - barHeight("feedback", cols, live.bar);
   const { leftW, rightW } = splitWidths(cols);
   const focusTitle = (title: string, focus: FeedbackFocus): string =>
     st.focus === focus ? `${sectionTitle(title)} ${ACCENT}◂${RESET}` : sectionTitle(title);
@@ -432,6 +555,11 @@ export function renderFeedbackTab(
   if (!store.memLoaded) {
     left.push(sectionTitle("INBOX (—)"));
     left.push(emptyLine({ kind: "unread", how: "reading the store" }));
+  } else if (store.memOff !== undefined) {
+    left.push(sectionTitle("INBOX (—)"));
+    left.push(`${MUTED}${STRONG}○ MEMORY OFF${RESET}`);
+    for (const l of wrap(sanitizeText(store.memOff), leftW - 3)) left.push(`${MUTED}${l}${RESET}`);
+    left.push(`${MUTED}the signals live in memory, which is off on this host.${RESET}`);
   } else if (store.memError) {
     left.push(sectionTitle("INBOX (—)"));
     left.push(`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`);
@@ -442,7 +570,7 @@ export function renderFeedbackTab(
     // read, and the inbox says so rather than passing for complete.
     const partial = store.memWarn !== undefined;
     left.push(
-      `${focusTitle(`INBOX (${inbox.length}${partial ? "+?" : ""})`, "inbox")} ${MUTED}${unprocessed}${partial ? "+?" : ""} unprocessed${RESET}`,
+      `${focusTitle(`INBOX (${inbox.length}${partial ? "+?" : ""})`, "inbox")} ${MUTED}${unprocessed}${partial ? `+${undetermined > 0 ? undetermined : ""}?` : ""} unprocessed${RESET}`,
     );
     if (partial)
       left.push(
@@ -461,15 +589,6 @@ export function renderFeedbackTab(
   }
   while (leftActions.length < left.length) leftActions.push(undefined);
   const sel = Math.min(st.sel, Math.max(0, inbox.length - 1));
-  const visible = Math.max(1, bodyRows - left.length);
-  const start = windowStart(sel, inbox.length, visible);
-  inbox.slice(start, start + visible).forEach((e, offset) => {
-    const i = start + offset;
-    const card = feedbackPresentation(e, store.entries)!;
-    const line = feedbackEntryLine(e, card, leftW - 3);
-    left.push(st.focus === "inbox" && i === sel ? selectedLine(line) : line);
-    leftActions.push({ t: "signal", i });
-  });
 
   // ---- right: the card, then the rest of the loop -----------------------------
   const right: Array<ZonedRow<FeedbackAction>> = [];
@@ -486,13 +605,16 @@ export function renderFeedbackTab(
     focusTo = right.length - 1;
   };
   const selected = inbox[sel];
-  const card = selected ? feedbackPresentation(selected, store.entries) : undefined;
+  const card = selected ? feedbackPresentation(selected, store.entries, complete) : undefined;
   if (selected && card) {
     row([
       { text: `${sectionTitle("SIGNAL")} ${selected.ts} ${MUTED}episode=${card.episode}${RESET}` },
     ]);
-    row([{ text: statusLine(card.status) }]);
-    const cardCap = Math.max(6, bodyRows - 18);
+    // Wrapped like the rest of the card: the qualifier a partial read adds
+    // is the part a cut at the border would lose.
+    for (const l of wrap(statusLine(card), rightW - 3)) row([{ text: l }]);
+    // The card is painted whole — the human's comment most of all. A short
+    // terminal scrolls the pane (`[` / `]`) rather than cutting the card.
     const text = [
       `TITLE\n${card.title}`,
       "",
@@ -502,10 +624,7 @@ export function renderFeedbackTab(
       "",
       `WHAT WE CAN LEARN\n${card.learning}`,
     ].join("\n");
-    const wrapped = wrap(sanitizeText(text), rightW - 3);
-    for (const l of wrapped.slice(0, cardCap)) row([{ text: l }]);
-    if (wrapped.length > cardCap)
-      row([{ text: `… ${wrapped.length - cardCap} more lines`, dim: true }]);
+    for (const l of wrap(sanitizeText(text), rightW - 3)) row([{ text: l }]);
     row([{ text: "" }]);
   }
 
@@ -547,7 +666,11 @@ export function renderFeedbackTab(
       { text: button("A accept"), action: { t: "prop-accept", i } },
       { text: button("x reject"), action: { t: "prop-reject", i } },
     ]);
-    if (p.head[0]) row([{ text: truncate(`  ${p.head[0]}`, rightW - 2), dim: true }]);
+    // The pitch: the first three non-blank lines of PROPOSAL.md (the loader
+    // reads no more) — what the land skill tells their author the operator
+    // ratifies from.
+    for (const line of p.head)
+      row([{ text: truncate(`  ${sanitizeText(line)}`, rightW - 2), dim: true }]);
     if (isSel) markFocus(from);
   });
   row([{ text: "" }]);
@@ -700,7 +823,8 @@ export function renderFeedbackTab(
       text: sectionTitle(
         store.improvements === undefined
           ? "BOT PRs / ISSUES (—)"
-          : `BOT PRs / ISSUES (${store.improvements.length})`,
+          : // One list failed: the count is of the other alone, and says so.
+            `BOT PRs / ISSUES (${store.improvements.length}${store.improvementsFailed.length > 0 ? "+?" : ""})`,
       ),
     },
   ]);
@@ -720,7 +844,7 @@ export function renderFeedbackTab(
       },
     ]);
   else if (store.improvements.length === 0)
-    row([{ text: emptyLine({ kind: "none", what: "the overseer files them" }) }]);
+    row([{ text: emptyLine({ kind: "none", what: "the improvement worker files them" }) }]);
   for (const it of (store.improvements ?? []).slice(0, 4)) {
     const url = repo
       ? `https://github.com/${repo}/${it.kind === "pr" ? "pull" : "issues"}/${it.number}`
@@ -740,16 +864,37 @@ export function renderFeedbackTab(
     row([{ text: truncate(store.status, rightW - 2) }]);
   }
 
-  // Scroll only as far as the focused rows need; when they cannot all fit,
-  // their first row (the armed confirmation's head) stays on screen.
-  const rightStart =
-    focusFrom !== undefined && focusTo >= bodyRows
-      ? Math.min(focusFrom, focusTo - bodyRows + 1)
-      : 0;
+  // The bar depends on how far the pane can scroll, which depends on the
+  // rows the bar leaves: lay out, recompute the bar from the range that
+  // allows, and again while the bar's height moves — so the bar painted is
+  // the bar the keys and the hit-test register.
+  const focus = focusFrom !== undefined ? { from: focusFrom, to: focusTo } : undefined;
+  let live = feedbackKeys(store, st, changes);
+  let bodyRows: number;
+  let pass = 0;
+  do {
+    bodyRows = rows - 2 - barHeight("feedback", cols, live.bar);
+    const range = scrollRange(right.length, bodyRows, focus);
+    st.scrollMin = range.min;
+    st.scrollMax = range.max;
+    st.scroll = Math.max(range.min, Math.min(st.scroll, range.max));
+    live = feedbackKeys(store, st, changes);
+  } while (barHeight("feedback", cols, live.bar) !== rows - 2 - bodyRows && ++pass < 3);
+
+  const visible = Math.max(1, bodyRows - left.length);
+  const start = windowStart(sel, inbox.length, visible);
+  inbox.slice(start, start + visible).forEach((e, offset) => {
+    const i = start + offset;
+    const entry = feedbackPresentation(e, store.entries, complete)!;
+    const line = feedbackEntryLine(e, entry, leftW - 3);
+    left.push(st.focus === "inbox" && i === sel ? selectedLine(line) : line);
+    leftActions.push({ t: "signal", i });
+  });
+
   paintSplit(frame, {
     left,
     leftActions,
-    right: right.slice(rightStart),
+    right: right.slice(st.scroll),
     leftW,
     rightW,
     top: 1,
@@ -758,6 +903,23 @@ export function renderFeedbackTab(
   paintCmdBar(frame, "feedback", cols, rows, live.bar);
   frame.set(rows - 1, rule(cols, "└", "┘", []));
   return frame;
+}
+
+/**
+ * How far a pane `length` rows long can scroll in `bodyRows`: over all of it,
+ * except that while a verb's rows are focused they stay on screen — and when
+ * they cannot all fit, their first row (the armed confirmation's head) does.
+ * A verb must never act on a row the operator cannot see.
+ */
+function scrollRange(
+  length: number,
+  bodyRows: number,
+  focus?: { from: number; to: number },
+): { min: number; max: number } {
+  const end = Math.max(0, length - Math.max(1, bodyRows));
+  if (!focus) return { min: 0, max: end };
+  const min = Math.max(0, Math.min(focus.from, focus.to - bodyRows + 1));
+  return { min, max: Math.max(min, Math.min(end, focus.from)) };
 }
 
 /**
@@ -833,12 +995,18 @@ export function installFeedbackTab(
     changeSel: 0,
     showArchived: false,
     changesLoading: false,
+    scroll: 0,
+    scrollMin: 0,
+    scrollMax: 0,
   };
-  const inbox = (): MemoryEntry[] => feedbackInbox(store.entries, st.showArchived);
+  const inbox = (): MemoryEntry[] =>
+    feedbackInbox(store.entries, st.showArchived, store.memWarn === undefined);
   const selectSignal = (i: number): void => {
     const list = inbox();
+    const was = st.selKey;
     st.sel = moveSelection(i, 0, list.length);
     st.selKey = list[st.sel] ? entryKey(list[st.sel]!) : undefined;
+    if (st.selKey !== was) st.scroll = 0; // another signal's card reads from its top
   };
   const selectProposal = (i: number): void => {
     st.propSel = moveSelection(i, 0, store.proposals.length);
@@ -856,12 +1024,22 @@ export function installFeedbackTab(
     }
   });
 
+  /** Select a change by ordinal, and remember WHICH change: every move
+   * records its identity, so a refresh that lands later re-binds to the one
+   * the operator chose last — not to the one selected when git started. */
+  const selectChange = (i: number): void => {
+    const entries = changes.register?.entries ?? [];
+    st.changeSel = moveSelection(i, 0, entries.length);
+    st.changeSha = entries[st.changeSel]?.sha;
+  };
+
   const reloadChanges = (): void => {
     if (st.changesLoading) return;
     st.changesLoading = true;
-    // The selected commit's identity, so a newer commit sorting ahead of it
-    // does not move the selection (and the next R) onto a different one.
-    const selectedSha = (changes.register?.entries ?? [])[st.changeSel]?.sha;
+    // The selected commit's identity is current from before the scan (the
+    // first scan may predate any move): a newer commit sorting ahead of it
+    // must not move the selection, and the next R, onto a different one.
+    st.changeSha ??= (changes.register?.entries ?? [])[st.changeSel]?.sha;
     void changes
       .refresh()
       .catch(() => {
@@ -871,9 +1049,8 @@ export function installFeedbackTab(
       .finally(() => {
         st.changesLoading = false;
         const entries = changes.register?.entries ?? [];
-        const rebound = selectedSha ? entries.findIndex((c) => c.sha === selectedSha) : -1;
-        st.changeSel =
-          rebound >= 0 ? rebound : Math.min(st.changeSel, Math.max(0, entries.length - 1));
+        const rebound = st.changeSha ? entries.findIndex((c) => c.sha === st.changeSha) : -1;
+        selectChange(rebound >= 0 ? rebound : st.changeSel);
         app.repaint();
       });
   };
@@ -910,6 +1087,14 @@ export function installFeedbackTab(
 
   app.hooks.tabs.feedback = {
     keys: () => feedbackKeys(store, st, changes),
+    // The companion took the keyboard: the keys typed next go to pi, which is
+    // the "any other key" the armed confirmation promises cancels it.
+    blur: (theApp) => {
+      if (st.armed === undefined) return;
+      st.armed = undefined;
+      st.result = `${FG.dim}revert cancelled${RESET}`;
+      theApp.repaint();
+    },
     screen: (theApp, cols, rows) => {
       store.ensureMemory();
       store.ensureProposals();
@@ -966,12 +1151,11 @@ export function installFeedbackTab(
           return true;
         case "change":
           st.focus = "changed";
-          st.changeSel = action.i;
+          selectChange(action.i);
           st.armed = undefined; // any pointer move away from the armed row disarms
           break;
         case "url":
-          theApp.hooks.openUrl?.(action.url);
-          theApp.notice(`opened ${action.url}`);
+          theApp.openInBrowser(action.url);
           return true;
       }
       theApp.repaint();
@@ -999,7 +1183,20 @@ export function installFeedbackTab(
           const delta = key.kind === "down" ? 1 : -1;
           if (st.focus === "inbox") selectSignal(st.sel + delta);
           else if (st.focus === "proposed") selectProposal(st.propSel + delta);
-          else st.changeSel = moveSelection(st.changeSel, delta, entries.length);
+          else selectChange(st.changeSel + delta);
+          theApp.repaint();
+          return true;
+        }
+        case "older":
+        case "newer": {
+          // `[` / `]`: the right pane, five rows at a time, inside the range
+          // the last paint allowed (which keeps a focused verb's rows shown).
+          const next = Math.max(
+            st.scrollMin,
+            Math.min(st.scroll + (key.kind === "older" ? -5 : 5), st.scrollMax),
+          );
+          if (next === st.scroll) return false; // at the edge the key is not this tab's
+          st.scroll = next;
           theApp.repaint();
           return true;
         }
@@ -1025,6 +1222,9 @@ export function installFeedbackTab(
             case "t": {
               const i = FEEDBACK_FOCUS_ORDER.indexOf(st.focus);
               st.focus = FEEDBACK_FOCUS_ORDER[(i + 1) % FEEDBACK_FOCUS_ORDER.length]!;
+              // Back on the inbox, the pane shows the selected signal's card
+              // from its top, as it does on arrival.
+              if (st.focus === "inbox") st.scroll = 0;
               theApp.repaint();
               return true;
             }

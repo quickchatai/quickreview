@@ -67,8 +67,8 @@ export type ReceiptValidation =
  * Validate the payload of an `eod-curation-receipt` command (the envelope's
  * `command` field excluded). Every decision names at least one candidate; no
  * candidate appears in two decisions; `declined` and `refused` carry a reason;
- * only `adopted` may name a lesson. An empty `decisions` list is allowed — a
- * curator confirming it had nothing to decide.
+ * only `adopted` may name a lesson, as its `viking://` URI. An empty
+ * `decisions` list is allowed — a curator confirming it had nothing to decide.
  */
 export function validateReceipt(obj: Record<string, unknown>): ReceiptValidation {
   const unknownTop = Object.keys(obj).filter(
@@ -150,9 +150,10 @@ export function validateReceipt(obj: Record<string, unknown>): ReceiptValidation
     if (lesson !== undefined) {
       if (kind !== "adopted")
         return { ok: false, reason: `${at}.lesson is only for an 'adopted' decision` };
+      // A `viking://` URI with no whitespace in it, as the diagnostic says.
       if (
         typeof lesson !== "string" ||
-        lesson.trim() === "" ||
+        !/^viking:\/\/\S+$/.test(lesson.trim()) ||
         lesson.length > RECEIPT_LIMITS.lessonChars
       )
         return { ok: false, reason: `${at}.lesson must be the lesson's viking:// URI` };

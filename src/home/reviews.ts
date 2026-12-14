@@ -8,9 +8,14 @@
 //              in this process: `<PR> --repo R --key K --to file --out <a
 //              report in the state home>`. Never `--to pr`: a run posts
 //              nothing by itself. The run's driver is the app's bin again,
-//              detached, so it outlives the home.
-//   status     the registry's `status`, read in this process.
-//   stop       the registry's `stop`.
+//              detached, so it outlives the home. With memory on, the run is
+//              pointed at the memory forward the home holds open while its
+//              reviews run (`memory`, src/home/memory.ts `reviewMemoryHold`):
+//              the forward is opened beside the start, never waited for.
+//   status     the registry's `status`, read in this process; a read lets
+//              the memory forward close once none of its reviews runs.
+//   stop       the registry's `stop`. A run that is a container of its own
+//              (the host wrapper's) is refused: only the host stops those.
 //   runs       every run the registry holds for the repo: what the home
 //              re-attaches to when it opens.
 //   latest     the person's own reviews of the repo's PRs: the registry's
@@ -20,7 +25,9 @@
 //              a PR counts, the newest round wins).
 //   autoRounds the PRs the daemon finished a review round of, from its
 //              status snapshot (src/home/daemonstatus.ts): a PR whose rounds
-//              are all still running or failed has no review yet.
+//              are all still running or failed has no review yet. Only when
+//              the snapshot names the repository as the one it reviews, and
+//              each review's time is when its verdict's round finished.
 //   post       a finished review the run kept for later
 //              (packages/pi-plugin/src/savedpost.ts `postSavedReview`): one
 //              comment-only review through the gate with the install's dry_run.
@@ -37,6 +44,8 @@ import {
   identifyTarget,
   launchDetached,
   listRunViews,
+  processAlive,
+  runContainer,
   runDetachedVerb,
   runView,
   type DetachDeps,
@@ -46,6 +55,7 @@ import {
 import type { DaemonSnapshot } from "./daemonstatus.js";
 import {
   known,
+  sameRepo,
   unknown,
   type Known,
   type LiveLens,
@@ -66,6 +76,30 @@ export interface QcrResult {
   stderr: string;
 }
 
+/** The memory forward the home holds open while the reviews it starts run
+ * (src/home/memory.ts `reviewMemoryHold`). A review runs on this machine,
+ * outside the compose network where the config names the memory engine, and
+ * reaches it through the forward; memory never delays or blocks one. */
+export interface ReviewMemoryHold {
+  /** A review is about to start: the env that points it at the forward
+   * (empty with memory off for the home's reviews), which this begins
+   * opening and never waits for. `started` says how the start ended: with
+   * the run's id, held while it runs, or null when it did not start. */
+  begin(): { env: Readonly<Record<string, string>>; started(runId: string | null): void };
+  /** Drop the held runs that no longer run (`running` false); close the
+   * forward once none runs and no start is pending. */
+  settle(running: (runId: string) => boolean): void;
+  /** Close it now: the home's session ended. */
+  close(): void;
+}
+
+/** What `start` launches the run's driver with: the registry's launch, and
+ * the env the run gets on top of the home's own (the memory forward). */
+type HomeLaunch = (
+  l: Parameters<DetachDeps["launch"]>[0],
+  env?: Readonly<Record<string, string>>,
+) => ReturnType<DetachDeps["launch"]>;
+
 export interface ReviewsPortDeps {
   /** The detached-run registry: `<state home>/review/detached`. */
   registry: string;
@@ -79,7 +113,10 @@ export interface ReviewsPortDeps {
   qcr: (args: readonly string[], o: { signal?: AbortSignal }) => Promise<QcrResult>;
   /** The registry's process seams: what `start` launches and how a run's
    * liveness is told. */
-  detach: Omit<DetachDeps, "home" | "out">;
+  detach: Omit<DetachDeps, "home" | "out" | "launch"> & { launch: HomeLaunch };
+  /** The memory forward the home holds for its reviews. Absent: they run
+   * without memory. */
+  memory?: ReviewMemoryHold;
   /** Post a saved review through the gate; `failed` with its line when it did not. */
   post: (file: string) => Promise<{ failed: boolean; line: string }>;
   /** The install's dry_run; throws when its config cannot be read. */
@@ -128,18 +165,19 @@ const BASES: readonly ReviewQuote["basis"][] = ["repo", "measured", "unpriced", 
  * basis: its estimate was the measured one). One without an estimate is a
  * quote only when it says why there is none: an unmeasured model, which a
  * spend limit holds, or one pi has no price for. A preview with no model
- * route is no quote: the review could not start, and the reason is the
- * preview's own refusal, in its words. Signing in is said only where it is
- * the cure: the refusal's code is `no-credential`, or an older reviewer
- * named no refusal (its only one then was a missing credential). */
+ * route, or one that names a refusal whatever its price (a pinned tier whose
+ * login cannot run here), is no quote: the review could not start, and the
+ * reason is the preview's own refusal, in its words. Signing in is said only
+ * where it is the cure: the refusal's code is `no-credential`, or an older
+ * reviewer named no refusal (its only one then was a missing credential). */
 export function parsePreview(o: Json | undefined): Outcome<{ quote: ReviewQuote }> {
   const p = obj(o?.["preview"]);
   const est = num(p?.["estimate_usd"]);
   const key = str(p?.["key"]);
   const said = str(p?.["price_basis"]);
   const basis = BASES.find((b) => b === said) ?? (est !== undefined ? "measured" : undefined);
-  if (o?.["ok"] === true && p !== undefined && said === "unknown") {
-    const refusal = obj(p["refusal"]);
+  const refusal = obj(p?.["refusal"]);
+  if (o?.["ok"] === true && p !== undefined && (said === "unknown" || refusal !== undefined)) {
     const words = str(refusal?.["text"]);
     return {
       ok: false,
@@ -206,6 +244,26 @@ export function parseFindings(groups: unknown): ReviewFinding[] {
   );
 }
 
+/** A result's earlier findings that are still open (`still_open`), which a
+ * re-review lists apart from its new ones. A severity it does not name reads
+ * P3, as the review state's open findings do. */
+export function parseStillOpen(list: unknown): ReviewFinding[] {
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((f: unknown) => {
+    const x = obj(f);
+    if (x === undefined) return [];
+    return [
+      {
+        severity: str(x["severity"]) ?? "P3",
+        path: str(x["path"]) ?? null,
+        line: num(x["line"]) ?? null,
+        title: str(x["title"]) ?? "(untitled finding)",
+        lens: str(x["lens"]) ?? null,
+      },
+    ];
+  });
+}
+
 /** The PR a run reviews, from its target label (`PR owner/name#12`). */
 export function prOfTarget(target: string | undefined): { repo: string; pr: number } | null {
   const m = /^PR ([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target ?? "");
@@ -270,12 +328,19 @@ export function parseRunStatus(v: Json, argv: readonly string[] = []): ReviewRun
     ...(state !== "running" && result !== undefined
       ? {
           result: {
-            findings: parseFindings(result["findings"]),
+            // what is open on the PR after the run: its new findings, then
+            // the earlier ones still open (a re-review that found nothing new
+            // is not clean while those are)
+            findings: [
+              ...parseFindings(result["findings"]),
+              ...parseStillOpen(result["still_open"]),
+            ],
             costUsd: num(result["cost_usd"]) ?? null,
             ...(str(result["post_ready"]) !== undefined
               ? { postFile: str(result["post_ready"])! }
               : {}),
             ...(obj(result["post"])?.["ok"] === true ? { posted: true } : {}),
+            ...(result["partial"] === true ? { partial: true as const } : {}),
           },
         }
       : {}),
@@ -313,24 +378,36 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
     now: d.now,
     ...(d.detach.liveContainers ? { liveContainers: d.detach.liveContainers } : {}),
   };
-  /** Run one registry verb in this process; its one JSON line. */
+  /** Run one registry verb in this process; its one JSON line. `env` is
+   * what a launched run gets on top of the home's own. */
   const verb = async (
     v: "start" | "status" | "stop",
     args: readonly string[],
+    env: Readonly<Record<string, string>> = {},
   ): Promise<{ code: number; json: Json | undefined }> => {
     const lines: string[] = [];
     const code = await runDetachedVerb(v, args, true, {
       ...d.detach,
+      launch: (l) => d.detach.launch(l, env),
       home: d.registry,
       out: (l) => lines.push(l),
     });
     return { code, json: lastJson(lines.join("\n")) };
   };
+  /** Is the run still running, as the registry tells it? One that cannot be
+   * read is taken to run: the forward is never closed under a live review. */
+  const running = (runId: string): boolean => {
+    try {
+      return runView(d.registry, runId, liveness)?.view["state"] === "running";
+    } catch {
+      return true;
+    }
+  };
   const views = (repo: string): Known<RunView[]> => {
     try {
       return known(
-        listRunViews(d.registry, liveness).filter(
-          (r) => prOfTarget(str(r.view["target"]))?.repo === repo,
+        listRunViews(d.registry, liveness).filter((r) =>
+          sameRepo(prOfTarget(str(r.view["target"]))?.repo, repo),
         ),
       );
     } catch (err) {
@@ -363,14 +440,22 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       const report = join(dir, `pr-${pr}-${stamp}.md`);
       // a file in the state home, never the PR: the run posts nothing by itself
       const args = [String(pr), "--repo", repo, "--key", key, "--to", "file", "--out", report];
-      const r = await verb("start", args);
-      const runId = str(r.json?.["run_id"]);
-      if (r.code !== 0 || runId === undefined)
-        return { ok: false, why: errorsOf(r.json, "the review did not start") };
-      return { ok: true, runId, report };
+      // memory: the forward begins opening now, beside the launch
+      const mem = d.memory?.begin();
+      let runId: string | undefined;
+      try {
+        const r = await verb("start", args, mem?.env ?? {});
+        runId = r.code === 0 ? str(r.json?.["run_id"]) : undefined;
+        if (runId === undefined)
+          return { ok: false, why: errorsOf(r.json, "the review did not start") };
+        return { ok: true, runId, report };
+      } finally {
+        mem?.started(runId ?? null);
+      }
     },
 
     status: async (runId) => {
+      d.memory?.settle(running);
       try {
         const v = runView(d.registry, runId, liveness);
         if (v === null) return unknown(`no review run ${runId}`);
@@ -382,6 +467,14 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
     },
 
     stop: async (runId) => {
+      // A run that is a container of its own is stopped by the host wrapper,
+      // which this process is not: marking it would read stopped while it runs.
+      const container = runContainer(d.registry, runId);
+      if (container !== null)
+        return {
+          ok: false,
+          why: `review ${runId} runs in its own container (${container}): stop it on the host with \`qcr review stop ${runId}\``,
+        };
       const r = await verb("stop", [runId]);
       return r.code === 0 ? { ok: true } : { ok: false, why: errorsOf(r.json, "it did not stop") };
     },
@@ -414,7 +507,10 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       } catch (err) {
         return unknown(`can't read the review state in ${d.reviewHome}: ${message(err)}`);
       }
-      const prefix = `pr:${repo}#`;
+      // A state's key names the repo in lower case (prTargetKey); one an
+      // older build saved keeps the spelling it was given. Either is this
+      // repo's.
+      const prefix = `pr:${repo.toLowerCase()}#`;
       for (const store of stores) {
         const dir = join(d.reviewHome, store, "state");
         let files: string[];
@@ -431,7 +527,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
           } catch {
             continue; // unreadable state is no state (reviewstate.ts)
           }
-          if (typeof s.target !== "string" || !s.target.startsWith(prefix)) continue;
+          if (typeof s.target !== "string" || !s.target.toLowerCase().startsWith(prefix)) continue;
           const pr = Number(s.target.slice(prefix.length));
           const last = Array.isArray(s.rounds) ? s.rounds[s.rounds.length - 1] : undefined;
           const at = last ? Date.parse(last.reviewed_at) : NaN;
@@ -464,7 +560,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       return known(by);
     },
 
-    autoRounds: async () => {
+    autoRounds: async (repo) => {
       let snapshot: DaemonSnapshot;
       try {
         snapshot = await d.snapshot();
@@ -484,7 +580,12 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       }
       const prs = snap?.["prs"];
       if (!Array.isArray(prs)) return unknown("auto-review's status lists no pull requests");
-      const written = Date.parse(str(snap?.["written_at"]) ?? "");
+      // The daemon reviews one repository, and its PR numbers are that one's:
+      // another repository's are none of this one's reviews.
+      const reviewed = str(snap?.["repo"]);
+      if (reviewed === undefined)
+        return unknown("auto-review's status does not say which repository it reviews");
+      if (reviewed.toLowerCase() !== repo.toLowerCase()) return known(new Map());
       const by = new Map<number, PrReview>();
       for (const p of prs) {
         const x = obj(p);
@@ -493,14 +594,13 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         // is only recorded when a round finishes (src/state.ts): that is a review
         const verdict = str(x?.["last_verdict"]);
         if (x === undefined || n === undefined || verdict === undefined || verdict === "") continue;
-        const at = Date.parse(str(x["updated_at"]) ?? "");
-        // the snapshot counts rounds, not findings: those are on the PR
-        by.set(n, {
-          findings: null,
-          high: null,
-          by: "auto",
-          at: Number.isFinite(at) ? at : Number.isFinite(written) ? written : 0,
-        });
+        // when that round finished: the row's own `updated_at` moves with the
+        // PR's title, labels and pushes, and would rank an old verdict as new
+        const at = Date.parse(str(x["last_verdict_at"]) ?? "");
+        if (!Number.isFinite(at))
+          return unknown(`auto-review's status does not say when it reviewed #${n}`);
+        // the snapshot counts rounds, not findings: their count is unknown here
+        by.set(n, { findings: null, high: null, by: "auto", at });
       }
       return known(by);
     },
@@ -523,6 +623,8 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         return unknown(message(err));
       }
     },
+
+    close: () => d.memory?.close(),
   };
 }
 
@@ -568,7 +670,7 @@ export function realDetachSeams(o: {
   bin: string;
   cwd: string;
   env: Env;
-}): Omit<DetachDeps, "home" | "out"> {
+}): ReviewsPortDeps["detach"] {
   const entry = { entry: o.bin, execPath: o.execPath, execArgv: [] as string[] };
   return {
     now: Date.now,
@@ -578,21 +680,17 @@ export function realDetachSeams(o: {
         .toISOString()
         .replace(/[^0-9]/g, "")
         .slice(0, 14)}-${randomBytes(3).toString("hex")}`,
-    alive: (pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    // a run's pid, only while it is the process its launch started
+    alive: processAlive,
     kill: (pid, sig) => process.kill(-pid, sig),
     identify: (args) => identifyTarget(args, o.cwd),
-    launch: (l) =>
+    // the run's env: the home's own, and what the start adds (the memory
+    // forward its review is pointed at)
+    launch: (l, env = {}) =>
       launchDetached({
         ...detachedCommand(l, entry),
         dir: l.dir,
-        env: { ...o.env },
+        env: { ...o.env, ...env },
         cwd: o.cwd,
       }),
     watch: (w) => {

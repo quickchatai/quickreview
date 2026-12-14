@@ -251,3 +251,25 @@ describe("the retired model-route keys are neither written nor read", () => {
     expect(sourceFor("config_fill").text).toContain("CHOICE_KEYS.model");
   });
 });
+
+// One normalisation for a recorded choice: trimmed text, "" when absent. The
+// readers share trimmedString (choices.ts) rather than each re-spelling it.
+// MUTATION: write `typeof v === "string" ? v.trim() : ""` in any step reader.
+describe("choice string normalisation", () => {
+  it("trimmedString trims strings and yields '' for anything else", async () => {
+    const { trimmedString } = await import("../src/onboard/choices.js");
+    expect(trimmedString("  a b ")).toBe("a b");
+    expect(trimmedString(undefined)).toBe("");
+    expect(trimmedString(3)).toBe("");
+  });
+
+  it("no step re-spells the trim-or-empty normalisation", () => {
+    const dir = join(process.cwd(), "src/onboard/steps");
+    const offenders = readdirSync(dir)
+      .filter((f) => f.endsWith(".ts"))
+      .filter((f) =>
+        /typeof (\w+) === "string" \? \1\.trim\(\) : ""/.test(readFileSync(join(dir, f), "utf8")),
+      );
+    expect(offenders).toEqual([]);
+  });
+});

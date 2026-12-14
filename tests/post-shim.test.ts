@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCapabilityFd } from "../src/ipc/capability.js";
 import type { IpcClient } from "../src/ipc/client.js";
 import { POST_TIMEOUT_MS, postRequest, runPostShim } from "../src/ipc/postshim.js";
+import { POST_DRY_RUN, POST_HANDED_OVER, POST_LANDED } from "../src/ipc/protocol.js";
 import { ownerRecord } from "../src/posting-journal.js";
 import { postingMarker } from "../src/posting-receipt.js";
 import {
@@ -126,6 +127,12 @@ describe("the client posts through a daemon", () => {
     );
     expect({ code, err }).toEqual({ code: 0, err: "" });
     expect(out).toMatch(/dry-run: post COMMENT review on #7 -> .*nothing was sent/);
+    // MUTATION: end a dry-run record with POST_HANDED_OVER in runPostShim — the
+    // worker counts a post nothing was sent for, and this fails.
+    // A dry-run record is not a post: its last line is not the one the worker
+    // counts a post by.
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`post-review: ${POST_DRY_RUN}`);
+    expect(out.split("\n")).not.toContain(`post-review: ${POST_HANDED_OVER}`);
     const [rec] = dryrunRecords(rig);
     expect(rec!.body.body).toBe(`from the shim\n\n${postingMarker(KEY)}`);
   });
@@ -213,6 +220,9 @@ describe("the client posts through a daemon", () => {
     const code = await runPostShim("review", [String(PR), "COMMENT", body], envFor("c-round"), io);
     expect({ code, err }).toEqual({ code: 0, err: "" });
     expect(out).toMatch(/in flight in the daemon; do NOT post again — finish the round normally/);
+    // the daemon has the post, and this call did not land it: the worker
+    // counts none (it is the daemon's to record)
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`post-review: ${POST_HANDED_OVER}`);
     expect(dryrunRecords(rig)).toEqual([]);
   });
 
@@ -234,6 +244,7 @@ describe("the client posts through a daemon", () => {
       ),
     ).toBe(0);
     expect(out).toMatch(/in flight in the daemon; do NOT post again/);
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`approve-pr: ${POST_HANDED_OVER}`);
     const reply = rig.write(`pr-${PR}-reply.md`, "thanks");
     expect(
       await runPostShim("reply", [String(PR), "9001", reply], envFor("c-round"), io, {
@@ -278,6 +289,52 @@ describe("the client posts through a daemon", () => {
       ),
     ).toBe(1);
     expect(await runPostShim("nope", [], {}, io)).toBe(2);
+  });
+});
+
+// Only a post that reached GitHub ends with the line the worker counts a post
+// by (protocol.ts POST_LANDED); one the daemon found already confirmed (or
+// deferred, or holds in flight) ends with the hand-over line, which the
+// session reads as "do not post again" and the worker counts as no post.
+describe("the client says which post landed", () => {
+  let rig: Rig;
+  let clients: IpcClient[];
+  let fd: number;
+  let out: string;
+  const io = { stdout: (t: string) => (out += t), stderr: () => {} };
+
+  beforeEach(async () => {
+    clients = [];
+    out = "";
+    rig = await buildRig(false, clients);
+    plainCommand(rig, "c-answer", { may_post: true, answer: true });
+    fd = createCapabilityFd(join(rig.root, "state"), rig.caps.get("c-answer")!);
+  });
+  afterEach(async () => {
+    closeSync(fd);
+    for (const c of clients) c.close();
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+  });
+
+  // MUTATION: end every exit 0 but a dry-run record with POST_HANDED_OVER in
+  // runPostShim — the landed reply's last line is not POST_LANDED, and this fails.
+  it("a reply posted now ends POST_LANDED; the same reply again, already confirmed, ends POST_HANDED_OVER", async () => {
+    const env = {
+      QCR_IPC_SOCKET: rig.sock,
+      QCR_IPC_COMMAND_ID: "c-answer",
+      QCR_IPC_GENERATION: "1",
+      QCR_IPC_CAP_FD: String(fd),
+    };
+    const body = rig.write(`pr-${PR}-reply.md`, "thanks, fixed");
+    expect(await runPostShim("reply", [String(PR), "9001", body], env, io)).toBe(0);
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`reply-thread: ${POST_LANDED}`);
+    out = "";
+    expect(await runPostShim("reply", [String(PR), "9001", body], env, io)).toBe(0);
+    expect(out).toMatch(/already posted/);
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`reply-thread: ${POST_HANDED_OVER}`);
+    expect(out.split("\n")).not.toContain(`reply-thread: ${POST_LANDED}`);
   });
 });
 

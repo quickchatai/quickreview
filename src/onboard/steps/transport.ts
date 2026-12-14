@@ -16,7 +16,9 @@
 // genuinely are not:
 //
 //   * compose — `docker compose …` here. Health is a plain fetch to the
-//     published loopback port; a restart is `docker compose restart daemon`.
+//     published loopback port; a restart recreates the daemon
+//     (`docker compose up -d --no-deps --force-recreate daemon`), so it mounts
+//     the config home the project `.env` names now.
 //     This transport delegates to the helpers in compose.ts rather than
 //     re-deriving them.
 //   * ssh — `ssh <alias> sudo docker …` there, with BatchMode on every hop (see
@@ -31,10 +33,13 @@
 import { TUI_DEFAULTS } from "../../config.js";
 import type { CheckResult, OnboardAdapters, ProcessResult, StepContext } from "../engine.js";
 import {
+  CONTAINER_COMMANDS_DIR,
+  CONTAINER_STATE_DIR,
   DAEMON_SERVICE,
   MEMORY_SERVICE,
   composeArgs,
   composePs,
+  composeTail,
   containerStateCheck,
   daemonExecArgs,
   daemonRootExecArgs,
@@ -53,9 +58,11 @@ import {
   deployArgv,
   deployCommandLine,
   recordedReleaseVersion,
+  releaseVersionOf,
 } from "./deploysh.js";
-import { readTomlKey, type IngressOption } from "./ingress.js";
-import { inventoryTargetMismatch } from "./inventory.js";
+import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
+import { INGRESS_OPTIONS, readTomlKey, type IngressOption } from "./ingress.js";
+import { VM_INVENTORY_STEP_ID, inventoryTargetMismatch, vmDeployNames } from "./inventory.js";
 import { sshArgv, sshCommandLine } from "./ssh.js";
 import { sshAliasOf, topologyOf } from "./topology.js";
 
@@ -86,6 +93,9 @@ export interface StackTransport {
    * running: `unknown` carries why the host could not be asked.
    */
   daemonState(): Promise<DaemonState>;
+  /** The same probe for the container `execMemory` runs in. The memory engine
+   * runs apart from the daemon, so it can be up while the daemon is stopped. */
+  memoryState(): Promise<DaemonState>;
   /** Run an argv INSIDE the daemon container. */
   exec(argv: readonly string[]): Promise<ProcessResult>;
   /** The same, as uid 0: the one way to write the root-sealed operator
@@ -93,13 +103,18 @@ export interface StackTransport {
    * levers do. Used for the operator's own commands only. */
   execAsRoot(argv: readonly string[]): Promise<ProcessResult>;
   /** Run an argv INSIDE the container that owns the memory engine: the memory
-   * sidecar on the compose stack, `[tui] memory_container` (else the daemon's
-   * container) on the server route. */
+   * sidecar on the compose stack; on the server route the one
+   * `[tui] memory_container` names apart from the daemon's, else the sidecar
+   * the deploy runs — the container the stack check probes. */
   execMemory(argv: readonly string[]): Promise<ProcessResult>;
   /** Layer 2 of verification: does the daemon answer `GET /health`? */
   health(): Promise<CheckResult>;
   /** Make the daemon re-read config.toml. */
   restart(log: (line: string) => void, running: boolean): Promise<CheckResult>;
+  /** Bring what fronts the daemon to the chosen ingress shape: on compose the
+   * chosen tunnel sidecar up and every other one stopped; on the server the
+   * named tunnel's host service checked, which only a provision installs. */
+  applyIngress(ingress: IngressOption, log: (line: string) => void): Promise<CheckResult[]>;
   /** The command the OPERATOR types to read the daemon's log. */
   logsCommand(tail: number): string;
   /** The command the OPERATOR types to run something in the daemon container. */
@@ -113,6 +128,24 @@ export interface TransportOptions {
   stream?: StreamRunner;
   /** Health probe budget. */
   healthTimeoutMs?: number;
+}
+
+/** The running daemon's own `dry_run` — the value it read at boot, from the
+ * status.json it writes — or why it could not be read. config.toml is what
+ * the NEXT start reads; this is what the gate does now. */
+export async function runningDryRun(
+  transport: StackTransport,
+): Promise<{ dryRun: boolean } | { unknown: string }> {
+  const r = await transport.exec(["cat", `${CONTAINER_STATE_DIR}/status.json`]);
+  if (r.code !== 0)
+    return { unknown: (r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}` };
+  try {
+    const parsed = JSON.parse(r.stdout) as { dry_run?: unknown };
+    if (typeof parsed.dry_run === "boolean") return { dryRun: parsed.dry_run };
+  } catch {
+    // falls through: not a status snapshot
+  }
+  return { unknown: "status.json carries no dry_run" };
 }
 
 /**
@@ -130,11 +163,12 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
   const root = rootOf(ctx.adapters);
   const stream = opts.stream ?? nodeStreamRunner;
   const healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
-  const daemonState = async (): Promise<DaemonState> => {
+  const serviceState = async (service: string): Promise<DaemonState> => {
     const ps = await composePs(ctx.adapters.runner, root);
     if (!ps.ok) return { state: "unknown", detail: ps.detail };
-    return { state: isUp(serviceRow(ps.rows, DAEMON_SERVICE)) ? "running" : "stopped" };
+    return { state: isUp(serviceRow(ps.rows, service)) ? "running" : "stopped" };
   };
+  const daemonState = (): Promise<DaemonState> => serviceState(DAEMON_SERVICE);
 
   return {
     kind: "compose",
@@ -152,6 +186,8 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
     },
 
     daemonState,
+
+    memoryState: () => serviceState(MEMORY_SERVICE),
 
     async exec(argv) {
       return ctx.adapters.runner.run("docker", daemonExecArgs(root, argv));
@@ -183,7 +219,67 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
     },
 
     async restart(log, running) {
-      return restartDaemon(stream, root, log, running);
+      return restartDaemon(stream, root, log, running, ctx.adapters.paths.configPath);
+    },
+
+    async applyIngress(ingress, log) {
+      const ps = await composePs(ctx.adapters.runner, root);
+      if (!ps.ok) {
+        return [
+          {
+            name: "ingress-sidecar",
+            ok: false,
+            detail: `could not ask Docker which tunnel sidecar runs (${ps.detail}) — the config is on disk; make Docker reachable and run the ingress step again`,
+          },
+        ];
+      }
+      const checks: CheckResult[] = [];
+      // `.env` no longer names another shape's profile, so `up` leaves its
+      // sidecar running: stop it by name, under its own profile.
+      for (const row of ps.rows) {
+        if (!row.service.startsWith("tunnel-") || row.service === ingress.service || !isUp(row))
+          continue;
+        const profile = INGRESS_OPTIONS.find((o) => o.service === row.service)?.profile ?? "";
+        const stop = composeTail(profile, ["stop", row.service]);
+        log(`stopping ${row.service}: the ${ingress.id} shape does not use it`);
+        const r = await ctx.adapters.runner.run("docker", composeArgs(root, stop));
+        checks.push(
+          r.code === 0
+            ? {
+                name: "ingress-sidecar",
+                ok: true,
+                detail: `${row.service} stopped — the ${ingress.id} shape does not use it`,
+              }
+            : {
+                name: "ingress-sidecar",
+                ok: false,
+                detail:
+                  `\`docker compose ${stop.join(" ")}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"} — ` +
+                  "it still fronts the daemon; stop it by hand, or run the ingress step again",
+              },
+        );
+      }
+      // A stack that is down starts the chosen sidecar with its bring-up.
+      if (ingress.service === null || !isUp(serviceRow(ps.rows, DAEMON_SERVICE))) return checks;
+      const up = composeTail(ingress.profile, ["up", "-d", "--no-deps", ingress.service]);
+      log(`starting ${ingress.service} for the ${ingress.id} shape`);
+      const r = await stream.run("docker", composeArgs(root, up), (line) => log(line));
+      checks.push(
+        r.code === 0
+          ? {
+              name: "ingress-sidecar",
+              ok: true,
+              detail: `${ingress.service} is up with the ${ingress.id} shape's settings`,
+            }
+          : {
+              name: "ingress-sidecar",
+              ok: false,
+              detail:
+                `\`docker compose ${up.join(" ")}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"} — ` +
+                `the config is on disk but ${ingress.service} is not running; \`docker compose logs ${ingress.service}\` says why, then run the ingress step again`,
+            },
+      );
+      return checks;
     },
 
     logsCommand: (tail) => `docker compose logs --tail ${tail} daemon`,
@@ -202,6 +298,9 @@ export interface RemoteFacts {
   /** The container the memory engine runs in: `[tui] memory_container`, else `container`. */
   memoryContainer: string;
   sudo: boolean;
+  /** The loopback port the server's run spec publishes the daemon on: the
+   * inventory's `webhook_port`, else group_vars' (never config.toml's own
+   * `[server] port`, which is the port inside the container). */
   port: number;
 }
 
@@ -212,7 +311,6 @@ export function remoteFactsFor(
   const text = readConfigText(adapters);
   const container = (text ? readTomlKey(text, "tui", "container") : null)?.trim();
   const sudo = (text ? readTomlKey(text, "tui", "sudo_docker") : null)?.trim();
-  const port = (text ? readTomlKey(text, "server", "port") : null)?.trim();
   const daemonContainer = container && container !== "" ? container : TUI_DEFAULTS.container;
   const memory = (text ? readTomlKey(text, "tui", "memory_container") : null)?.trim();
   return {
@@ -222,8 +320,22 @@ export function remoteFactsFor(
     // The playbook's Docker socket is root-owned; sudo is the shipped default
     // and only an explicit `false` turns it off.
     sudo: sudo === undefined || sudo === "" ? TUI_DEFAULTS.sudo_docker : sudo !== "false",
-    port: port && /^[0-9]{1,5}$/.test(port) ? Number(port) : 8787,
+    port: vmDeployNames(rootOf(adapters)).webhookPort,
   };
+}
+
+/** The container the memory engine runs in on the server: the one
+ * `[tui] memory_container` names apart from the daemon's container, else the
+ * sidecar scripts/deploy.sh always deploys on the VM (`memory_container_name`),
+ * never the daemon's own name. The server transport and the memory step's
+ * forward read it alike. */
+export function vmMemoryContainer(
+  root: string,
+  facts: Pick<RemoteFacts, "container" | "memoryContainer">,
+): string {
+  return facts.memoryContainer !== facts.container
+    ? facts.memoryContainer
+    : vmDeployNames(root).memoryContainer;
 }
 
 /** The container names a `docker ps --format '{{.Names}}…'` listing shows,
@@ -239,9 +351,6 @@ function psRows(stdout: string): Array<{ name: string; rest: string }> {
       return cut < 0 ? { name: l, rest: "" } : { name: l.slice(0, cut), rest: l.slice(cut).trim() };
     });
 }
-
-/** deploy.sh's default `memory_container_name` for the VM sidecar. */
-const DEPLOY_MEMORY_CONTAINER = "quickreview-memory";
 
 function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport {
   const root = rootOf(ctx.adapters);
@@ -259,23 +368,20 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     Math.ceil((opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS) / 1000),
   );
   const dockerPrefix = facts.sudo ? ["sudo", "docker"] : ["docker"];
-  const memoryContainer = facts.memoryContainer;
-  // The sidecar the stack check probes: the one `[tui] memory_container` names
-  // apart from the daemon's container, else the sidecar scripts/deploy.sh always
-  // deploys on the VM (`memory_container_name`), never the daemon's own name.
-  const sidecarContainer =
-    memoryContainer !== facts.container ? memoryContainer : DEPLOY_MEMORY_CONTAINER;
+  // The container the memory engine runs in, for the stack check and for
+  // execMemory alike (`vmMemoryContainer`).
+  const sidecarContainer = vmMemoryContainer(root, facts);
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;
-  const daemonState = async (): Promise<DaemonState> => {
+  const containerState = async (container: string): Promise<DaemonState> => {
     // No alias recorded: the server route was never deployed to.
     if (facts.alias === "") return { state: "stopped" };
     const ps = await remote([
       ...dockerPrefix,
       "ps",
       "--filter",
-      `name=${facts.container}`,
+      `name=${container}`,
       "--format",
       "{{.Names}}",
     ]);
@@ -286,9 +392,10 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
       };
     }
     return {
-      state: psRows(ps.stdout).some((r) => r.name === facts.container) ? "running" : "stopped",
+      state: psRows(ps.stdout).some((r) => r.name === container) ? "running" : "stopped",
     };
   };
+  const daemonState = (): Promise<DaemonState> => containerState(facts.container);
   const logsCommand = (tail: number): string =>
     sshCommandLine(facts.alias || "<vm>", [
       ...dockerPrefix,
@@ -300,6 +407,12 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
   const execCommand = (rest: string): string =>
     `${sshCommandLine(facts.alias || "<vm>", [...dockerPrefix, "exec", facts.container])} ${rest}`;
   const cliCommand = (rest: string): string => execCommand(`node dist/src/cli.js ${rest}`);
+
+  const cloudflared = async () => {
+    const unit = await remote(["systemctl", "is-active", "cloudflared"]);
+    const status = (unit.stdout || unit.stderr).trim();
+    return { ...unit, status, active: unit.code === 0 && status.startsWith("active") };
+  };
 
   function noAlias(name: string): CheckResult {
     return {
@@ -390,11 +503,6 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
       // The VM route's ingress is cloudflared as a HOST service (the playbook
       // installs it), never a compose sidecar — so this is the only ingress
       // shape there is anything to check for here.
-      const cloudflared = async () => {
-        const unit = await remote(["systemctl", "is-active", "cloudflared"]);
-        const status = (unit.stdout || unit.stderr).trim();
-        return { ...unit, status, active: unit.code === 0 && status.startsWith("active") };
-      };
       if (ingress?.id === "named") {
         const unit = await cloudflared();
         const status = (unit.stdout || unit.stderr).trim() || `exit ${unit.code}`;
@@ -459,6 +567,8 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
 
     daemonState,
 
+    memoryState: () => containerState(sidecarContainer),
+
     async exec(argv) {
       if (facts.alias === "")
         return { code: 1, stdout: "", stderr: "no ssh alias recorded for the server route" };
@@ -474,7 +584,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     async execMemory(argv) {
       if (facts.alias === "")
         return { code: 1, stdout: "", stderr: "no ssh alias recorded for the server route" };
-      return remote([...dockerPrefix, "exec", memoryContainer, ...argv]);
+      return remote([...dockerPrefix, "exec", sidecarContainer, ...argv]);
     },
 
     async health() {
@@ -505,7 +615,8 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             `Fix: \`${logsCommand(200)}\`. If curl is missing on that box, \`${sshCommandLine(facts.alias, ["sudo", "apt", "install", "-y", "curl"])}\``,
         };
       }
-      if (status !== 200) {
+      const answer = healthAnswer(status, body);
+      if (answer === "bad-status") {
         return {
           name: "health",
           ok: false,
@@ -514,7 +625,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "started but cannot serve is nearly always a config.toml the loader rejected; the log line says which key",
         };
       }
-      return healthPayloadOk(body)
+      return answer === "ok"
         ? {
             name: "health",
             ok: true,
@@ -560,7 +671,21 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
               `the changed config is NOT known to be on the server. Fix: \`${shipLine()}\` ships it`,
           };
         }
-        if (!psRows(ps.stdout).some((r) => r.name === facts.container)) return nothingDeployed;
+        if (!psRows(ps.stdout).some((r) => r.name === facts.container)) {
+          // No such container is only "nothing deployed" while no release is
+          // recorded for this host. With one recorded, the server runs a
+          // container under another name ([tui] container left from the
+          // compose route, say), and the config has not reached it.
+          if (version === null) return nothingDeployed;
+          return {
+            name: "daemon-restart",
+            ok: false,
+            detail:
+              `no ${facts.container} container exists on ${facts.alias}, yet release ${version} is recorded as deployed ` +
+              "there — [tui] container names a container the deploy did not create, so the changed config is NOT known " +
+              `to be on the server. Fix: run the ${VM_INVENTORY_STEP_ID} step (it sets [tui] container to the deploy's name), then \`${shipLine()}\``,
+          };
+        }
         return {
           name: "daemon-restart",
           ok: false,
@@ -570,8 +695,9 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "ships the change and recreates the container",
         };
       }
-      // The deploy ships to whatever the inventory names; everything above
-      // checked facts.alias. Refuse rather than ship to a host never looked at.
+      // The deploy ships to whatever the inventory names, or to an inherited
+      // $QC_VM_HOST; everything above checked facts.alias. Refuse rather than
+      // ship to a host never looked at.
       const mismatch = inventoryTargetMismatch(root, facts.alias, effectiveInventoryPath(root));
       if (mismatch !== null) {
         return {
@@ -580,9 +706,6 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
           detail: `not shipping: ${mismatch}. The file on disk here is already correct; it reaches the server with the next deploy`,
         };
       }
-      log(
-        `shipping the changed config to ${facts.alias} with \`${shipLine()}\` — on the server route the deploy IS the restart`,
-      );
       if (version === null) {
         return {
           name: "daemon-restart",
@@ -591,6 +714,44 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "not shipping: no release version is recorded for this server, and a release is the only deploy. " +
             "The file on disk here is already correct; run the deploy step with a version (it records it), or " +
             "`scripts/deploy.sh release <version>` yourself",
+        };
+      }
+      // The recorded release is the last one the wizard saw succeed. One the
+      // updater put in place after it (the TUI's deploy tab, a hand-run
+      // deploy.sh, or a wizard release whose updater succeeded and whose later
+      // check failed) is what runs, and re-releasing the recorded version
+      // would roll the server back to it. An unreadable report ships on:
+      // deploy.sh's own release refuses a server whose updater it cannot read.
+      const status = await remote(UPDATE_STATUS_ARGV);
+      const landed = status.code === 0 ? landedReleaseOf(status.stdout) : null;
+      if (landed !== null && landed !== version) {
+        return {
+          name: "daemon-restart",
+          ok: false,
+          detail:
+            `not shipping: the updater on ${facts.alias} last put release ${landed} in place, but the release recorded ` +
+            `here is ${version} — re-releasing ${version} to ship the config would roll the server back. The file on disk ` +
+            `here is already correct. Fix: run the deploy step with version ${landed} (it records it and ships this config), ` +
+            `or \`${deployCommandLine("release", { version: landed })}\` yourself`,
+        };
+      }
+      log(
+        `shipping the changed config to ${facts.alias} with \`${shipLine()}\` — on the server route the deploy IS the restart`,
+      );
+      // deploy.sh refuses a board that is not drained: establish the drain
+      // here (the new daemon's first healthy reconcile lifts it) rather than
+      // leaving go-live delivery to fail on the first run.
+      const drained = await drainBoard(
+        (argv) => remote([...dockerPrefix, "exec", "-u", "0", facts.container, ...argv]),
+        ctx.adapters.clock(),
+      );
+      if (!drained.ok) {
+        return {
+          name: "daemon-restart",
+          ok: false,
+          detail:
+            `could not drain the bot before shipping (${drained.reason}) — the file on disk here is already correct; ` +
+            `run \`qcr drain on\`, wait for running_rounds 0, then \`${shipLine()}\``,
         };
       }
       const r = await stream.run("bash", deployArgv(root, "release", { version }), (line) =>
@@ -612,10 +773,81 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
           };
     },
 
+    async applyIngress(ingress) {
+      // Only the named tunnel runs on the server (as cloudflared); a server
+      // with no daemon running gets the tunnel with its deploy.
+      if (ingress.id !== "named") return [];
+      // A probe that could not answer is unknown, and nothing is decided on
+      // it: no fix, no owed delivery, no further probe.
+      const unknown = (why: string): CheckResult => ({
+        name: "tunnel-service",
+        ok: true,
+        unknown: true,
+        detail:
+          `unknown: ${why}, so whether the named tunnel fronts the daemon on ${facts.alias} is not known. ` +
+          "Nothing was changed on the server; the verify step reads it once the server answers",
+      });
+      const daemon = await daemonState();
+      if (daemon.state === "unknown")
+        return [
+          unknown(
+            `could not ask Docker on ${facts.alias} whether the daemon runs (${daemon.detail})`,
+          ),
+        ];
+      if (daemon.state !== "running") return [];
+      const unit = await cloudflared();
+      const status = unit.status || `exit ${unit.code}`;
+      // systemd's own answers for a unit that is not running; anything else
+      // (ssh failing, no systemctl) says nothing about the service.
+      if (!unit.active && !/^(inactive|failed|unknown)\b/.test(unit.status))
+        return [unknown(`could not read the cloudflared service on ${facts.alias} (${status})`)];
+      return [
+        unit.active
+          ? {
+              name: "tunnel-service",
+              ok: true,
+              detail: `cloudflared on ${facts.alias} is ${status} — the named tunnel fronts your webhook hostname`,
+            }
+          : {
+              name: "tunnel-service",
+              ok: false,
+              detail:
+                `cloudflared on ${facts.alias} is ${status}, and the named tunnel is that host service. A release does not ` +
+                `install or enable it; only a provision does. Fix: run the ${VM_INVENTORY_STEP_ID} step (it sets ` +
+                'cloudflared_enabled=true), then the vm_deploy step with mode: "provision". If it is installed but stopped: ' +
+                `\`${sshCommandLine(facts.alias, ["sudo", "systemctl", "restart", "cloudflared"])}\``,
+            },
+      ];
+    },
+
     logsCommand,
     execCommand,
     cliCommand,
   };
+}
+
+/** The updater's own report on the server (`scripts/deploy.sh` and the TUI's
+ * deploy tab read the same). Read-only. */
+const UPDATE_STATUS_ARGV = ["sudo", "qcr-update", "status", "--json"];
+
+/**
+ * The release the updater's last run left running, from its
+ * `status --json` report: `last_run.version` when that run recreated the
+ * container (`ok`, or `failed-forward`, which is fixed forward rather than
+ * rolled back). null otherwise — a run that was refused or rescued left the
+ * version before it running, and the report does not name that one.
+ */
+export function landedReleaseOf(statusJson: string): string | null {
+  let report: unknown;
+  try {
+    report = JSON.parse(statusJson);
+  } catch {
+    return null;
+  }
+  const last = (report as { last_run?: unknown } | null)?.last_run;
+  if (typeof last !== "object" || last === null) return null;
+  const { version, result } = last as Record<string, unknown>;
+  return result === "ok" || result === "failed-forward" ? releaseVersionOf(version) : null;
 }
 
 // ---- shared -----------------------------------------------------------------
@@ -630,6 +862,57 @@ export function healthPayloadOk(body: string): boolean {
   }
 }
 
+/** Send `drain on` through the root-sealed operator command directory (the
+ * way `qcr drain` does) and wait for the daemon's receipt. A busy board is
+ * not failed here: deploy.sh's own busy refusal says so with its own wording. */
+async function drainBoard(
+  execAsRoot: (argv: readonly string[]) => Promise<ProcessResult>,
+  now: Date,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const name = `${now.toISOString().replace(/[:.]/g, "-")}-onboard-drain.json`;
+  const payload = JSON.stringify({ command: "drain", on: true });
+  const write = await execAsRoot([
+    "sh",
+    "-c",
+    `printf '%s\\n' '${payload}' | ( ${operatorCommandWriteScriptAt(CONTAINER_COMMANDS_DIR, name)} )`,
+  ]);
+  if (write.code !== 0)
+    return {
+      ok: false,
+      reason: (write.stderr || write.stdout).trim().slice(0, 200) || `exit ${write.code}`,
+    };
+  const file = `${CONTAINER_COMMANDS_DIR}/results/${name.replace(/\.json$/, "")}.result.json`;
+  for (let i = 0; i < 15; i += 1) {
+    await new Promise<void>((r) => setTimeout(r, 2_000));
+    const got = await execAsRoot([
+      "sh",
+      "-c",
+      `if [ -f '${file}' ]; then cat '${file}'; else echo pending; fi`,
+    ]);
+    const body = got.stdout.trim();
+    if (got.code !== 0 || body === "" || body === "pending") continue;
+    try {
+      const v = JSON.parse(body) as { ok?: unknown; reason?: unknown; draining?: unknown };
+      if (v.ok !== true)
+        return {
+          ok: false,
+          reason: typeof v.reason === "string" ? v.reason : "the daemon refused",
+        };
+      if (v.draining === true) return { ok: true };
+    } catch {
+      continue;
+    }
+  }
+  return { ok: false, reason: "no receipt from the daemon" };
+}
+
+/** The one acceptance rule for a health answer, both transports: HTTP 200
+ * AND the health payload. */
+export function healthAnswer(status: number, body: string): "ok" | "bad-status" | "not-payload" {
+  if (status !== 200) return "bad-status";
+  return healthPayloadOk(body) ? "ok" : "not-payload";
+}
+
 /** The compose route's health probe: a plain fetch at the published port. */
 async function probeHealthOverHttp(
   adapters: OnboardAdapters,
@@ -640,14 +923,15 @@ async function probeHealthOverHttp(
   try {
     const res = await adapters.fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
-    if (res.status !== 200) {
+    const answer = healthAnswer(res.status, text);
+    if (answer === "bad-status") {
       return {
         name: "health",
         ok: false,
         detail: `${url} answered HTTP ${res.status} — ${fixes.badStatus}`,
       };
     }
-    return healthPayloadOk(text)
+    return answer === "ok"
       ? {
           name: "health",
           ok: true,

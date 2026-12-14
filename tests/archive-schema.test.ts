@@ -1,4 +1,4 @@
-// The schema (docs/archiving.md §8.1, §9.2, §9.4, §9.7): the archive tables
+// The schema: the archive tables
 // and `bot_comments_pr` exist after construction (on a fresh database and on
 // one that predates them), `rounds_pr_round` is declared exactly once, and
 // the heartbeat's round-stats query is an index walk, structurally (the query plan, not a
@@ -72,7 +72,7 @@ describe("the archive tables and indexes exist after construction", () => {
     }
   });
 
-  it("archive_prs takes only the five states §8.1 names", () => {
+  it("archive_prs takes only its five states", () => {
     const store = new StateStore(":memory:");
     try {
       const ins = store.db.prepare(
@@ -154,7 +154,7 @@ describe("rounds_pr_round is declared once (it came with the boot-stall fix)", (
   });
 });
 
-describe("the heartbeat's round stats and the bot-comment count are index walks (§9.7)", () => {
+describe("the heartbeat's round stats and the bot-comment count are index walks", () => {
   it("ROUND_STATS_SQL — the outer GROUP BY and the latest-verdict subquery both use rounds_pr_round", () => {
     const store = new StateStore(":memory:");
     try {

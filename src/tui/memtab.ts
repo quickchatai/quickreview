@@ -74,6 +74,12 @@ export interface MemoryTabState {
   filter?: string | null;
   /** Two-keystroke retire confirmation: the entry key armed by the first x. */
   confirmRetire?: string;
+  /** Lines the mouse wheel has scrolled into the selected entry's text (the
+   * tickets and scan tabs' idiom: the wheel reads, j/k and the arrows
+   * choose). Back to the top whenever the selection moves to another entry. */
+  scroll?: number;
+  /** The furthest `scroll` the last paint could use — written by the frame. */
+  scrollMax?: number;
 }
 
 /** The key an entry is addressed by — the one spelling setup's pin
@@ -115,18 +121,27 @@ export function memoryRefUnread(health: MemoryHealth | undefined, ref: string): 
   const relevant =
     user === "" ? health.namespaces : health.namespaces.filter((h) => h.user === user);
   const gaps = relevant
-    .filter((h) => !h.ok || h.unreadable > 0)
+    .filter((h) => !h.ok || h.unreadable > 0 || (h.unlisted ?? 0) > 0)
     .map((h) => `${h.user}: ${h.reason ?? (h.ok ? "entries unreadable" : "unreachable")}`);
   return gaps.length === 0 ? null : gaps.join(" · ");
 }
 
 /** Narrow the timeline to a tag (null clears): the selection restarts at the
- * top, since the old ordinal may exceed the narrowed list. The one way the
- * filter changes from outside the tab (the companion's filter verbs). */
-export function setTimelineFilter(st: MemoryTabState, tag: string | null): void {
+ * top, since the old ordinal may exceed the narrowed list — bound to the
+ * entry it now highlights, so a reload that reorders the timeline keeps the
+ * next verb on that entry rather than on whatever lands at the top. The one
+ * way the filter changes from outside the tab (the companion's filter
+ * verbs). */
+export function setTimelineFilter(
+  st: MemoryTabState,
+  tag: string | null,
+  entries: MemoryEntry[],
+): void {
   st.filter = tag;
   st.sel = 0;
-  st.selKey = undefined;
+  const top = memoryOrder(entries, tag)[0];
+  st.selKey = top ? entryKey(top) : undefined;
+  st.scroll = 0;
 }
 
 /** The timeline ordering — render and every verb share it, so x/p/e can
@@ -301,11 +316,13 @@ export function renderMemoryTab(
       `memory${selected ? ` · ${selected.day}` : ""}`,
       // The banner lives in the list, but the title bar must carry it too:
       // the tab is often read at a glance from another pane.
-      ...(store.memError
-        ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
-        : store.memWarn
-          ? [`${WARN}⚠ memory degraded${RESET}`]
-          : []),
+      ...(store.memOff !== undefined
+        ? [`${MUTED}○ memory off${RESET}`]
+        : store.memError
+          ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
+          : store.memWarn
+            ? [`${WARN}⚠ memory degraded${RESET}`]
+            : []),
     ]),
   );
   const live = memoryKeys(store, st);
@@ -315,8 +332,22 @@ export function renderMemoryTab(
   const left: string[] = [];
   const leftActions: Array<MemAction | undefined> = [];
   const filterOn = st.filter != null && st.filter !== "";
+  // Part of memory answered and part did not: every count is of what was
+  // read (`+?`), and no empty line may claim the store — or the filter —
+  // holds nothing (the feedback tab's spelling).
+  const partial = store.memLoaded && !store.memError && store.memWarn !== undefined;
+  const unread = partial ? "+?" : "";
   if (!store.memLoaded) left.push(emptyLine({ kind: "unread", how: "reading the store" }));
-  else if (store.memError) {
+  else if (store.memOff !== undefined) {
+    // Off is the route's answer, not a failure: memory is off on this host,
+    // and it says why. Nothing was read, so nothing below may count.
+    left.push(`${MUTED}${STRONG}○ MEMORY OFF${RESET}`);
+    left.push("");
+    for (const l of wrap(sanitizeText(store.memOff), leftW - 3)) left.push(`${MUTED}${l}${RESET}`);
+    left.push("");
+    left.push(`${MUTED}nothing below is memory — memory is off on this host.${RESET}`);
+    left.push(`${MUTED}r asks the route again once it can run.${RESET}`);
+  } else if (store.memError) {
     // The point of this branch: a store we cannot reach must not render as a
     // store with nothing in it. Banner, reason, and the retry key — never a
     // bare "none yet".
@@ -338,7 +369,7 @@ export function renderMemoryTab(
         ? ` ${WARN}☆ ${proposals} proposed pin${proposals === 1 ? "" : "s"}${RESET}`
         : "";
     left.push(
-      `${sectionTitle(`MEMORY (${ordered.length})`)}${budgetNote}${proposalNote}${fl !== "" ? ` ${fl}` : ""}`,
+      `${sectionTitle(`MEMORY (${ordered.length}${unread})`)}${budgetNote}${proposalNote}${fl !== "" ? ` ${fl}` : ""}`,
     );
     leftActions.push(undefined);
     if (store.pinProposalsError) {
@@ -353,9 +384,11 @@ export function renderMemoryTab(
     }
     if (ordered.length === 0) {
       left.push(
-        filterOn
-          ? emptyLine({ kind: "filtered", what: `F clears #${st.filter}` })
-          : emptyLine({ kind: "none", what: "memory holds no entries" }),
+        partial
+          ? emptyLine({ kind: "unreadable", why: "part of memory did not answer — r retries" })
+          : filterOn
+            ? emptyLine({ kind: "filtered", what: `F clears #${st.filter}` })
+            : emptyLine({ kind: "none", what: "memory holds no entries" }),
       );
       leftActions.push(undefined);
     } else {
@@ -409,31 +442,57 @@ export function renderMemoryTab(
         row([{ text: `${WARN}${l}${RESET}` }]);
     }
     // Leave room for the defect flags and the store rows below; a long entry
-    // must not bury the panel that says whether memory is reachable.
+    // must not bury the panel that says whether memory is reachable. The
+    // rest is not lost: the wheel scrolls the entry in place (read-only).
     const detailCap = Math.max(5, bodyRows - 14);
     const wrapped = wrap(sanitizeText(selected.text), rightW - 3);
-    for (const l of wrapped.slice(0, detailCap)) row([{ text: l }]);
-    if (wrapped.length > detailCap)
-      row([{ text: `… ${wrapped.length - detailCap} more lines`, dim: true }]);
+    st.scrollMax = Math.max(0, wrapped.length - detailCap);
+    st.scroll = Math.max(0, Math.min(st.scroll ?? 0, st.scrollMax));
+    const from = st.scroll;
+    for (const l of wrapped.slice(from, from + detailCap)) row([{ text: l }]);
+    if (from + detailCap < wrapped.length)
+      row([
+        {
+          text: `… ${wrapped.length - from - detailCap} more lines — the wheel scrolls`,
+          dim: true,
+        },
+      ]);
     row([{ text: "" }]);
+  } else {
+    st.scrollMax = 0;
+    st.scroll = 0;
   }
-  const defects = store.memLoaded && !store.memError ? defectEntries(store.entries) : undefined;
+  const defects =
+    store.memLoaded && !store.memError && store.memOff === undefined
+      ? defectEntries(store.entries)
+      : undefined;
   row([
     {
-      text: `${sectionTitle(`DEFECT FLAGS ${defects === undefined ? "(—)" : `(${defects.length})`}`)}${store.filedTotal > 0 ? ` ${MUTED}${store.filedTotal} auto-filed${RESET}` : ""}`,
+      text: `${sectionTitle(`DEFECT FLAGS ${defects === undefined ? "(—)" : `(${defects.length}${unread})`}`)}${store.filedTotal > 0 ? ` ${MUTED}${store.filedTotal} auto-filed${RESET}` : ""}`,
     },
   ]);
   if (defects === undefined)
     row([{ text: emptyLine({ kind: "unread", how: "the store has not answered" }) }]);
   else if (defects.length === 0)
     row([
-      { text: emptyLine({ kind: "none", what: "#bug entries are auto-filed to the tracker" }) },
+      {
+        text: partial
+          ? emptyLine({ kind: "unreadable", why: "part of memory did not answer — r retries" })
+          : emptyLine({ kind: "none", what: "#bug entries are auto-filed to the tracker" }),
+      },
     ]);
   for (const d of (defects ?? []).slice(0, 5)) {
     const i = ordered.findIndex((e) => entryKey(e) === entryKey(d));
     row([
       {
-        text: truncate(`⚑ ${d.ts.slice(5, 10)} ${d.links[0] ?? d.text.slice(0, 30)}`, rightW - 2),
+        // One display row: the entry text is multiline free text.
+        text: truncate(
+          sanitizeText(`⚑ ${d.ts.slice(5, 10)} ${d.links[0] ?? d.text.slice(0, 30)}`).replace(
+            /\s+/g,
+            " ",
+          ),
+          rightW - 2,
+        ),
         action: i >= 0 ? { t: "mem", i } : undefined,
       },
     ]);
@@ -457,8 +516,11 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
   const ordered = (): MemoryEntry[] => memoryOrder(store.entries, st.filter);
   const select = (i: number): void => {
     const list = ordered();
+    const was = st.selKey;
     st.sel = Math.max(0, Math.min(i, Math.max(0, list.length - 1)));
     st.selKey = list[st.sel] ? entryKey(list[st.sel]!) : undefined;
+    // Another entry is read from its top; the same one keeps its place.
+    if (st.selKey !== was) st.scroll = 0;
   };
   // Re-bind the selection to the same entry, not the same ordinal — a
   // refresh that reorders the timeline must not silently redirect the next
@@ -475,6 +537,12 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
 
   app.hooks.tabs.memory = {
     keys: () => memoryKeys(store, st),
+    // The companion took the keyboard: a pending retire is "any other key".
+    blur: (theApp) => {
+      if (st.confirmRetire === undefined) return;
+      st.confirmRetire = undefined;
+      theApp.repaint();
+    },
     screen: (theApp, cols, rows) => {
       store.ensureMemory();
       const frame = renderMemoryTab(store, st, theApp.view.dryRun, cols, rows);
@@ -498,8 +566,7 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
           theApp.repaint();
           return true;
         case "url":
-          theApp.hooks.openUrl?.(action.url);
-          theApp.notice(`opened ${action.url}`);
+          theApp.openInBrowser(action.url);
           return true;
       }
     },
@@ -509,10 +576,16 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
       if (!(key.kind === "char" && key.ch === "x")) st.confirmRetire = undefined;
       switch (key.kind) {
         case "down":
-        case "up":
-          select(st.sel + (key.kind === "down" ? 1 : -1));
+        case "up": {
+          const delta = key.kind === "down" ? 1 : -1;
+          // The wheel reads the selected entry (scrolls it, read-only); j/k
+          // and the arrows choose another one.
+          if (key.wheel)
+            st.scroll = Math.max(0, Math.min((st.scroll ?? 0) + delta * 3, st.scrollMax ?? 0));
+          else select(st.sel + delta);
           theApp.repaint();
           return true;
+        }
         case "older":
         case "newer": {
           const to = dayJump(list, st.sel, key.kind === "older" ? 1 : -1);
@@ -557,8 +630,7 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
                 theApp.repaint();
                 return true;
               }
-              theApp.hooks.openUrl?.(fwd.studioUrl);
-              theApp.notice(`opened ${fwd.studioUrl}`);
+              theApp.openInBrowser(fwd.studioUrl);
               return true;
             }
             case "n":

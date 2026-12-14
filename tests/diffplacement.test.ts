@@ -117,6 +117,46 @@ describe("foldIntoBody", () => {
     expect(out.length).toBeLessThanOrEqual(1200);
     expect(out).toMatch(/_3 more comment\(s\) did not fit in the review body\._$/);
   });
+
+  // A body near the cap had the section's heading, note and count added
+  // whatever their length, so a body that could be posted as it was came out
+  // past the cap.
+  // MUTATION: drop the check before the loop that the section and its count
+  // fit — this fails (the result outgrows the cap).
+  it("never takes a body past the cap: the count alone, or the body as it was", () => {
+    const one = [c("a.ts", 1, { body: "x".repeat(50) })];
+    const why = "w".repeat(150);
+    for (const len of [700, 900, 980, 1000, 1100]) {
+      const text = "t".repeat(len);
+      const out = foldIntoBody(text, one, why, 1000);
+      expect(out.length, `body of ${len}`).toBeLessThanOrEqual(Math.max(1000, len));
+      expect(out.startsWith(text), `body of ${len}`).toBe(true);
+    }
+    // Room for the count but not the section: the author is told how many.
+    expect(foldIntoBody("t".repeat(900), one, why, 1000)).toBe(
+      `${"t".repeat(900)}\n\n_1 inline comment(s) did not fit in the review body._`,
+    );
+    // No room even for that: the body as it was.
+    expect(foldIntoBody("t".repeat(980), one, why, 1000)).toBe("t".repeat(980));
+    expect(foldIntoBody("t".repeat(1100), one, why, 1000)).toBe("t".repeat(1100));
+  });
+
+  // The count said what was left out even after the last comment, so a last
+  // comment that fit by itself was dropped for a count it never needed.
+  // MUTATION: require room for the count after the last comment too — this fails.
+  it("keeps the last comment whenever it fits, with no count after it", () => {
+    const two = [c("a.ts", 1, { body: "a".repeat(100) }), c("b.ts", 2, { body: "b".repeat(100) })];
+    const whole = foldIntoBody("body", two, "why", 100_000);
+    const exact = foldIntoBody("body", two, "why", whole.length);
+    expect(exact).toBe(whole);
+    expect(exact).not.toContain("did not fit");
+    // One character short: the last comment goes, and the count says so.
+    const short = foldIntoBody("body", two, "why", whole.length - 1);
+    expect(short.length).toBeLessThanOrEqual(whole.length - 1);
+    expect(short).toContain("a".repeat(100));
+    expect(short).not.toContain("b".repeat(100));
+    expect(short).toMatch(/_1 more comment\(s\) did not fit in the review body\._$/);
+  });
 });
 
 describe("foldPayload / bodyOnlyPayload", () => {

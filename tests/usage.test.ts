@@ -4,6 +4,7 @@
 // unknown) is tests/transcriptindex.test.ts.
 import { describe, expect, it } from "vitest";
 import { TranscriptIndex, type TranscriptMeasureOpts } from "../src/transcriptindex.js";
+import { isUnpricedUsage } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { auditExecViolations, type RoundUsage } from "../src/usage.js";
 import { MemoryTranscriptFs } from "./helpers/memory-transcript-fs.js";
 
@@ -130,7 +131,7 @@ describe("measureRoundUsage — through the transcript index", () => {
         },
       });
     const fs = fakeFs({
-      "/s/pr-7/a.jsonl": [rich(START), rich(END), msg(END, 10, 1)].join("\n"), // last line: no cost object
+      "/s/pr-7/a.jsonl": [rich(START), rich(END)].join("\n"),
     });
     const usage = await measureRoundUsage({
       sessionDir: "/s/pr-7",
@@ -138,10 +139,67 @@ describe("measureRoundUsage — through the transcript index", () => {
       finishedAt: END,
       fs,
     });
-    expect(usage.tokens_in).toBe(210);
-    expect(usage.tokens_out).toBe(101); // (20+30)*2 + 1 — reasoning counts as output
+    expect(usage.tokens_in).toBe(200);
+    expect(usage.tokens_out).toBe(100); // (20+30)*2 — reasoning counts as output
     expect(usage.tokens_cache_read).toBe(10_000);
-    expect(usage.cost_usd).toBeCloseTo(0.066, 9); // only records that carry cost
+    expect(usage.cost_usd).toBeCloseTo(0.066, 9);
+    expect(usage.uncosted_calls).toBeUndefined();
+  });
+
+  // A call that used tokens and recorded no price is spend nobody can read:
+  // the window's cost is unknown, never the subtotal of the calls that did.
+  // MUTATION: drop the `uncosted_calls` branch from addLineUsage (sum the
+  // costed records as before) — cost_usd is 0.033 here and this fails.
+  it.each<[string, Record<string, unknown>, number]>([
+    ["no cost object", { input: 10, output: 1 }, 10],
+    ["a cost that is not a finite number", { input: 10, output: 1, cost: { total: "0.5" } }, 10],
+    ["a cost that is not an object", { input: 10, output: 1, cost: 0.5 }, 10],
+    ["tokens pi reports only as cacheWrite", { cacheWrite: 700 }, 0],
+  ])(
+    "a call with tokens and %s makes the window's cost unknown, never a partial sum",
+    async (_what, usageOf, tokensIn) => {
+      const costed = JSON.stringify({
+        type: "message",
+        timestamp: START,
+        message: { role: "assistant", usage: { input: 100, output: 20, cost: { total: 0.033 } } },
+      });
+      const uncosted = JSON.stringify({
+        type: "message",
+        timestamp: END,
+        message: { role: "assistant", usage: usageOf },
+      });
+      for (const lines of [
+        [costed, uncosted],
+        [uncosted, costed],
+      ]) {
+        const usage = await measureRoundUsage({
+          sessionDir: "/s/pr-7",
+          startedAt: START,
+          finishedAt: END,
+          fs: fakeFs({ "/s/pr-7/a.jsonl": lines.join("\n") }),
+        });
+        expect(usage.cost_usd).toBeNull();
+        expect(usage.uncosted_calls).toBe(1);
+        expect(usage.unpriced_calls).toBeUndefined();
+        expect(usage.tokens_in).toBe(100 + tokensIn);
+      }
+    },
+  );
+
+  it("a record with no tokens and no cost hides nothing", async () => {
+    const costed = JSON.stringify({
+      type: "message",
+      timestamp: START,
+      message: { role: "assistant", usage: { input: 100, output: 20, cost: { total: 0.033 } } },
+    });
+    const usage = await measureRoundUsage({
+      sessionDir: "/s/pr-7",
+      startedAt: START,
+      finishedAt: END,
+      fs: fakeFs({ "/s/pr-7/a.jsonl": [costed, msg(END, 0, 0)].join("\n") }),
+    });
+    expect(usage.cost_usd).toBeCloseTo(0.033, 10);
+    expect(usage.uncosted_calls).toBeUndefined();
   });
 
   it("leaves cost_usd null when no record carries a cost object", async () => {
@@ -360,6 +418,59 @@ describe("a call pi stamped at zero for its tokens is unpriced, never free", () 
     const usage = await measure([costed(START, 100, 10, 0.4), lensResult(END, 0.2)]);
     expect(usage.cost_usd).toBeCloseTo(0.6, 10);
     expect(usage.unpriced_calls).toBeUndefined();
+  });
+
+  // The worker counts a call as unpriced by every token field pi reports
+  // (`isUnpricedUsage`, packages/pi-plugin/src/pricing.ts). The transcript is
+  // the fallback for a round the worker reported nothing for, and reads the
+  // same rule, or such a round's price is the $0 pi stamped on it.
+  // MUTATION: judge "used tokens" by input/output/cacheRead alone again in
+  // usage.ts — cost_usd is 0.4 here and this fails.
+  it.each<[string, Record<string, number>]>([
+    ["cacheWrite", { cacheWrite: 1200 }],
+    ["totalTokens", { totalTokens: 1200 }],
+  ])(
+    "a zero-cost call whose tokens pi reports only as %s is unpriced, as the worker reads it",
+    async (_field, tokens) => {
+      const zero = { ...tokens, cost: { total: 0 } };
+      expect(isUnpricedUsage(zero)).toBe(true);
+      const usage = await measure([
+        costed(START, 100, 10, 0.4),
+        JSON.stringify({
+          type: "message",
+          timestamp: END,
+          message: { role: "assistant", usage: zero },
+        }),
+      ]);
+      expect(usage.cost_usd).toBeNull();
+      expect(usage.unpriced_calls).toBe(1);
+    },
+  );
+
+  it("a lens child whose only tokens are a cache write at cost 0 is unpriced too", async () => {
+    const usage = await measure([
+      costed(START, 100, 10, 0.4),
+      JSON.stringify({
+        type: "message",
+        timestamp: END,
+        message: {
+          role: "toolResult",
+          toolName: "subagent",
+          content: [],
+          details: {
+            results: [
+              {
+                agent: "pass-x",
+                model: "some-provider/some-model",
+                usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 900, cost: 0 },
+              },
+            ],
+          },
+        },
+      }),
+    ]);
+    expect(usage.cost_usd).toBeNull();
+    expect(usage.unpriced_calls).toBe(1);
   });
 });
 

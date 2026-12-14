@@ -12,6 +12,13 @@
 // The daemon answers within OPERATOR_WAIT_MS (a tick or a restore still
 // running then says `done: false` and goes on), so the client waits that
 // long plus the usual message timeout.
+//
+// Three kinds of "not ok", told apart because the operator acts on which: a
+// REFUSAL (the daemon, or the write script, turned the command down before
+// anything ran), a FAILURE (the daemon ran it and it stopped part-way — its
+// receipt says what it did), and an UNKNOWN outcome (no receipt was read: a
+// write whose transport failed may still have published the file, and a
+// published file the daemon has not answered may still be served).
 import { randomUUID } from "node:crypto";
 import { validateCommand, type Command } from "../commands.js";
 import type { TuiConfig } from "../config.js";
@@ -25,7 +32,15 @@ import {
   storePhrase,
 } from "../archive/status.js";
 import type { SshRunner } from "./remote.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  outcomeUnknownLine,
+  pollCommandReceipt,
+  resultReason,
+  stampedCommandFileName,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** The archive verbs' payloads, read from the daemon's own `Command`. */
@@ -34,6 +49,9 @@ export type ArchiveOpCommand = Extract<Command, { command: "archive-run" | "arch
 export interface ArchiveOpOutcome {
   ok: boolean;
   reason?: string;
+  /** No receipt was read, so whether the daemon ran the command is not
+   * known — never a refusal. */
+  unknown?: true;
   /** Who the daemon decided the writer was. `session` means the operator
    * directory was NOT sealed and the command was refused. */
   issuer?: "operator" | "session";
@@ -50,8 +68,7 @@ export function archiveOpPayload(cmd: ArchiveOpCommand): string {
 }
 
 export function archiveOpFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-archive-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-archive", clientId, seq);
 }
 
 /** How long the client waits for the daemon's answer. */
@@ -83,29 +100,20 @@ export class ArchiveOpSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: payload,
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${resultReason(write.stderr, `exit ${write.code}`)})`,
-      };
-    const deadline = this.now().getTime() + archiveOpTimeoutMs(this.cfg);
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON is not yet a receipt: anything but an object is unreadable.
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        return { ok: false, reason: "unreadable daemon result" };
-      const v = parsed as Record<string, unknown>;
+    // A transport failure (ssh exit 255, a timeout or spawn error: no exit
+    // code) can land after the remote rename published the file, so it is not
+    // proof of non-delivery: the receipt is still read. The write script's
+    // own refusal (any other exit code) is definite — nothing was published
+    // (commandWriteFailure, shared by every command sender).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+      archiveOpTimeoutMs(this.cfg),
+    );
+    if (polled.receipt) {
+      const v = polled.receipt;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)
@@ -117,9 +125,14 @@ export class ArchiveOpSender {
         };
       return { ok: true, ...(issuer ? { issuer } : {}), result: v };
     }
+    if (polled.unreadable) return { ok: false, reason: "unreadable daemon result" };
     return {
       ok: false,
-      reason: "no result before timeout (daemon down, or the operator channel busy?)",
+      unknown: true,
+      reason: noReceiptReason(
+        failed,
+        "no result before timeout (daemon down, or the operator channel busy?)",
+      ),
     };
   }
 }
@@ -135,12 +148,54 @@ const safe = (v: unknown, fallback: string): string => resultReason(v, fallback)
  * sessions can write, so no control byte reaches the terminal. */
 const clean = (line: string): string => line.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
 
+/** The daemon's figures under a tick's headline: backlog, db, files, stores
+ * — or one line saying they could not be read whole (never a guess). */
+function runFigureLines(r: Record<string, unknown>): string[] {
+  const figures = readArchiveRunFigures(r);
+  if (!figures)
+    return ["  the daemon's figures could not be read whole — see `qcr archive status`"];
+  const lines: string[] = [];
+  const view = { ...figures, plan_at: null };
+  lines.push(`  ${backlogPhrase(view)}`);
+  const db = dbPhrase(view);
+  if (db) lines.push(`  ${db}`);
+  const files = filesPhrase(view);
+  if (files) lines.push(`  ${files}`);
+  for (const [label, st] of storeEntries(figures.stores)) {
+    const line = storePhrase(label, st);
+    if (line) lines.push(`  ${line}`);
+  }
+  return lines;
+}
+
 /** What `qcr archive run|restore` prints for the daemon's answer. */
 export function renderArchiveOp(cmd: ArchiveOpCommand, out: ArchiveOpOutcome): string[] {
   const lines: string[] = [];
   const r = out.result ?? {};
   if (!out.ok) {
-    lines.push(`✖ refused: ${out.reason ?? "no reason given"}`);
+    const reason = out.reason ?? "no reason given";
+    if (out.unknown) {
+      lines.push(`? ${outcomeUnknownLine(reason)}`);
+      lines.push(
+        "  the command may have run, or may still — see `qcr archive status` before sending it again",
+      );
+      return lines.map(clean);
+    }
+    // `done: true` on a failed receipt: the daemon RAN the verb and it
+    // stopped part-way, so what it already did is real and is said.
+    if (r["done"] === true) {
+      if (cmd.command === "archive-restore") {
+        lines.push(`✖ pr-${cmd.pr} restore FAILED after it started: ${reason}`);
+        lines.push(
+          `  ${num(r["restored"]) ?? "?"} file(s) put back before it stopped, ${num(r["present"]) ?? "?"} already present — see \`qcr archive status\``,
+        );
+      } else {
+        lines.push(`✖ tick FAILED (mode ${safe(r["mode"], "?")}): ${reason}`);
+        lines.push(...runFigureLines(r));
+      }
+      return lines.map(clean);
+    }
+    lines.push(`✖ refused: ${reason}`);
     if (out.issuer === "session")
       lines.push(
         "  the daemon found commands/operator/ UNSEALED (writable by its own uid), so it served the file as a session's — check the directory is root-owned 0755 in the container",
@@ -159,21 +214,7 @@ export function renderArchiveOp(cmd: ArchiveOpCommand, out: ArchiveOpOutcome): s
       `✓ tick ran (mode ${safe(r["mode"], "?")}) — ${state === "held" ? `HELD (${safe(held, "reason unknown")})${until ? ` until ${safe(until, "?")}` : ""}` : state}` +
         `${r["planned"] === true ? "; plan recomputed" : ""}`,
     );
-    const figures = readArchiveRunFigures(r);
-    if (!figures) {
-      lines.push("  the daemon's figures could not be read whole — see `qcr archive status`");
-      return lines.map(clean);
-    }
-    const view = { ...figures, plan_at: null };
-    lines.push(`  ${backlogPhrase(view)}`);
-    const db = dbPhrase(view);
-    if (db) lines.push(`  ${db}`);
-    const files = filesPhrase(view);
-    if (files) lines.push(`  ${files}`);
-    for (const [label, st] of storeEntries(figures.stores)) {
-      const line = storePhrase(label, st);
-      if (line) lines.push(`  ${line}`);
-    }
+    lines.push(...runFigureLines(r));
     return lines.map(clean);
   }
   const outcome = str(r["outcome"]);

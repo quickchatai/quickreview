@@ -178,7 +178,7 @@ companion column's left border, which resizes it.
 
 `src/tui/remote.ts` is the single place that reaches the daemon. Command
 construction is pure (`statusArgv`, `whyArgv`, `progressArgv`, `eventsArgv`,
-`todayArgv`, `metricsArgv`, `captureArgv`, `sendKeysArgv`), and execution goes
+`metricsArgv`, `captureArgv`, `sendKeysArgv`), and execution goes
 through one injectable `SshRunner`, so tests assert exact argv and never
 spawn.
 
@@ -231,15 +231,17 @@ the first frame.
 Everything else the TUI does against the deployment host is a read. Exactly
 two paths write, both user-initiated:
 
-**1. Quick message (`m`) — `src/tui/msg.ts`.** Writes
-`inject/<session>/<iso-ts>-tui-NNNN.md` inside the container with an atomic
-tmp+rename, matching the daemon's own writes, and then polls for the inject
-bridge's `.done/<name>` archive as the delivery confirmation. The message
-rides stdin, so nothing from the text ever reaches a shell command line.
-`isValidSessionName` is a closed set — `overseer`, `main`, `pr-<digits>` — and
-it is the only thing a remote path is ever built from. Delivery is never
-silent: pending → `✓ delivered` / `✖ undelivered` on the notice line, with
-`[tui] msg_timeout_s` as the bound.
+**1. Quick message (`m`) — `src/tui/msg.ts`.** A message to a PR's session
+goes down the operator control route (`src/tui/livecontrol.ts`): one
+`message` command, validated by the daemon like every other operator command,
+whose answer — handled, queued or refused — is the delivery state. A PR whose
+pane is a pi terminal (a debug round, a takeover) gets none, and the operator
+is told to focus it. `isValidSessionName` admits `pr-<digits>` alone: no other
+session reads a message (the overseer is retired, and `main` is the daemon
+container's empty shell), so one addressed elsewhere is refused as
+undelivered and nothing is written. Delivery is never silent: pending →
+`✓ delivered` / `⧗ queued` / `? unconfirmed` / `✖ undelivered` on the notice
+line, with `[tui] msg_timeout_s` as the bound.
 
 **2. Unwedge (`u`) — `src/tui/unwedge.ts`.** Writes ONE validated command file
 into the daemon's existing `commands/` tree and reads back the result the
@@ -310,7 +312,8 @@ Derived actions and published facts:
   direction does not match the observed state
   ([`tui-actions-wiring.md`](../tui-actions-wiring.md)).
 - Every companion-facing field the TUI could not read is `null` in
-  `view.json` — `dry_run`, `total`, `by_state`, `memory` and `daemon` are all
+  `view.json` — `dry_run`, `total`, `by_state`, `running_rounds`,
+  `max_concurrent_rounds`, the spend sums, `memory` and `daemon` are all
   `T | null` (`TuiView` in `src/tui/feed.ts`) — and `extensions/tui-view.ts` renders an
   explicit unknown rather than dropping the line, because a dropped line reads
   as "nothing to report".
@@ -409,11 +412,17 @@ pure argv construction, one injectable `DockerRunner`, and no kill path except
 an explicit `qcr companion down`.
 
 **Lifecycle.** `qcr tui` start → adopt a running container, else `docker
-start`, else `docker run`. Quit → `docker stop`; the conversation, the OAuth
-tokens and the pi home live on the `pihome` named volume, so the next start is
-a resume. A TUI crash leaves the container running and the next start adopts
-it. A second concurrent TUI attaches to the same container — `ensureUp()` and
-`spawnPi()` are both idempotent. `src/cli.ts` `cmdCompanion` exposes
+start`, else `docker run`. Quit → `docker stop` once no other TUI on this host
+holds a client lease (`joinClients`/`leaveClients`, one file per process under
+the operator state home), so the first of two TUIs to quit leaves the
+companion to the other; `qcr companion down` stops it regardless. The
+conversation, the OAuth tokens and the pi home live on the `pihome` named
+volume, and pi is started with `--continue`, so the next start is a resume —
+except while the rollover's day-open is still waiting in the inject dir, which
+starts the day's fresh conversation. A TUI crash leaves the container running
+and the next start adopts it. A second concurrent TUI attaches to the same
+container — `ensureUp()` and `spawnPi()` are both idempotent, and a cold start
+that loses the container name to another start adopts the winner. `src/cli.ts` `cmdCompanion` exposes
 `up|down|status|rebuild|plan`; `rebuild` exists because the image is otherwise
 built only when missing, so a Dockerfile, entrypoint, extension or prompt change
 would never reach a machine that already has one (the companion runs the
@@ -428,7 +437,8 @@ container, which has no `docker.sock`, mounts that volume and runs
 `tmux -S <socket>` (`src/tui/tmuxsocket.ts`, a `DockerRunner` that turns the
 same `exec` argv into local tmux calls). The host wrapper runs the container
 from the argv `qcr companion plan` prints (`src/tui/companionplan.ts`, the same
-`runArgv()` plus a plan hash as a label, so a drifted container is recreated),
+`runArgv()` over the install's own `[companion]`, plus a plan hash as a label,
+so a drifted container is recreated; `off` for a disabled companion),
 and `ensureUp()` in that mode only waits for the server; `gracefulStop()` does
 nothing, because the wrapper stops what it started. [`host-wrapper.md`](../host-wrapper.md)
 has the whole picture. `tests/tui-tmux-socket.test.ts` pins the lifecycle, the
@@ -449,6 +459,25 @@ host side of each is configured under `[companion]`:
 | `/evidence` | finished-round artefacts the TUI copied down | ro |
 | `/feed` | TUI → companion ambient state | rw |
 | `/alerts` | companion → TUI files | rw |
+
+**The daemon's dirs under `/workspace` are hidden.** A daemon run from a
+checkout keeps its state (`state.db`), the sessions' pi home (the reviewer's
+model login), its wake drop-boxes, verdicts, worktrees, command channel,
+archive, digests and the base clone under that checkout (`daemonDirNames`, from
+the names `src/homes.ts` places them by), and `/workspace` is that checkout by
+default. Each of them that is a directory there gets an empty tmpfs over it
+(`daemonCovers`; docker makes it root's, 0755, so the companion can neither read
+what is beneath nor write in it), and the companion's own channels inside one
+are bound back read-write (`companionChannels`): its inject dir
+`/workspace/inject/<session>` and the rubric proposal store
+`/workspace/state/rubric`. Absent dirs and links are not covered: docker would
+make a missing mount point on the host, root-owned, and mounts a tmpfs at a
+link's target rather than over the link, so a package install's `<root>/<name>`
+links stay in view. A dir that appears after the container was made is mount
+drift, and the next start recreates the container with its cover.
+`tests/fences-daemon-home.test.ts` fails if a checkout-run daemon's pi home or
+`state.db` shows through any companion mount. The host wrapper's companion
+needs none: its `/workspace` is a dir of its own under the operator state home.
 
 There is **no ssh mount and no agent socket**. Bind mounts freeze at container
 creation, so a mount-set change only reaches a container that is recreated:
@@ -550,13 +579,20 @@ and the executed trace lands on the notice line. Idempotency comes from
 a crash mid-execute cannot re-run it (a double-send or a double-arm is worse
 than a lost request, which the companion notices from the missing result and
 re-requests). Results are written as `<name>.result.json`; a malformed or
-unknown request produces a refused result, never a crash.
+unknown request produces a refused result, never a crash. A request that does
+not parse yet and changed in the last few seconds is left for the next sweep,
+since its writer may still be writing it. The sweep follows no link the
+companion could plant in the queue: a queue or `.done/` that is a symlink is
+not swept, a request that is not a regular file is refused unread, and a
+result is written to a fresh temp file and renamed over its name.
 
-**TUI → companion: `/evidence`** (`src/tui/evidence.ts`). The companion cannot
-reach the deployment host, so the TUI — which already holds that access —
-copies each finished round's artefacts down to a local store the companion
-reads read-only. Nothing is granted to it by this: no ssh, no credential, no
-network reach. Copying happens on completion rather than on demand, because a
+**TUI → companion: `/evidence`** (`src/tui/evidence.ts`). The TUI, which
+already reads the deployment host on every poll, copies each finished round's
+artefacts down to a local store the companion reads read-only, so reading a
+round never needs the companion's own VM access. That access exists: the
+companion reaches the VM over the host's ssh agent, mounted read-only (`SSH`
+in `src/tui/companion.ts`). This channel grants it nothing more: no ssh, no
+credential, no network reach. Copying happens on completion rather than on demand, because a
 round that has finished is a round whose evidence is complete.
 
 The sweep that finds those rounds asks the daemon `qcr why <n> --json` only
@@ -590,7 +626,21 @@ snapshot, and the alert knobs in force. The day-open text is delivered as an
 **inject file**, not a CLI flag: the inject bridge drains its directory on
 `session_start` before it starts watching, so writing the file before spawning
 pi is race-free. `SessionFileLookup` and `ConversationRead` keep "there is no
-previous conversation" and "we could not read it" as separate answers.
+previous conversation" and "we could not read it" as separate answers. The
+summary keeps three more facts:
+
+- A user-role turn that carries the inject bridge's marker
+  (`injectMarker`, `src/session-bridge.ts`) is labelled automated. That
+  covers the day-open, alerts and the TUI's asks, so none of them is
+  attributed to the owner.
+- A conversation longer than the bounded read is summarised as partial,
+  never as the whole day.
+- The board is the newer of the TUI's own polled snapshot and the feed's
+  copy. A snapshot from another ops day is labelled stale. The date is
+  named in the configured `[ops] timezone`.
+
+The re-read, the kill and the record run under `rollover.json.lock`, so two
+starts on the same morning never kill each other's fresh conversation.
 
 ## What the companion may and may not do
 

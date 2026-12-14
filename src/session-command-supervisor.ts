@@ -1,9 +1,10 @@
 // Bounded daemon→Pi stage supervision.
 //
 // This is a reconciler over the ONE durable session-command slot, not another
-// scheduler. Delivery remains inject-bridge-owned; round recovery remains the
-// VerdictWatcher's existing self-requeue path. The supervisor only classifies
-// finite start/finish obligations from durable command state + JSONL receipts.
+// scheduler. Delivery remains worker-owned (the worker's ack is the delivery
+// receipt); round recovery remains the VerdictWatcher's existing self-requeue
+// path. The supervisor only classifies finite start/finish obligations from
+// durable command state + the wake receipt hooks.
 import {
   discoveryRowsOf,
   roundStageAllowanceMin,
@@ -173,14 +174,20 @@ export class SessionCommandSupervisor {
     );
   }
 
+  /** Kill the command's session, then confirm the row is still the same owner's.
+   * False: the kill failed or ownership moved, so the caller must not release. */
+  private async killAndRevalidate(command: SessionCommandRow, what: string): Promise<boolean> {
+    if (!this.deps.hooks.killSession)
+      throw new Error(`cannot ${what} ${command.id}: kill hook unavailable`);
+    if ((await this.deps.hooks.killSession(command.pr, command)) === false) return false;
+    return sameSessionCommandOwner(this.deps.store.getSessionCommand(command.id), command);
+  }
+
   private async finishTerminalRoundCommand(command: SessionCommandRow): Promise<void> {
     // The merits lifecycle already won, but Pi never durably settled. Stop the
     // stale parent before releasing the unique slot; a failed kill leaves the
     // running row due and supervisor health red.
-    if (!this.deps.hooks.killSession)
-      throw new Error(`cannot release terminal-round command ${command.id}: kill hook unavailable`);
-    if ((await this.deps.hooks.killSession(command.pr, command)) === false) return;
-    if (!sameSessionCommandOwner(this.deps.store.getSessionCommand(command.id), command)) return;
+    if (!(await this.killAndRevalidate(command, "release terminal-round command"))) return;
     const released =
       command.started_at === null
         ? this.deps.store.failActiveSessionCommand(
@@ -253,14 +260,15 @@ export class SessionCommandSupervisor {
         // A round its verdict file ended is the session's own finished work:
         // the file is its last action, and its run settles moments later.
         // That tail is left alone for the finalize grace — killing it would
-        // cost a healthy conversation — unless the run already settled (the
-        // bridge died before its ack) or the round was settled from its
-        // receipt because no verdict came.
+        // cost a healthy conversation — unless the round was settled from its
+        // receipt because no verdict came. The model's turn settling does not
+        // end the tail: the worker compacts after it and its exit is the
+        // command's completion, so a settled snapshot alone is no reason to
+        // fence it; the grace bounds a worker that never finishes.
         if (
           command.status === "running" &&
           (round.status === "done" ||
             (round.status === "cancelled" && round.cancel_cause === "no_new_evidence")) &&
-          !settled &&
           this.inVerdictTail(round)
         )
           return;
@@ -839,12 +847,7 @@ export class SessionCommandSupervisor {
       // Pi settled but the bridge did not durably ack. Its callback returned
       // with an in-memory barrier still armed, so merely repairing SQLite
       // would strand the successor file. Restart that stale bridge first.
-      if (!this.deps.hooks.killSession)
-        throw new Error(
-          `cannot recover unacked settled command ${command.id}: kill hook unavailable`,
-        );
-      if ((await this.deps.hooks.killSession(command.pr, command)) === false) return;
-      if (!sameSessionCommandOwner(this.deps.store.getSessionCommand(command.id), command)) return;
+      if (!(await this.killAndRevalidate(command, "recover unacked settled command"))) return;
     }
     this.deps.store.logEvent("round_settled_without_verdict", command.pr, {
       command_id: command.id,

@@ -49,7 +49,11 @@
 // without registerTool registers nothing and says so, and every tool answers
 // a refusal as its result rather than throwing.
 import { usd } from "../src/setup/presentation.js";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
 import {
   registerQcrTool,
   textResult as text,
@@ -127,6 +131,8 @@ import type { MemoryStore } from "../src/memory/store.js";
 import type { TrackerSink } from "../src/setup/engine.js";
 import { scanTrackerSink } from "../src/setup/trackersink.js";
 import { buildReplay, replayToolDefinitions } from "./setup-replay.js";
+import { listPrice } from "@quickchatai/pi-quickreview/src/modelpick.js";
+import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 
 const NO_PARAMS = { type: "object", properties: {} } as const;
 
@@ -207,6 +213,11 @@ export function renderHistory(h: ReturnType<SetupEngine["history"]>): string {
     out.push(
       "EMPTY history: no merged-PR review comments, no rounds, no feedback. Save an empty theme list to record that.",
     );
+  } else if (s.human_comments === 0 && s.rounds === 0 && s.feedback === 0) {
+    out.push(
+      "NOTHING READ, and the pull had problems (above): the history is UNKNOWN, not empty. Do not save an empty theme list — " +
+        "it would retire the saved themes. Ask the owner to run `qcr history pull` again.",
+    );
   }
   if (h.page) {
     const end = h.page.offset + h.page.lines.length;
@@ -274,14 +285,19 @@ export function renderSurveyStatus(s: SurveyStatus): string {
     );
   } else {
     const done = run.cases.filter((c) => c.status === "done").length;
-    const cost = run.cases.some((c) => c.cost_usd !== null)
-      ? run.cases.reduce((n, c) => n + (c.cost_usd ?? 0), 0)
+    // pi stamps every call of a model it has no price for at exactly 0: once
+    // a case finished at 0, the run's zero costs are no price, not free.
+    const noPrice = run.cases.some((c) => c.status === "done" && c.cost_usd === 0);
+    const priceOf = (c: (typeof run.cases)[number]): number | null =>
+      noPrice && c.cost_usd === 0 ? null : c.cost_usd;
+    const cost = run.cases.some((c) => priceOf(c) !== null)
+      ? run.cases.reduce((n, c) => n + (priceOf(c) ?? 0), 0)
       : null;
     // A finished case the runner could not price makes the sum a floor, and
     // it says so rather than reading as the whole spend.
     const unpriced = run.cases.some(
       (c) =>
-        c.cost_usd === null &&
+        priceOf(c) === null &&
         (c.status === "done" || c.status === "failed" || c.started_at !== null),
     );
     const state =
@@ -290,7 +306,8 @@ export function renderSurveyStatus(s: SurveyStatus): string {
         : run.display;
     out.push(
       `Survey ${run.id}: ${state}. ${done}/${run.cases.length} cases done; ${run.cases.reduce((n, c) => n + c.notes_written, 0)} notes written; ` +
-        `${run.superseded} earlier entries superseded; spent ${cost !== null && unpriced ? "at least " : ""}${usd(cost)} of an estimated ${usd(run.estimate_usd)}.`,
+        `${run.superseded} earlier entries superseded; spent ${cost !== null && unpriced ? "at least " : ""}${usd(cost)}` +
+        `${noPrice ? " — no price for this model (pi stamps its calls at 0)" : ""} of an estimated ${usd(run.estimate_usd)}.`,
     );
     for (const c of run.cases) {
       const extra = [
@@ -300,8 +317,9 @@ export function renderSurveyStatus(s: SurveyStatus): string {
         c.notes_truncated ? `${c.notes_truncated} cut at the length cap` : "",
         c.error ?? "",
       ].filter(Boolean);
+      const price = priceOf(c);
       out.push(
-        `  - ${c.id}: ${c.status}, ${c.notes_written} notes${c.cost_usd !== null ? `, ${usd(c.cost_usd)}` : ""}${extra.length ? ` — ${extra.join("; ")}` : ""}`,
+        `  - ${c.id}: ${c.status}, ${c.notes_written} notes${price !== null ? `, ${usd(price)}` : c.cost_usd === 0 ? ", no price" : ""}${extra.length ? ` — ${extra.join("; ")}` : ""}`,
       );
     }
     for (const p of run.problems) out.push(`  ! ${p}`);
@@ -591,7 +609,8 @@ export function renderRetune(r: RetuneResult): string {
         )
         .join("\n"),
   );
-  for (const d of r.diff) out.push(`${d.file}:\n${d.lines.map((l) => `  ${l}`).join("\n")}`);
+  for (const d of r.diff)
+    out.push(`${d.file}:\n${d.lines.map((l: string) => `  ${l}`).join("\n")}`);
   if (r.config_names !== null && r.config_names !== r.profile) {
     out.push(
       `The live config names ${r.config_names === "" ? "no profile" : `"${r.config_names}"`} — PR rounds do not use "${r.profile}" even once deployed.`,
@@ -674,7 +693,8 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
     description:
       "Store YOUR proposed unit cut as the draft (replacing an earlier draft, never the saved cut). A unit owns path prefixes; a file " +
       "belongs to the unit with the longest matching root, so units may nest; `ignored` prefixes are reviewed by nobody. Omit `units` " +
-      "to start from the deterministic candidates. Show the operator the result and let them adjust before saving.",
+      "to start from the deterministic candidates (`ignored` then adds to the trees they ignore). Show the operator the result and " +
+      "let them adjust before saving.",
     promptSnippet: "Propose a unit cut as the draft",
     parameters: {
       type: "object",
@@ -688,7 +708,7 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
       },
     },
     execute: async (_id, params) => {
-      const r = engine.propose(params && "units" in params ? params : undefined);
+      const r = engine.propose(params ?? undefined);
       if (!r.ok) return refused("Proposal", r);
       return text(renderDraft("Draft stored", r.draft), { draft: r.draft });
     },
@@ -736,8 +756,8 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
     description:
       "The review history digest in the install's state home: human review comments on merged PRs of the last six months, the " +
       "reviewer's own rounds, and [feedback]. Without `section` it summarises; with one it returns a page of RAW items " +
-      "(human | rounds | feedback) to read and condense. Raw comments stay in the state home: never quote them, and never name " +
-      "who wrote them, in anything you write elsewhere.",
+      "(human | rounds | feedback) to read and condense. A page names no one: each author is a stand-in, reviewer-N. Never " +
+      "quote a raw comment, and never name who wrote one, in anything you write elsewhere.",
     promptSnippet: "Read the review history digest",
     parameters: {
       type: "object",
@@ -781,7 +801,9 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
       `(≤${THEME_SUMMARY_MAX}), source: ${THEME_SOURCES.join("|")}, weight: items behind it}. Your own words about the code and ` +
       `what reviewers ask for; a theme that quotes a raw comment (${QUOTE_WORDS} words running) or names a comment's author is refused. ` +
       "Saved to the state home (the portrait reads them) and written to reviewer memory as #history entries, replacing the " +
-      "earlier unpinned ones. An empty list is valid for an empty history.",
+      "earlier unpinned ones. `digest` is the generated_at of the digest you condensed (the history view shows it); a save " +
+      "from another digest than the one in the state home is refused. An empty list is valid for an empty history, never " +
+      "for a pull that had problems.",
     promptSnippet: "Save the review history themes",
     parameters: {
       type: "object",
@@ -799,13 +821,16 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
             required: ["title", "summary", "source", "weight"],
           },
         },
+        digest: {
+          type: "string",
+          description: "The generated_at of the digest the themes were condensed from.",
+        },
       },
-      required: ["themes"],
+      required: ["themes", "digest"],
     },
     execute: async (_id, params) => {
-      const r = await engine.saveHistoryThemes(
-        (params as { themes?: unknown } | undefined)?.themes,
-      );
+      const p = params as { themes?: unknown; digest?: unknown } | undefined;
+      const r = await engine.saveHistoryThemes(p?.themes, p?.digest);
       if (!r.ok) return refused("Themes", r);
       const mem = r.memory;
       const memLine =
@@ -1195,12 +1220,14 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
     execute: async (_id, params) => {
       const r = await engine.proposePins((params as { entries?: unknown } | undefined)?.entries);
       if (!r.ok) return refused("Pin proposals", r);
-      const over = r.projected_chars > r.budget_chars;
+      const over = r.projected_chars !== null && r.projected_chars > r.budget_chars;
       return text(
         [
           `Proposed ${r.proposed.length} entr${r.proposed.length === 1 ? "y" : "ies"} for the owner to pin${r.replaced > 0 ? ` (replacing ${r.replaced} earlier proposals)` : ""}:`,
           ...r.proposed.map((p) => `  ☆ ${p.ts} [${p.id}#${p.block}] ${p.excerpt} — ${p.why}`),
-          `Pinned head: ${r.pinned_chars} characters now, ${r.projected_chars} if he pins them all (budget ~${r.budget_chars})${over ? " — OVER: propose fewer, or shorter entries" : ""}.`,
+          r.budget_unknown !== null
+            ? `Pinned head: size UNKNOWN — ${r.budget_unknown} (budget ~${r.budget_chars}).`
+            : `Pinned head: ${r.pinned_chars} characters now, ${r.projected_chars} if he pins them all (budget ~${r.budget_chars})${over ? " — OVER: propose fewer, or shorter entries" : ""}.`,
           "Tell him they are marked ☆ on the TUI's memory tab ([2]); he pins with p. You do not pin them.",
         ].join("\n"),
         { proposed: r.proposed.length, projected_chars: r.projected_chars },
@@ -1241,9 +1268,13 @@ export const COMPANION_AGENTS_DIR = fileURLToPath(
   new URL("../docker/companion/agents", import.meta.url),
 );
 
-/** The app checkout this extension runs from (`/workspace` in the
- * companion) — where the generic profiles a repo profile extends live. */
+/** The app this extension runs from (the image's `/opt/qcr` in the
+ * companion, never its `/workspace`) — where the generic profiles a repo
+ * profile extends live. */
 export const APP_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+/** The model a child pi case is handed: `<provider>/<id>`, and its provider. */
+export type SessionRoute = () => { spec: string; provider: string } | undefined;
 
 /** The ports the engine and the scan triage share: the reviewer's memory
  * and the tracker sink — the issue tracker mounted at QCR_TRACKER_DIR
@@ -1268,6 +1299,9 @@ export function buildEngine(
   shared: { memory: MemoryStore | null; tracker: TrackerSink } = sharedPorts(env),
   /** The case runner's cwd when QCR_ROOT names none. */
   cwd: string = APP_ROOT,
+  /** The model a survey case whose agent file pins none is handed, asked per
+   * case. Omitted, or answering nothing: the child runs on pi's own choice. */
+  route?: SessionRoute,
 ): SetupEngine {
   return new SetupEngine(
     {
@@ -1278,19 +1312,22 @@ export function buildEngine(
       // read-write, and the narrative is written under `portrait/` alone.
       config: configHomeFs(configHome(env)),
       // The repo profile: read, checked with the daemon's own
-      // loaders against the app's generic examples, and written under the
-      // config home's `profiles/` — the one part of it mounted read-write.
-      profiles: { root: env.QCR_ROOT?.trim() || APP_ROOT, env },
+      // loaders against the generic examples of the app this runs from, and
+      // written under the config home's `profiles/` — the one part of it
+      // mounted read-write.
+      profiles: { root: APP_ROOT, env },
       clock: () => new Date(),
       // The reviewer's memory (survey notes and review-history themes are
       // for PR rounds), or null — the survey then refuses to start
       // and a themes save says memory was not written.
       memory: shared.memory,
       // Background pi subagents, run from the companion's own cwd (first-party
-      // ground), never from the reviewed checkout.
+      // ground), never from the reviewed checkout, on the route when one is
+      // known.
       cases: piCaseRunner({
         agentsDir: COMPANION_AGENTS_DIR,
         cwd: env.QCR_ROOT?.trim() || cwd,
+        ...(route ? { route } : {}),
       }),
       tracker: shared.tracker,
       github: tokenFileGitHubReader({
@@ -1325,23 +1362,11 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
     console.error("setup: pi.registerTool unavailable — no setup tools registered.");
     return;
   }
-  let engine: SetupEngine;
-  let shared: ReturnType<typeof sharedPorts>;
-  try {
-    shared = sharedPorts(env);
-    engine = buildEngine(env, shared, config.cwd);
-  } catch (err) {
-    // A bad QCR_INSTALL is the only throw on this path: say so, start without
-    // the belt rather than failing the companion's start.
-    console.error(`setup: not registered — ${String(err)}`);
-    return;
-  }
-  for (const def of toolDefinitions(engine)) registerQcrTool(pi, def);
   // The model this pi is on, as its session last said: the route, as the
-  // login-route extension applied it. A scan or replay case whose agent file
-  // pins no model is a child pi with no host to resolve one, so it is handed
-  // this one and the run stays on one model. Nothing said yet: nothing is
-  // handed, and the child runs on pi's own choice for the login.
+  // login-route extension applied it. A survey, scan or replay case whose
+  // agent file pins no model is a child pi with no host to resolve one, so it
+  // is handed this one and the run stays on one model. Nothing said yet:
+  // nothing is handed, and the child runs on pi's own choice for the login.
   let sessionModel: { spec: string; provider: string } | undefined;
   const noteModel = (model: { provider: string; id: string } | undefined): void => {
     sessionModel =
@@ -1349,7 +1374,30 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
         ? undefined
         : { spec: `${model.provider}/${model.id}`, provider: model.provider };
   };
-  const route = (): { spec: string; provider: string } | undefined => sessionModel;
+  const route: SessionRoute = () => sessionModel;
+  let engine: SetupEngine;
+  let shared: ReturnType<typeof sharedPorts>;
+  try {
+    shared = sharedPorts(env);
+    engine = buildEngine(env, shared, config.cwd, route);
+  } catch (err) {
+    // A bad QCR_INSTALL is the only throw on this path: say so, start without
+    // the belt rather than failing the companion's start.
+    console.error(`setup: not registered — ${String(err)}`);
+    return;
+  }
+  for (const def of toolDefinitions(engine)) registerQcrTool(pi, def);
+  // pi's model registry, as the session last handed it: whether pi has a
+  // list price for a model spec. Not known before the session starts, nor
+  // for an id pi's catalog does not hold.
+  let registry: Pick<ExtensionContext["modelRegistry"], "find"> | undefined;
+  const priced = (spec: string): boolean | undefined => {
+    const { model } = splitModelSpec(spec);
+    const slash = model.indexOf("/");
+    if (slash <= 0 || registry === undefined) return undefined;
+    const found = registry.find(model.slice(0, slash), model.slice(slash + 1));
+    return found === undefined ? undefined : listPrice(found) > 0;
+  };
   // The scan tools, over the same engine's saved unit cut.
   const { scan, findings, settingsOf, triage, home } = buildScan(
     engine,
@@ -1371,7 +1419,7 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
   // Triage — dismiss, promote, close fixed, scan memory.
   if (triage) for (const def of triageToolDefinitions(triage)) registerQcrTool(pi, def);
   // The PR replay — old vs new profile, cost first.
-  const replay = buildReplay(reviewedCheckout(env), env, resolveMaxConcurrency(env), route);
+  const replay = buildReplay(reviewedCheckout(env), env, resolveMaxConcurrency(env), route, priced);
   for (const def of replayToolDefinitions(replay)) registerQcrTool(pi, def);
   // The TUI's stage-2 start click and its scan stop, answered while the
   // companion's session runs (the inject-bridge's lifecycle: start on
@@ -1380,6 +1428,7 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
   // VERIFY-ON-PIN: "session_start" / "session_shutdown" event names (as inject-bridge).
   pi.on("session_start", (_event, ctx) => {
     noteModel(ctx.model);
+    registry = ctx.modelRegistry;
     unwatch?.();
     unwatch = watchTuiRequests(scan);
   });

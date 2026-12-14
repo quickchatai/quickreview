@@ -1,14 +1,15 @@
-// The legacy `archive/pr-<n>/session.jsonl` copies (docs/
-// archiving.md §7.5, acceptance 7). `archiveSession` copied the newest JSONL
-// there at close — before the tmux kill, so it can be a strict byte-prefix of
-// the transcript. Once that transcript is archived and verified, a copy equal
-// to it, or to a prefix of it, is a PROVEN duplicate: removed, with a
-// `duplicate_removed` manifest entry. Anything else is gzipped and kept.
+// The legacy `archive/pr-<n>/session.jsonl` copies. `archiveSession` copied
+// the newest JSONL there at close — before the tmux kill, so it can be a
+// strict byte-prefix of the transcript. Once that transcript is archived and
+// verified, a copy equal to it, or to a prefix of it, is a PROVEN duplicate:
+// removed, with a `duplicate_removed` manifest entry. Anything else is gzipped
+// and kept.
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveRow } from "../src/archive/rows.js";
+import { whyJson } from "../src/cli.js";
 import {
   manifestOf,
   onArchiver,
@@ -59,7 +60,7 @@ async function tick(f: PrFixture): Promise<ReturnType<ReturnType<typeof onArchiv
   }
 }
 
-describe("legacy session.jsonl (acceptance 7)", () => {
+describe("legacy session.jsonl", () => {
   it(
     "equal to the transcript meta.json names: removed, a duplicate_removed entry (exact)",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -291,6 +292,40 @@ describe("legacy session.jsonl (acceptance 7)", () => {
       expect(manifestOf(f).entries.filter((e) => e.kind === "duplicate_removed")).toHaveLength(1);
       expect(marks(f)).toBe(1);
       expect(archiveRow(f.store, f.pr)?.state).toBe("archived");
+    },
+  );
+
+  it(
+    "qcr why counts a recorded duplicate as removed only once its file is gone",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = withLegacy((x) => x.bytes.get(x.transcripts[1]!)!);
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      let first: ReturnType<typeof onArchiver> | null = null;
+      first = onArchiver(
+        f,
+        {},
+        {
+          step: (name) => {
+            if (name === "duplicate_recorded") first!.stop();
+          },
+        },
+      );
+      await first.tick().catch(() => undefined);
+      first.stop();
+      // Recorded, not unlinked: the copy is still there.
+      expect(manifestOf(f).entries.filter((e) => e.kind === "duplicate_removed")).toHaveLength(1);
+      expect(existsSync(legacyPath(f))).toBe(true);
+      expect(whyJson(f.store, f.pr, dir).archive_manifest).toMatchObject({
+        state: "read",
+        duplicates_removed: 0,
+      });
+      await tick(f);
+      expect(existsSync(legacyPath(f))).toBe(false);
+      expect(whyJson(f.store, f.pr, dir).archive_manifest).toMatchObject({
+        state: "read",
+        duplicates_removed: 1,
+      });
     },
   );
 });

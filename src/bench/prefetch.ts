@@ -235,7 +235,20 @@ async function prFromApi(c: BenchCase, o: PrefetchOptions): Promise<PrApi | "rat
       return null;
     }
     if (res.status === 200) {
-      const j = (await res.json()) as Record<string, unknown>;
+      // A body that cannot be read, or is no JSON object, is no PR text: the
+      // case goes on without it, as with any other failed answer.
+      let j: Record<string, unknown>;
+      try {
+        const parsed: unknown = await res.json();
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+          throw new Error("not a JSON object");
+        j = parsed as Record<string, unknown>;
+      } catch (err) {
+        o.log?.(
+          `prefetch: ${c.instance_id} — PR API answer unreadable (${String(err).slice(0, 120)}); title/body unavailable`,
+        );
+        return null;
+      }
       const base = j["base"] as Record<string, unknown> | undefined;
       return {
         title: typeof j["title"] === "string" ? j["title"] : null,
@@ -266,6 +279,31 @@ async function prFromApi(c: BenchCase, o: PrefetchOptions): Promise<PrApi | "rat
 function setText(c: BenchCase): PrApi | undefined {
   if (c.title === undefined && c.body === undefined && c.base_ref === undefined) return undefined;
   return { title: c.title ?? null, body: c.body ?? null, base_ref: c.base_ref ?? null };
+}
+
+/** A cached store's meta with the title, body and base branch the set
+ * carries now put over what an earlier prefetch stored; undefined when the
+ * set carries none or they already match. */
+function withSetText(meta: PrefetchMeta, c: BenchCase): PrefetchMeta | undefined {
+  const next: PrefetchMeta = {
+    ...meta,
+    ...(c.title !== undefined ? { title: c.title } : {}),
+    ...(c.body !== undefined ? { body: c.body } : {}),
+    ...(c.base_ref !== undefined ? { base_ref: c.base_ref, base_ref_source: "set" as const } : {}),
+  };
+  return next.title === meta.title &&
+    next.body === meta.body &&
+    next.base_ref === meta.base_ref &&
+    next.base_ref_source === meta.base_ref_source
+    ? undefined
+    : next;
+}
+
+/** Replace a store's bench-meta.json in one rename. */
+function rewriteMeta(metaPath: string, meta: PrefetchMeta): void {
+  const tmpMeta = `${metaPath}.tmp`;
+  writeFileSync(tmpMeta, JSON.stringify(meta, null, 2) + "\n");
+  renameSync(tmpMeta, metaPath);
 }
 
 async function defaultBranch(c: BenchCase, o: PrefetchOptions): Promise<string> {
@@ -382,6 +420,14 @@ export async function prefetchCase(c: BenchCase, o: PrefetchOptions): Promise<Pr
           (m.prevMb ?? null) === (meta.prev_merge_base ?? null),
       ))
     ) {
+      // The PR text and base branch the set carries are the case's, whatever
+      // an earlier prefetch of the same commits stored.
+      const fromSet = withSetText(meta, c);
+      if (fromSet) {
+        rewriteMeta(metaPath, fromSet);
+        log(`prefetch: ${c.instance_id} cached — PR text/base branch taken from the set`);
+        return fromSet;
+      }
       // A store fetched while the API was unavailable keeps working, but its
       // PR title/body are worth one more try — a degraded case plans no
       // pass-intent and reads no description, unlike production.
@@ -401,9 +447,7 @@ export async function prefetchCase(c: BenchCase, o: PrefetchOptions): Promise<Pr
               ? { base_ref: api.base_ref, base_ref_source: "github-api" as const }
               : {}),
           };
-          const tmpMeta = `${metaPath}.tmp`;
-          writeFileSync(tmpMeta, JSON.stringify(healed, null, 2) + "\n");
-          renameSync(tmpMeta, metaPath);
+          rewriteMeta(metaPath, healed);
           log(`prefetch: ${c.instance_id} cached — PR title/body filled in`);
           return healed;
         }

@@ -27,12 +27,14 @@ state-snapshots/
 coverage/
 .claude/worktrees/
 
-# Vendored verbatim — rule 7's extension pin. Provenance for
+# Vendored — rule 7's extension pin. Provenance for
 # extensions/vendor/openviking-pi is a byte comparison against its recorded
-# upstream commit (upstream.json), and extensions/inline-bash.ts is copied
-# unmodified from the pinned pi release's shipped examples. Reformatting
-# either would be a local modification we are not allowed to make, and would
-# silently defeat the drift check in tests/openviking-fork.test.ts.
+# upstream commit (upstream.json); reformatting it would be a local
+# modification we are not allowed to make, and would silently defeat the
+# drift check in tests/openviking-fork.test.ts. extensions/inline-bash.ts is
+# adapted from the pinned pi release's shipped examples and keeps the
+# example's formatting, so a diff against the example shows only the changes
+# its header lists.
 extensions/vendor/
 extensions/inline-bash.ts
 

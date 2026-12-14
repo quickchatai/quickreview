@@ -36,8 +36,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
-import { claimTrackerId } from "../trackerid.js";
+import { createHash, randomUUID } from "node:crypto";
+import { claimTrackerId, effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
 import type { SinkResult, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
 
 /** The stamp line — one per fingerprint the finding has carried. */
@@ -152,35 +152,47 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     }
   };
 
-  /** Every ticket directory, live and archived, with the names in it. */
-  const ticketDirs = function* (): Generator<[string, string[]]> {
+  /** Every ticket directory, live and archived, with the names in it —
+   * or, for one that exists and cannot be listed, why. */
+  const ticketDirs = function* (): Generator<[string, string[] | { error: string }]> {
     for (const e of efforts()) {
       for (const dir of [
         join(root, "efforts", e, "tickets"),
         join(root, "efforts", e, "tickets", "archive"),
       ]) {
-        let names: string[];
+        let names: string[] | { error: string };
         try {
           names = readdirSync(dir);
-        } catch {
-          continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+          names = { error: clean(err) };
         }
         yield [dir, names];
       }
     }
   };
 
-  /** Every ticket file, live and archived: `[path, text]`. */
-  const tickets = function* (): Generator<[string, string]> {
+  /** Every ticket file, live and archived: its text, or why it (or its
+   * directory) could not be read. */
+  const tickets = function* (): Generator<
+    { path: string; text: string } | { path: string; error: string }
+  > {
     for (const [dir, names] of ticketDirs()) {
+      if (!Array.isArray(names)) {
+        yield { path: dir, error: names.error };
+        continue;
+      }
       for (const n of names) {
         if (!n.endsWith(".md")) continue;
         const p = join(dir, n);
+        let text: string;
         try {
-          yield [p, readFileSync(p, "utf8")];
-        } catch {
-          /* mid-rename or unreadable: not a stamp we can see */
+          text = readFileSync(p, "utf8");
+        } catch (err) {
+          yield { path: p, error: clean(err) };
+          continue;
         }
+        yield { path: p, text };
       }
     }
   };
@@ -199,6 +211,7 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     const m = /^FT-(\d{4,})$/.exec(ref);
     if (!m) return null;
     for (const [dir, names] of ticketDirs()) {
+      if (!Array.isArray(names)) continue;
       const hit = names.find((n) => n.startsWith(`${ref}-`) && n.endsWith(".md"));
       if (hit) return join(dir, hit);
     }
@@ -212,8 +225,16 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = openSync(lock, "wx");
-        writeFileSync(fd, `${who} ${now()}\n`);
-        closeSync(fd);
+        try {
+          writeFileSync(fd, `${who} ${now()}\n`);
+        } catch (err) {
+          // A lock it could not stamp with its owner is released, never left
+          // held, unowned, until it goes stale.
+          rmSync(lock, { force: true });
+          throw err;
+        } finally {
+          closeSync(fd);
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST")
           return { ok: false, reason: `cannot take the edit lock for FT-${id}: ${clean(err)}` };
@@ -241,88 +262,131 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     return { ok: false, reason: `could not take the edit lock for FT-${id}` };
   };
 
+  const fileUnlocked = async (t: TrackerTicket): Promise<SinkResult> => {
+    try {
+      if (!isIssueTracker(root)) return { ok: false, reason: `no issue tracker at ${root}` };
+      const known = efforts();
+      if (!EFFORT_RE.test(t.effort) || !known.includes(t.effort)) {
+        return {
+          ok: false,
+          reason: `effort ${JSON.stringify(t.effort)} does not exist on the tracker — pick the one that fits: ${known.join(", ")}`,
+        };
+      }
+      const parent = mapId(t.effort);
+      if (parent === null && t.effort !== "inbox") {
+        return {
+          ok: false,
+          reason: `effort ${t.effort} has no map to parent the ticket under — pick an effort with a map, or \`inbox\``,
+        };
+      }
+      // The backstop: a ticket already stamped with any of the finding's
+      // fingerprints is this finding's. One that cannot be read may be it,
+      // so no id is claimed while any cannot.
+      const want = new Set(stamps(t));
+      let unread: { path: string; error: string } | null = null;
+      for (const tk of tickets()) {
+        if ("error" in tk) {
+          unread ??= tk;
+          continue;
+        }
+        if (stampedFingerprints(tk.text).some((fp) => want.has(fp))) {
+          const id = field(tk.text, "Id");
+          if (id) return { ok: true, ref: id, existing: true };
+        }
+      }
+      if (unread !== null) {
+        return {
+          ok: false,
+          reason: `${unread.path} cannot be read (${unread.error}), so whether this finding is filed there is unknown — nothing was filed`,
+        };
+      }
+      const slug = slugify(t.title);
+      const rel = (n: string): string => `${effortTicketsRel(t.effort)}/FT-${n}-${slug}.md`;
+      const n = claimTrackerId(root, rel);
+      const ts = now();
+      const content = [
+        `# ${titleLine(t.title)}`,
+        "",
+        ...ticketHeaderLines({
+          id: n,
+          effort: t.effort,
+          category: t.category ?? "bug",
+          labels: "scan-finding",
+          parent: parent ?? null,
+          actor,
+          nowIso: ts,
+          dispatch: true,
+        }),
+        "",
+        safeBody(t.body),
+        "",
+        stampLines(t),
+        "",
+        "## Comments",
+        "",
+      ].join("\n");
+      // An effort may have a map and no ticket yet: its tickets/ is made
+      // here, or the claimed id would point at a file never written.
+      mkdirSync(join(root, effortTicketsRel(t.effort)), { recursive: true });
+      const target = join(root, rel(n));
+      const tmp = `${target}.tmp-${randomUUID()}`;
+      let fd: number | undefined;
+      try {
+        fd = openSync(tmp, "wx");
+        writeFileSync(fd, content);
+        closeSync(fd);
+        fd = undefined;
+        linkSync(tmp, target); // complete bytes, exclusive destination
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+        rmSync(tmp, { force: true });
+      }
+      return { ok: true, ref: `FT-${n}` };
+    } catch (err) {
+      return { ok: false, reason: `the tracker refused the ticket: ${clean(err)}` };
+    }
+  };
+
+  /** Lookup and publication are one critical section per fingerprint, so two
+   * writers cannot both find nothing and each file a ticket for it. */
+  const fileLocked = async (t: TrackerTicket): Promise<SinkResult> => {
+    const key = createHash("sha256")
+      .update(stamps(t)[0] ?? t.title)
+      .digest("hex")
+      .slice(0, 16);
+    const lock = join(root, ".locks", `scan-file-${key}`);
+    let held = false;
+    try {
+      mkdirSync(join(root, ".locks"), { recursive: true });
+      for (let attempt = 0; attempt < 100 && !held; attempt++) {
+        try {
+          closeSync(openSync(lock, "wx"));
+          held = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST")
+            return { ok: false, reason: `cannot take the filing lock: ${clean(err)}` };
+          try {
+            if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK_MS) rmSync(lock, { force: true });
+          } catch {
+            // released between the two calls
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      if (!held)
+        return {
+          ok: false,
+          reason: "another writer is filing this finding — the next close retries",
+        };
+      return await fileUnlocked(t);
+    } finally {
+      if (held) rmSync(lock, { force: true });
+    }
+  };
+
   return {
     kind: "tracker",
-    file: async (t) => {
-      try {
-        if (!isIssueTracker(root)) return { ok: false, reason: `no issue tracker at ${root}` };
-        const known = efforts();
-        if (!EFFORT_RE.test(t.effort) || !known.includes(t.effort)) {
-          return {
-            ok: false,
-            reason: `effort ${JSON.stringify(t.effort)} does not exist on the tracker — pick the one that fits: ${known.join(", ")}`,
-          };
-        }
-        const parent = mapId(t.effort);
-        if (parent === null && t.effort !== "inbox") {
-          return {
-            ok: false,
-            reason: `effort ${t.effort} has no map to parent the ticket under — pick an effort with a map, or \`inbox\``,
-          };
-        }
-        // The backstop: a ticket already stamped with any of the finding's
-        // fingerprints is this finding's.
-        const want = new Set(stamps(t));
-        for (const [, text] of tickets()) {
-          if (stampedFingerprints(text).some((fp) => want.has(fp))) {
-            const id = field(text, "Id");
-            if (id) return { ok: true, ref: id, existing: true };
-          }
-        }
-        const slug = slugify(t.title);
-        const rel = (n: string): string => `efforts/${t.effort}/tickets/FT-${n}-${slug}.md`;
-        const n = claimTrackerId(root, rel);
-        const ts = now();
-        const content = [
-          `# ${titleLine(t.title)}`,
-          "",
-          `Id: FT-${n}`,
-          `Effort: ${t.effort}`,
-          "Type: impl",
-          "Status: open",
-          "Role: —",
-          `Category: ${t.category ?? "bug"}`,
-          "Labels: scan-finding",
-          "Assignee: —",
-          "Blocked-by: —",
-          `Parent: ${parent ?? "—"}`,
-          "Spec: —",
-          "Dispatch: —",
-          "Branch: —",
-          "PR: —",
-          `Created: ${ts} by ${actor}`,
-          `Updated: ${ts}`,
-          "Claimed: —",
-          "Closed: —",
-          "",
-          safeBody(t.body),
-          "",
-          stampLines(t),
-          "",
-          "## Comments",
-          "",
-        ].join("\n");
-        // An effort may have a map and no ticket yet: its tickets/ is made
-        // here, or the claimed id would point at a file never written.
-        mkdirSync(join(root, "efforts", t.effort, "tickets"), { recursive: true });
-        const target = join(root, rel(n));
-        const tmp = `${target}.tmp-${randomUUID()}`;
-        let fd: number | undefined;
-        try {
-          fd = openSync(tmp, "wx");
-          writeFileSync(fd, content);
-          closeSync(fd);
-          fd = undefined;
-          linkSync(tmp, target); // complete bytes, exclusive destination
-        } finally {
-          if (fd !== undefined) closeSync(fd);
-          rmSync(tmp, { force: true });
-        }
-        return { ok: true, ref: `FT-${n}` };
-      } catch (err) {
-        return { ok: false, reason: `the tracker refused the ticket: ${clean(err)}` };
-      }
-    },
+    file: fileLocked,
     close: async (ref, note) => {
       try {
         const path = findTicket(ref);

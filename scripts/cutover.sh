@@ -274,13 +274,7 @@ now_epoch()  { printf '%s' "${QC_NOW_EPOCH:-$(date -u +%s)}"; }
 bad()        { printf '  %s✖ %s%s\n' "$RED" "$1" "$RESET"; }
 good()       { printf '  %s✓ %s%s\n' "$GREEN" "$1" "$RESET"; }
 
-first_inventory_host() {
-  local inv="${QC_INVENTORY:-$ROOT/deploy/ansible/inventory.ini}"
-  [[ -f "$inv" ]] || return 0
-  awk '/^[[:space:]]*[#;]/ { next }
-       /^[[:space:]]*\[/   { next }
-       NF { print $1; exit }' "$inv"
-}
+first_inventory_host() { qcr_first_inventory_host "${QC_INVENTORY:-$ROOT/deploy/ansible/inventory.ini}"; }
 VM_HOST="${QC_VM_HOST:-$(first_inventory_host)}"
 
 # vm "<remote command>" — one command string on the VM.
@@ -308,10 +302,14 @@ status_field() {
 # Re-run before the release on every run, done or not.
 ensure_drained() {
   read_vm_status || { bad "the VM's \`qcr-update status\` cannot be read (ssh, or the updater is not provisioned)"; return 1; }
-  local draining rounds
+  local draining rounds by
   draining="$(jfield draining)"; rounds="$(jfield running_rounds)"
   if [[ "$draining" != true ]]; then bad "the bot is not drained (draining=${draining:-unknown})"; return 1; fi
   if [[ "$rounds" != 0 ]]; then bad "rounds are still running (running_rounds=${rounds:-unknown})"; return 1; fi
+  # The release's boot carries only an OPERATOR drain over as the hold (stage 2 checked it): a resumed run
+  # must see it still stand as the operator's, not replaced by a session's bounded one that lapses.
+  by="$(status_field draining_by)"
+  if [[ "$by" != operator ]]; then bad "the drain is not the operator's (draining_by=${by:-unknown}): the release's boot would not keep it"; return 1; fi
   good "drained, running_rounds 0"
 }
 
@@ -339,15 +337,15 @@ s_preconditions() {
 
   exp_file="$(qcr_ghcr_expiry_file)"
   if [[ -s "$exp_file" ]]; then
-    exp="$(head -1 "$exp_file")"
-    exp_epoch="$(date -u -d "$exp" +%s 2>/dev/null || true)"
+    exp="$(head -1 "$exp_file" | tr -d '[:space:]')"
+    exp_epoch="$(qcr_ghcr_expiry_epoch "$exp")"
     now="$(now_epoch)"
     if [[ -z "$exp_epoch" ]]; then bad "the recorded registry login expiry '$exp' is not a date ($exp_file)"; ok=1
     elif (( exp_epoch <= now )); then bad "the VM's registry login expired $exp: run scripts/vm-ghcr-login.sh --version $VERSION"; ok=1
     else
       left=$(( (exp_epoch - now) / 86400 ))
       good "the VM's registry login runs to $exp ($left days)"
-      (( left < 14 )) && warn "under 14 days left: renew with scripts/vm-ghcr-login.sh soon"
+      (( left <= QCR_GHCR_WARN_DAYS )) && warn "$QCR_GHCR_WARN_DAYS days or fewer left: renew with scripts/vm-ghcr-login.sh soon"
     fi
   else
     good "no registry login recorded: the release images are public and pull without one (a private mirror: scripts/vm-ghcr-login.sh --version $VERSION)"
@@ -572,9 +570,11 @@ s_surfaces() {
 # twice, never lifts twice and resumes only what it paused.
 paused_by_wizard()  { grep -E '^paused:[0-9]+$' "$STATE_FILE" | cut -d: -f2 | sort -un || true; }
 resumed_by_wizard() { grep -qxF "resumed:$1" "$STATE_FILE"; }
-# tracked_prs STATUS — `<number> <state>` per PR the daemon tracks and has not closed.
+# tracked_prs STATUS — `<number> <state>` per PR the daemon tracks and has not closed. Any state but
+# `closed` counts, so a lifecycle state added later is paused too, not skipped; a table row is told from
+# the held-PR lines below it by its stale column (`yes` or `-`).
 tracked_prs() {
-  awk '$1 ~ /^#[0-9]+$/ && $2 ~ /^(tracked|queued|reviewing|awaiting_author)$/ { sub(/^#/, "", $1); print $1, $2 }' <<<"$1"
+  awk '$1 ~ /^#[0-9]+$/ && $2 ~ /^[a-z_]+$/ && $2 != "closed" && ($3 == "yes" || $3 == "-") { sub(/^#/, "", $1); print $1, $2 }' <<<"$1"
 }
 # operator_paused STATUS — the PR numbers whose pause is the OPERATOR's (until resumed).
 operator_paused() {
@@ -640,7 +640,15 @@ s_first_round() {
     while read -r num state; do
       [[ -n "$num" && "$num" != "$pr" ]] || continue
       if grep -qxF "paused:$num" "$STATE_FILE"; then note "#$num already paused by this stage"; continue; fi
-      if grep -qxF "$num" <<<"$op"; then note "#$num is already paused by the operator: left as it is (and left paused after)"; continue; fi
+      if grep -qxF "$num" <<<"$op"; then
+        # A pause this stage sent (recorded as `pausing:` before the call) that the daemon accepted but the
+        # run died before recording: it is this stage's, so it is resumed after, not left as the operator's.
+        if grep -qxF "pausing:$num" "$STATE_FILE"; then
+          printf 'paused:%s\n' "$num" >> "$STATE_FILE"; n=$((n + 1)); note "#$num was paused by this stage's earlier run: recorded"; continue
+        fi
+        note "#$num is already paused by the operator: left as it is (and left paused after)"; continue
+      fi
+      printf 'pausing:%s\n' "$num" >> "$STATE_FILE"
       "$QCR" pause-pr "$num" --reason "cutover $VERSION: first worker round runs on #$pr alone" </dev/null ||
         { bad "\`qcr pause-pr $num\` failed: the drain still holds; fix it, then re-run $SELF $VERSION"; return 1; }
       printf 'paused:%s\n' "$num" >> "$STATE_FILE"; n=$((n + 1))
@@ -671,7 +679,14 @@ s_first_round() {
     confirm "Lift the drain now (qcr drain off)?" || { say "The drain stays on; the pauses stay recorded. Re-run $SELF $VERSION when ready."; return 1; }
     state_set lift sent
     "$QCR" drain off || { bad "\`qcr drain off\` failed"; return 1; }
-    read_vm_status && [[ "$(jfield draining)" != true ]] || { bad "the drain is still on"; return 1; }
+    # The status is the heartbeat's, rewritten about every 30 s: a read just after the lift can still show
+    # the old drain. Wait for it, bounded, as the drain-on check does, rather than fail a lift that worked.
+    polls=0
+    until read_vm_status && [[ "$(jfield draining)" != true ]]; do
+      polls=$((polls + 1))
+      if (( polls > MAX_POLLS )); then bad "the drain is still on"; return 1; fi
+      note "waiting for the VM's status to show the drain lifted…"; sleep "$POLL_S"
+    done
     lifted="$(now_epoch)"; state_set lifted_at "$lifted"
     good "drain lifted by the owner's go; only #$pr can start a round"
   fi

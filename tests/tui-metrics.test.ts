@@ -651,7 +651,11 @@ describe("metrics dashboard", () => {
 
 describe("OPERATIONS card", () => {
   const lines = (
-    over: { ops?: unknown; local?: { head?: string; ahead?: number }; win?: unknown } = {},
+    over: {
+      ops?: unknown;
+      local?: { head?: string; ahead?: number; behind?: number };
+      win?: unknown;
+    } = {},
   ) =>
     opsLines(
       ("ops" in over ? over.ops : ops) as never,
@@ -709,15 +713,16 @@ describe("OPERATIONS card", () => {
   });
 
   it("calls out a needed deploy when local HEAD has moved past the deployed sha", () => {
-    const ahead = lines({ local: { head: "deadbee", ahead: 4 } });
+    const ahead = lines({ local: { head: "deadbee", ahead: 4, behind: 0 } });
     expect(ahead[2]!).toContain("deploy needed");
     expect(ahead[2]!).toContain("4 commits ahead (deadbee)");
-    expect(lines({ local: { head: "deadbee" } })[2]!).toContain("local deadbee differs");
-    expect(lines({ local: { head: "deadbee", ahead: 1 } })[2]!).toContain("1 commit ahead");
+    expect(lines({ local: { head: "deadbee", ahead: 1, behind: 0 } })[2]!).toContain(
+      "1 commit ahead",
+    );
     // the warn color is on the words, not just implied
     const colored = opsLines(
       ops as never,
-      { head: "deadbee", ahead: 4 },
+      { head: "deadbee", ahead: 4, behind: 0 },
       fullWindow as never,
       60,
       NOW,
@@ -726,9 +731,38 @@ describe("OPERATIONS card", () => {
   });
 
   it("says nothing to do when the checkout matches the deployed sha", () => {
-    const same = lines({ local: { head: "abc1234", ahead: 0 } });
+    const same = lines({ local: { head: "abc1234", ahead: 0, behind: 0 } });
     expect(same[2]!).toContain("is what the VM runs");
     expect(same.join("\n")).not.toContain("deploy needed");
+  });
+
+  it("one commit at two sha lengths is the same commit, never a deploy", () => {
+    // git abbreviates HEAD to however many digits keep it unique; the VM's
+    // BUILD_SHA may be shorter or the full 40.
+    const longer = lines({ local: { head: "abc1234ef9" } });
+    expect(longer[2]!).toContain("is what the VM runs");
+    expect(longer.join("\n")).not.toContain("deploy needed");
+    const full = lines({
+      ops: { ...ops, build: { ...ops.build, sha: "abc1234ef90123456789abcdef0123456789abcd" } },
+      local: { head: "abc1234ef9", ahead: 0, behind: 0 },
+    });
+    expect(full[2]!).toContain("is what the VM runs");
+    expect(full.join("\n")).not.toContain("deploy needed");
+  });
+
+  it("asks for a deploy only for a checkout git shows AHEAD of the deployed sha", () => {
+    // MUTATION: drop the behind check in deployNeed — this fails.
+    const behind = lines({ local: { head: "0ld0000", ahead: 0, behind: 3 } });
+    expect(behind.join("\n")).not.toContain("deploy needed");
+    expect(behind[2]!).toContain("3 commits behind");
+    const diverged = lines({ local: { head: "f0rk000", ahead: 2, behind: 3 } });
+    expect(diverged.join("\n")).not.toContain("deploy needed");
+    expect(diverged[2]!).toContain("diverged");
+    // A sha this checkout does not have: whether it is ahead is unknown.
+    const unknown = lines({ local: { head: "deadbee" } });
+    expect(unknown.join("\n")).not.toContain("deploy needed");
+    expect(unknown[2]!).toContain("deadbee differs");
+    expect(unknown[2]!).toContain("unknown");
   });
 
   it("degrades without the local-git dep, and without ops entirely", () => {
@@ -764,15 +798,18 @@ describe("OPERATIONS card", () => {
 });
 
 describe("local-head probe", () => {
-  it("reads HEAD and the pending count through the deploy tab's own argvs", async () => {
+  it("reads HEAD and the counts both ways through the deploy tab's own argvs", async () => {
     const calls: string[][] = [];
     const probe = localHeadProbe(async (argv) => {
       calls.push(argv);
-      return argv.includes("log") ? ok("aaa one\nbbb two\n") : ok("deadbee\n");
+      if (argv.includes("abc1234..HEAD")) return ok("aaa one\nbbb two\n");
+      if (argv.includes("HEAD..abc1234")) return ok("ccc three\n");
+      return ok("deadbee\n");
     });
-    expect(await probe.read("abc1234")).toEqual({ head: "deadbee", ahead: 2 });
+    expect(await probe.read("abc1234")).toEqual({ head: "deadbee", ahead: 2, behind: 1 });
     expect(calls[0]).toEqual(["git", "rev-parse", "--short", "HEAD"]);
-    expect(calls[1]).toEqual(["git", "log", "--oneline", "abc1234..HEAD"]);
+    expect(calls).toContainEqual(["git", "log", "--oneline", "abc1234..HEAD"]);
+    expect(calls).toContainEqual(["git", "log", "--oneline", "HEAD..abc1234"]);
   });
 
   it("degrades when git is unavailable or the sha is unknown", async () => {
@@ -797,14 +834,14 @@ describe("local-head probe", () => {
         overall: async () => ({ payload: payload as never }),
         timeline: async () => ({ payload: timeline as never }),
       },
-      { read: async (sha) => (asked.push(sha), { head: "deadbee", ahead: 4 }) },
+      { read: async (sha) => (asked.push(sha), { head: "deadbee", ahead: 4, behind: 0 }) },
     );
     const run = app.run();
     streams.type("6");
     await new Promise((r) => setTimeout(r, 0));
     await new Promise((r) => setTimeout(r, 0));
     expect(asked).toEqual(["abc1234"]);
-    expect(view.local).toEqual({ head: "deadbee", ahead: 4 });
+    expect(view.local).toEqual({ head: "deadbee", ahead: 4, behind: 0 });
     const text = stripAnsi(streams.written());
     expect(text).toContain("OPERATIONS");
     expect(text).toContain("deploy needed");
@@ -866,6 +903,28 @@ describe("per-PR timeline", () => {
     expect(kindGlyph("head_push")).toBe("↑");
     expect(kindGlyph("pr_closed")).toBe("✖");
     expect(kindGlyph("whatever")).toBe("·");
+  });
+
+  it("a merged close carries the merge glyph, never the closed-without-merge one", () => {
+    // The daemon names a merge `merge`; an older one sent `close` + "merged",
+    // and that shape is folded the same way (a container may run either).
+    const items = [
+      { ts: "2026-08-14T09:00:00.000Z", kind: "merge", label: "merged" },
+      { ts: "2026-08-14T10:00:00.000Z", kind: "close", label: "merged" },
+      { ts: "2026-08-14T11:00:00.000Z", kind: "close", label: "closed" },
+    ];
+    const lines = timelineLines(
+      { pr: 7, known: true, title: "t", items, backfilled_rounds: [] } as never,
+      100,
+      NOW,
+    ).map(stripAnsi);
+    const merged = lines.filter((l) => l.endsWith(" merged"));
+    expect(merged).toHaveLength(2);
+    for (const l of merged) {
+      expect(l).toContain("⇢");
+      expect(l).not.toContain("✖");
+    }
+    expect(lines.find((l) => l.endsWith(" closed"))).toContain("✖");
   });
 
   it("says so when the daemon has no record of the PR", () => {
@@ -1045,7 +1104,7 @@ describe("metrics tab wiring", () => {
     const run = app.run();
     streams.type("6");
     await new Promise((r) => setTimeout(r, 0));
-    streams.type("\x1b[<0;19;2M"); // left press on `[ all ]`
+    streams.type("\x1b[<0;19;2M\x1b[<0;19;2m"); // left press on `[ all ]`
     expect(view.window).toBe("all");
     app.quit();
     await run;

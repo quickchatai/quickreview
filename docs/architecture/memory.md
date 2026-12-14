@@ -1014,6 +1014,25 @@ off`; `adopted` and `owned` are both healthy and the tab must not paint them as
 different degrees of health. Nothing in this path holds a credential for the
 remote host: the ssh runs on the operator's PC, as the operator.
 
+Two more holders open the same forward through `src/onboard/stepforward.ts`,
+with the request the memory step builds for the install
+(`memoryForwardRequest` in `src/onboard/steps/memory.ts`: the memory container,
+the docker privilege, the engine's port and, on the server route, the ssh
+alias), adopting a listener that is already there:
+
+- an **onboarding step call** holds one for its own duration;
+- **the home** (a bare `qcr`) holds one while the reviews it starts run
+  (`reviewMemoryHold` in `src/home/memory.ts`). Those reviews run on this
+  machine, outside the compose network where `[openviking] host` names the
+  engine by its service name, so the home starts each one with
+  `QCR_REVIEW_MEMORY_URL` set to the forward's loopback listener, which `qcr
+  review` reads over the config's host and port (`src/reviewmemory.ts`). The
+  forward is opened beside the start and never waited for: the review's seeding
+  has its own deadline and runs without memory, saying so once, when nothing
+  answers. It opens only when the reviews' config has memory on and a reviewer
+  key, and closes once none of its reviews runs, or when the home's session
+  ends.
+
 The TUI's own store (`src/tui/memory.ts`) then speaks plain HTTP to that
 loopback listener, building one client per user key and merging the timelines.
 `src/tui/memtab.ts` is the `[2] memory` tab: newest-first, pinned floated,

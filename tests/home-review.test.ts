@@ -130,8 +130,12 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
     stops,
     posts,
     statuses,
+    /** How often the home let go of what the port held for it. */
+    closes: 0,
     registry: [] as ReviewRunStatus[],
     latest: known(new Map<number, PrReview>()) as Known<ReadonlyMap<number, PrReview>>,
+    /** The install's dry_run, as the next read answers it. */
+    dry: o.dryRun ?? (known(true) as Known<boolean>),
     startAnswer: null as Outcome<{ runId: string; report: string }> | null,
     postAnswer: { ok: true, line: "Dry run: the review was recorded, not posted." } as Outcome<{
       line: string;
@@ -183,7 +187,10 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
       posts.push(file);
       return r.postAnswer;
     },
-    dryRun: async () => o.dryRun ?? known(true),
+    dryRun: async () => r.dry,
+    close: () => {
+      r.closes++;
+    },
   };
   return Object.assign(r, { asked });
 }
@@ -211,6 +218,11 @@ async function openHome(
     pulls?: OpenPull[];
     posting?: string;
     select?: (title: string, options: string[]) => string | undefined;
+    /** The configured repository, as each read answers it. */
+    repo?: () => Known<string | null>;
+    openPulls?: (repo: string) => Promise<Known<readonly OpenPull[]>>;
+    /** The GitHub port's read of one PR by number. */
+    pull?: (repo: string, pr: number) => Promise<Known<OpenPull | null>>;
   } = {},
 ): Promise<Home> {
   const timers: Timer[] = [];
@@ -223,10 +235,11 @@ async function openHome(
     login: { providers: async () => known(["openai-codex"]) },
     github: {
       user: async () => known("octo"),
-      openPulls: async () => known(pulls),
+      openPulls: o.openPulls ?? (async () => known(pulls)),
+      ...(o.pull ? { pull: o.pull } : {}),
       openInBrowser: async () => ({ ok: true }),
     },
-    repo: { repo: async () => known("acme/widgets") },
+    repo: { repo: async () => o.repo?.() ?? known("acme/widgets") },
     clock: { now: () => NOW },
     reviews: rv.port,
     autoReview: { status: async () => unknown("not in this test") },
@@ -379,6 +392,28 @@ describe("the price, on rest", () => {
     await settle();
     expect(details(h.lines())).toMatch(/price unknown │/);
     expect(rowOf(h.lines(), 3)).not.toMatch(/\$/);
+  });
+
+  // A failed preview is no price for the head: the next rest on the PR, or a
+  // refresh, asks again. MUTATION: count an unknown quote as priced in
+  // HomeModel.rested and priceSelected — this fails.
+  it("a preview that failed is asked again on the next rest and on a refresh", async () => {
+    const h = await openHome();
+    await h.fire(PRICE_REST_MS);
+    h.rv.answer(3, { ok: false, why: "gh: HTTP 502" });
+    await settle();
+    await h.pi.key("alt+j");
+    await h.pi.key("alt+k");
+    await h.fire(PRICE_REST_MS);
+    expect(h.rv.asked).toEqual([3, 3]);
+    h.rv.answer(3, { ok: false, why: "gh: HTTP 502" });
+    await settle();
+    await h.pi.tool("home_refresh");
+    await h.fire(PRICE_REST_MS);
+    expect(h.rv.asked).toEqual([3, 3, 3]);
+    h.rv.answer(3);
+    await settle();
+    expect(details(h.lines())).toMatch(/~\$1\.33 · stops at \$2\.66 │/);
   });
 
   // The prototype's bug: a pricer still pending for a PR the cursor had left
@@ -569,6 +604,50 @@ describe("the review button", () => {
   });
 });
 
+describe("a PR past the list's cap", () => {
+  // MUTATION: refuse an unlisted number in HomeModel.review without reading
+  // it on its own (src/home/model.ts reach) - an open PR the capped list
+  // left out can never be reviewed, and this fails.
+  it("an explicit review request reads it on its own, lists it and reviews it", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const open = new Map<number, OpenPull | null>([[512, pull(512)]]);
+    const looked: number[] = [];
+    const h = await openHome(rv, {
+      posting: "never",
+      pull: async (_repo, pr) => {
+        looked.push(pr);
+        return known(open.get(pr) ?? null);
+      },
+    });
+    expect(await h.pi.tool("home_review_pr", { pr: 512 })).toMatch(
+      /the review of #512 started \(run r1/,
+    );
+    expect(looked).toEqual([512]);
+    expect(rv.starts).toEqual([{ repo: "acme/widgets", pr: 512, key: "key-512" }]);
+    expect(rowOf(h.lines(), 512)).toBeDefined();
+    // a refresh keeps it listed while it is open, and drops it once it is not
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 512)).toBeDefined();
+    open.set(512, null);
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 512)).toBeUndefined();
+  });
+
+  it("a number that is no open PR is refused as before; one GitHub cannot say about is unknown", async () => {
+    const rv = fakeReviewer({ instant: true });
+    let answer: Known<OpenPull | null> = known(null);
+    const h = await openHome(rv, { pull: async () => answer });
+    expect(await h.pi.tool("home_review_pr", { pr: 77 })).toBe(
+      "#77 is not listed: it is not an open pull request in acme/widgets, or the list is not known",
+    );
+    answer = unknown("gh failed: HTTP 502");
+    expect(await h.pi.tool("home_review_pr", { pr: 77 })).toBe(
+      "#77 is not in the list, and whether it is an open pull request in acme/widgets is unknown: gh failed: HTTP 502",
+    );
+    expect(rv.starts).toEqual([]);
+  });
+});
+
 describe("a failed or stopped run", () => {
   // MUTATION: leave a failed run's row as reviewing — this fails.
   it("a failed run says why, and the PR can be reviewed again", async () => {
@@ -615,6 +694,31 @@ describe("a failed or stopped run", () => {
     expect(await h.pi.tool("home_review_pr")).toMatch(/did not start: a review of PR/);
     expect(details(h.lines())).toMatch(/The last review stopped: a review of PR/);
   });
+
+  // A review stopped at its spend cap returns what it found before the stop
+  // and what it spent: the home says so, never "without a result".
+  // MUTATION: drop the `partial` branch in foldStatus (src/home/review.ts) —
+  // this fails.
+  it("a review that hit its spend cap says what it found and spent before the stop", async () => {
+    const h = await reviewing();
+    h.rv.statuses.set("r1", [
+      {
+        ...running("r1", 3),
+        state: "failed",
+        endedAt: NOW + 120_000,
+        result: { findings: FINDINGS.findings.slice(0, 2), costUsd: 2.7, partial: true },
+        errors: [],
+      },
+    ]);
+    await h.fire(STATUS_POLL_MS);
+    const lines = h.lines();
+    expect(flat(lines)).toMatch(
+      /#3 was only partly reviewed: it hit its spend cap of \$2\.66 \(spent \$2\.70\), with 2 findings written before the stop; its partial report is \/state\/home\/reviews\/acme-widgets\/pr-3\.md\. It can be reviewed again\./,
+    );
+    expect(flat(lines)).not.toMatch(/without a result/);
+    expect(details(lines)).toMatch(/✗ The last review stopped: it hit its spend cap of \$2\.66/);
+    expect(rowOf(lines, 3)).toMatch(/○ #3/);
+  });
 });
 
 describe("runs survive the home", () => {
@@ -622,9 +726,13 @@ describe("runs survive the home", () => {
     const rv = fakeReviewer({ instant: true });
     const first = await reviewing({ posting: "ask" }, rv);
     rv.statuses.set("r1", [running("r1", 3)]);
+    expect(rv.closes).toBe(0);
     await first.pi.emit("session_shutdown");
-    // the session's end never stops a review
+    // the session's end never stops a review; it lets go of the memory
+    // forward the port held for the home's reviews.
+    // MUTATION: drop the reviews.close call in HomeModel.dispose — this fails.
     expect(rv.stops).toEqual([]);
+    expect(rv.closes).toBe(1);
     expect(first.timers.every((t) => t.cancelled)).toBe(true);
 
     rv.registry = [done("r0", 2), running("r1", 3)];
@@ -653,6 +761,96 @@ describe("runs survive the home", () => {
     expect(asked).toEqual([]);
     expect(rv.starts).toHaveLength(1);
   });
+
+  // MUTATION: mark the repository attached in HomeModel.attach before its
+  // registry read lands — this fails.
+  it("a registry that could not be read is read again on the next refresh", async () => {
+    const rv = fakeReviewer({ instant: true });
+    rv.registry = [running("r1", 3)];
+    rv.statuses.set("r1", [running("r1", 3)]);
+    const read = rv.port.runs;
+    let locked = true;
+    rv.port.runs = async (repo) => (locked ? unknown("the registry is locked") : read(repo));
+    const h = await openHome(rv);
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+    locked = false;
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe(
+      "stopped the review of #3 (run r1)",
+    );
+    expect(rv.stops).toEqual(["r1"]);
+  });
+
+  // GitHub names one repository in any case, and the registry lists a run of
+  // `Acme/Widgets` under `acme/widgets` (home/reviews.ts `sameRepo`, the rule
+  // prTargetKey keys a PR's state by). MUTATION: compare the run's repo with
+  // the home's exactly in HomeModel.attach — the run is listed but dropped,
+  // and this fails.
+  it("re-attaches to a run started under another spelling of the repository", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const spelt = (s: ReviewRunStatus): ReviewRunStatus => ({ ...s, repo: "Acme/Widgets" });
+    rv.registry = [spelt(running("r1", 3))];
+    rv.statuses.set("r1", [spelt(running("r1", 3))]);
+    const h = await openHome(rv);
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe(
+      "stopped the review of #3 (run r1)",
+    );
+    expect(rv.stops).toEqual(["r1"]);
+  });
+});
+
+describe("a repository switch", () => {
+  // MUTATION: keep another repository's runs in HomeModel.runs when it
+  // attaches to a new one — this fails.
+  it("the previous repository's run is neither shown, stopped nor asked about under the new one", async () => {
+    const world = { repo: known("acme/widgets") as Known<string | null> };
+    const rv = fakeReviewer({ instant: true });
+    const h = await reviewing({ repo: () => world.repo }, rv);
+    rv.statuses.set("r1", [running("r1", 3)]);
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    world.repo = known("acme/gadgets");
+    await h.pi.tool("home_refresh");
+    const lines = h.lines();
+    expect(lines[0]).toMatch(/acme\/gadgets ─╮$/);
+    expect(rowOf(lines, 3)).toMatch(/○ #3/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe("no review of #3 is running");
+    expect(rv.stops).toEqual([]);
+    // the run goes on, out of this repository's view: its end asks nothing here
+    rv.statuses.set("r1", [done("r1", 3)]);
+    await h.fire(STATUS_POLL_MS);
+    expect(h.pi.selects).toEqual([]);
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+  });
+
+  // MUTATION: land the new repository in HomeModel.detect and keep the old
+  // one's lists until the new ones are read — this fails.
+  it("while the new repository's pull requests are read, the old one's rows are not offered", async () => {
+    const world = { repo: known("acme/widgets") as Known<string | null> };
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const rv = fakeReviewer({ instant: true });
+    const h = await openHome(rv, {
+      repo: () => world.repo,
+      openPulls: async (repo) => {
+        if (repo === "acme/gadgets") await gate;
+        return known([pull(1), pull(2), pull(3)]);
+      },
+    });
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+    world.repo = known("acme/gadgets");
+    const refreshing = h.pi.tool("home_refresh");
+    await settle();
+    const lines = h.lines();
+    expect(lines[0]).toMatch(/acme\/gadgets ─╮$/);
+    expect(rowOf(lines, 3)).toBeUndefined();
+    expect(await h.pi.tool("home_review_pr", { pr: 3 })).toMatch(/#3 is not listed/);
+    expect(rv.asked).toEqual([]);
+    release();
+    await refreshing;
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+  });
 });
 
 describe("a reviewed PR's findings in the chat", () => {
@@ -678,6 +876,25 @@ describe("a reviewed PR's findings in the chat", () => {
     expect(m.content).toMatch(/Full report: `\/state\/home\/reviews\/acme-widgets\/pr-2\.md`/);
     expect(await h.pi.tool("home_show_review", { pr: 2 })).toBe("the review of #2 is in the chat");
     expect(await h.pi.tool("home_show_review", { pr: 1 })).toBe("#1 has no review yet");
+  });
+
+  // Auto-review's status counts rounds, not findings, and a dry-run daemon
+  // records its review instead of posting it: nothing says the findings are
+  // on the pull request. MUTATION: say "its findings are on the pull
+  // request" in reviewMessage (src/home/review.ts) — this fails.
+  it("an auto-review round with no findings count never claims they are on the pull request", async () => {
+    const rv = fakeReviewer({ instant: true });
+    rv.port.autoRounds = async () =>
+      known(new Map([[2, { findings: null, high: null, by: "auto" as const, at: NOW }]]));
+    const h = await openHome(rv);
+    await h.pi.tool("home_select", { pr: 2 });
+    expect(details(h.lines())).toMatch(/Reviewed by auto-review · findings not listed here/);
+    expect(await h.pi.tool("home_show_review", { pr: 2 })).toBe("the review of #2 is in the chat");
+    const m = h.pi.sent[0] as { content: string };
+    expect(m.content).toBe(
+      "**#2 Change number 2** — reviewed by auto-review; its findings are not listed here.",
+    );
+    expect(text(h.lines())).not.toMatch(/on the pull request/);
   });
 });
 
@@ -708,6 +925,41 @@ describe("the posting rule after a review", () => {
     const h = await finish({ posting: "ask", select: (_t, options) => options[1] });
     expect(h.rv.posts).toEqual([FINDINGS.postFile]);
     expect(flat(h.lines())).toMatch(/Dry run: the review was recorded, not posted\./);
+  });
+
+  // A yes to "recorded, not sent" holds only while the install is in dry
+  // run: one that went live while the question was open is asked again, in
+  // the live words. MUTATION: post on the first yes in HomeModel.offerPost
+  // without reading dry_run again — this fails.
+  it("ask: a yes to a dry-run post is asked again when the install went live meanwhile", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const h = await reviewing(
+      {
+        posting: "ask",
+        select: (_t, options) => {
+          if (options[1]!.startsWith("Yes, post it (dry run")) {
+            // the install goes live while this question is open
+            rv.dry = known(false);
+            return options[1];
+          }
+          return options[0];
+        },
+      },
+      rv,
+    );
+    rv.statuses.set("r1", [done("r1", 3)]);
+    await h.fire(STATUS_POLL_MS);
+    expect(rv.posts).toEqual([]);
+    expect(h.pi.selects).toHaveLength(2);
+    expect(h.pi.selects[0]!.options[1]).toMatch(/^Yes, post it \(dry run/);
+    expect(h.pi.selects[1]!.title).toBe(
+      "Your install's dry_run changed while you were deciding. Post the review of #3 (acme/widgets) on GitHub as a comment-only review?",
+    );
+    expect(h.pi.selects[1]!.options).toEqual([
+      KEEP_IT_HERE,
+      "Yes, post it as a comment-only review",
+    ]);
+    expect(flat(h.lines())).toMatch(/The review of #3 stays here: nothing was posted\./);
   });
 
   it("ask: No keeps it here", async () => {

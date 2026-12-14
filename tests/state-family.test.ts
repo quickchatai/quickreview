@@ -68,12 +68,11 @@ describe("the state-machine family", () => {
     expect(ALL_PASSES[at + FAMILY.length]).toBe("pass-validate");
   });
 
-  // MUTATION: replace `...STATE_FAMILY,` in ALL_PASSES with the eight names
-  // written out — this fails.
+  // MUTATION: replace Object.keys(LENS_PLANNING) with a copied array — this fails.
   it("is declared once: passes.ts names each member a single time", () => {
     const src = readFileSync(join(ROOT, "packages", "pi-plugin", "src", "passes.ts"), "utf8");
     for (const lens of STATE_FAMILY) expect(src.split(`"${lens}"`).length - 1, lens).toBe(1);
-    expect(src).toContain("...STATE_FAMILY,");
+    expect(src).toMatch(/ALL_PASSES[^=]*= Object\.keys\(LENS_PLANNING\)/);
   });
 
   // MUTATION: give LENS_FAMILIES.state its own copy of the list — this fails.

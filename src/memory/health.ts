@@ -235,8 +235,11 @@ export interface CaseWritesStatus {
   failed: number;
   /** Since when the longest-owed case has been owed; null when none is. */
   oldest_owed_at: string | null;
-  /** The 60-day backfill: PRs covered, PRs left; null when it is off. */
-  backfill: { days: number; done: number; remaining: number } | null;
+  /** The 60-day backfill; null when it is off. `done` counts the PRs it
+   * covered, `given_up` the ones it took off its queue without covering them
+   * (comments never read — re-queued daily — or a capture that kept
+   * throwing), `remaining` the PRs still owed. */
+  backfill: { days: number; done: number; given_up: number; remaining: number } | null;
 }
 
 /** The [feedback] ledger's memory backlog, as the status block carries it. */
@@ -336,6 +339,32 @@ export function isAuthResult(c: CredentialStatus | null): boolean {
   return c !== null && (c.result === "auth_failed" || c.result === "no_key");
 }
 
+/** The credentials whose latest verdict is a refusal (or no key to send). A
+ * credential with no verdict is not counted. */
+export function refusedCredentials(
+  creds: Partial<Record<CredentialName, CredentialStatus | null>> | undefined,
+): CredentialName[] {
+  return CREDENTIALS.filter((n) => isAuthResult(creds?.[n] ?? null));
+}
+
+/** What is lost while these credentials are refused — the two are used by
+ * different readers and writers. The `memory_auth_failed` wake and the TUI's
+ * desktop alert both say it. */
+export function refusedCredentialEffects(refused: readonly CredentialName[]): string[] {
+  return [
+    ...(refused.includes("daemon")
+      ? [
+          "with the daemon key refused, rounds get no pinned head or recalled context (they run memory-less) and nothing the daemon records (feedback, finding cases) is written",
+        ]
+      : []),
+    ...(refused.includes("sessions")
+      ? [
+          "with the sessions' ovcli.conf refused, no session recalls or searches memory and the EOD curator writes no lesson",
+        ]
+      : []),
+  ];
+}
+
 /** `1h05m` / `12m` / `40s`. */
 export function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -363,6 +392,12 @@ export function servingPhrase(s: ServingStatus | null | undefined): string {
   if (!s || (s.ok !== false && s.since === null)) return "";
   return `; NOT SERVING search${s.since ? ` since ${s.since}` : ""}${s.reason ? ` — ${s.reason.slice(0, 200)}` : ""}`;
 }
+
+/** Where a person reads how the memory keys work and are placed: the
+ * published "Keys and confinement" section. A link, not a docs/ path — an
+ * npm install and the release image ship no docs/. */
+export const MEMORY_KEYS_DOC =
+  "https://github.com/quickchatai/quickreview/blob/main/docs/architecture/memory.md#keys-and-confinement";
 
 /** Why memory is off on a host with no Docker outside the release image
  * (src/runhost.ts): the line every reader shows for it, as it stands. */
@@ -523,39 +558,43 @@ export class MemoryHealthMonitor {
       this.log("memory health: beforeProbe threw (probing anyway)", err);
     }
     const started = this.now().getTime();
-    const answers = await Promise.all(
-      CREDENTIALS.map(async (name): Promise<[CredentialName, ProbeAnswer]> => {
+    // Each credential's answer is recorded the moment it arrives, so a
+    // request recorded after it (a newer verdict on the same key) is never
+    // overwritten while the other credential's probe is still out.
+    await Promise.all(
+      CREDENTIALS.map(async (name): Promise<void> => {
+        let answer: ProbeAnswer;
         try {
-          return [name, await this.deps.probes[name]()];
+          answer = await this.deps.probes[name]();
         } catch (err) {
-          return [
-            name,
-            {
-              result: "unreachable",
-              status: 0,
-              code: "transport",
-              ms: 0,
-              detail: err instanceof Error ? err.message : String(err),
-            },
-          ];
+          answer = {
+            result: "unreachable",
+            status: 0,
+            code: "transport",
+            ms: 0,
+            detail: err instanceof Error ? err.message : String(err),
+          };
         }
+        this.recordProbe(name, answer, this.now().getTime());
       }),
     );
     const t = this.now().getTime();
     this.probedOnce = true;
     this.lastProbeAt = t;
     this.lastProbeMs = t - started;
-    for (const [name, answer] of answers) {
-      this.creds[name] = { ...answer, at: new Date(t).toISOString(), source: "probe" };
-      if (answer.result !== "absent") {
-        this.count("probe", answer.result === "ok" ? "ok" : isAuthResult(this.creds[name]) ? "auth" : "failed");
-      }
-      if (name === "daemon" && answer.result === "ok") this.lastOkAt = t;
-      if (isProbeFailure(answer.result)) {
-        this.noteError(t, `probe:${name}`, answer.status, answer.code, answer.detail ?? answer.result);
-      }
-    }
     this.evaluate();
+  }
+
+  /** One credential's probe answer, at the time it arrived. */
+  private recordProbe(name: CredentialName, answer: ProbeAnswer, t: number): void {
+    this.creds[name] = { ...answer, at: new Date(t).toISOString(), source: "probe" };
+    if (answer.result !== "absent") {
+      this.count("probe", answer.result === "ok" ? "ok" : isAuthResult(this.creds[name]) ? "auth" : "failed");
+    }
+    if (name === "daemon" && answer.result === "ok") this.lastOkAt = t;
+    if (isProbeFailure(answer.result)) {
+      this.noteError(t, `probe:${name}`, answer.status, answer.code, answer.detail ?? answer.result);
+    }
   }
 
   /** One of the daemon's own requests (the client's `onRequest`). */
@@ -785,6 +824,7 @@ export class MemoryHealthMonitor {
     const open = this.incident ?? this.storedIncident;
     if (
       open &&
+      this.servingRecoveredFor(open) &&
       (s === "healthy" ||
         (s === "degraded" &&
           this.answeredSince(open) &&
@@ -806,6 +846,18 @@ export class MemoryHealthMonitor {
     // restarted more often than the ticket age would never get one at all).
     // `unknown` decides nothing either: a boot inside an incident keeps it on
     // file.
+  }
+
+  /** May `open` close as far as search is concerned? A `down` incident that
+   * began before this boot may have been a search outage, and the
+   * not-serving clock restarted with the daemon: with serving measured, only
+   * a measured `ok: true` proves search recovered. An incident this process
+   * opened carries its own not-serving clock, so it needs nothing more. */
+  private servingRecoveredFor(open: MemoryIncident): boolean {
+    if (!this.deps.serving || open.kind !== "down") return true;
+    const since = Date.parse(open.since);
+    const inherited = Number.isNaN(since) || since < this.bootAt;
+    return !inherited || this.servingOk === true;
   }
 
   /** Does either credential's latest probe read a failure? An answer on the
@@ -851,21 +903,13 @@ export class MemoryHealthMonitor {
       (n) => `  ${n === "daemon" ? "daemon key" : "sessions' ovcli.conf"}${this.deps.where?.[n] ? ` (${this.deps.where[n]})` : ""}: ${credentialPhrase(this.creds[n])}`,
     );
     const detail = `reviewer memory refuses a credential in use — ${authBad.map((n) => `${n} ${credentialPhrase(this.creds[n])}`).join("; ")}`;
-    // What is lost depends on WHICH credential is refused: the two are used by
-    // different readers and writers.
-    const effects = [
-      ...(authBad.includes("daemon")
-        ? ["with the daemon key refused, rounds get no pinned head or recalled context (they run memory-less) and nothing the daemon records (feedback, finding cases) is written"]
-        : []),
-      ...(authBad.includes("sessions")
-        ? ["with the sessions' ovcli.conf refused, no session recalls or searches memory and the EOD curator writes no lesson"]
-        : []),
-    ];
+    // What is lost depends on WHICH credential is refused.
+    const effects = refusedCredentialEffects(authBad);
     const fired = this.fire(MEMORY_WAKE.auth, detail, [
       "MEMORY AUTH FAILED — reviewer memory is refusing a credential the review system uses.",
       ...lines,
       `Since ${this.incident?.since ?? new Date(this.stateSince).toISOString()}. Rounds are NOT blocked — but ${effects.join("; and ")}, until this is fixed.`,
-      "Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (docs/companion-memory-access.md). Never mint or rotate a key from a session.",
+      `Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (${MEMORY_KEYS_DOC}). Never mint or rotate a key from a session.`,
       this.whoSees(),
     ].join("\n"));
     // An undelivered wake stays due: the next evaluation raises it again.
@@ -875,7 +919,10 @@ export class MemoryHealthMonitor {
   /** Who sees an incident, and how often the wake repeats — from the settings
    * in force, never a fixed promise. */
   private whoSees(): string {
-    return `A person sees this on the TUI board and in \`qcr status\` (status.json \`memory\`), and the TUI files a tracker ticket once the incident is older than \`[memory] incident_ticket_after_min\`. Re-raised every ${fmtDuration(this.rewakeMs)} while it lasts.`;
+    // The TUI files a ticket only into a wayfinder tracker its own `[sink]`
+    // names, a setting this monitor never reads — so the ticket is stated as
+    // conditional.
+    return `A person sees this on the TUI board and in \`qcr status\` (status.json \`memory\`); where the TUI has a wayfinder issue tracker (\`[sink] kind = "wayfinder"\`), it also files a tracker ticket once the incident is older than \`[memory] incident_ticket_after_min\`. Re-raised every ${fmtDuration(this.rewakeMs)} while it lasts.`;
   }
 
   private downWakes(t: number): void {

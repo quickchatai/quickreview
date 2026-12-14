@@ -1,4 +1,4 @@
-// The disk guard (docs/archiving.md §7.7, acceptance 8). Before
+// The disk guard. Before
 // each file, statfs on both mounts: the archive mount needs the file's size
 // plus `disk_headroom_gb`, the state mount the headroom. Short of it, NO file
 // is started (`held_reason: disk_low`) and the `archive_disk_low` WAKE fires
@@ -37,6 +37,30 @@ const fixture = (): PrFixture => {
   return f;
 };
 
+/** A second closed PR, closed later than f (so queued after it), whose one
+ * transcript ("x\n") is small enough to fit beside the headroom. */
+function smallPr(f: PrFixture): { pr: number; rel: string } {
+  const pr = 5501;
+  const closed = T0 - 14.5 * DAY;
+  f.clock.ms = closed - 60_000;
+  f.store.upsertPr({
+    number: pr,
+    state: "closed",
+    head_sha: "def",
+    title: "small",
+    author: "a",
+    trigger_ts: null,
+    stale_recheck: 0,
+    migration_gate: 0,
+  });
+  f.clock.ms = closed;
+  f.store.logEvent("pr_closed", pr, { merged: true });
+  f.clock.ms = T0;
+  const rel = `state/pi-sessions/pr-${pr}/2026-10-05T10-00-00_s.jsonl`;
+  put(f.root, rel, "x\n", closed - DAY);
+  return { pr, rel };
+}
+
 const diskWakes = (f: PrFixture): number =>
   f.store.anomalies().filter((x) => x.kind === "archive_disk_low").length;
 const untouched = (f: PrFixture): void => {
@@ -47,7 +71,7 @@ const untouched = (f: PrFixture): void => {
   ).toEqual([]);
 };
 
-describe("the disk guard (acceptance 8)", () => {
+describe("the disk guard", () => {
   it("both kinds are deliberate wakes", () => {
     expect(wakeKinds()).toContain("archive_disk_low");
     expect(anomalySeverity("archive_disk_low")).toBe("wake");
@@ -127,26 +151,7 @@ describe("the disk guard (acceptance 8)", () => {
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const f = fixture();
-      // A second closed PR, closed later (so queued after f's), whose one
-      // transcript is small enough to fit.
-      const small = 5501;
-      const closed = T0 - 14.5 * DAY;
-      f.clock.ms = closed - 60_000;
-      f.store.upsertPr({
-        number: small,
-        state: "closed",
-        head_sha: "def",
-        title: "small",
-        author: "a",
-        trigger_ts: null,
-        stale_recheck: 0,
-        migration_gate: 0,
-      });
-      f.clock.ms = closed;
-      f.store.logEvent("pr_closed", small, { merged: true });
-      f.clock.ms = T0;
-      const smallRel = `state/pi-sessions/pr-${small}/2026-10-05T10-00-00_s.jsonl`;
-      put(f.root, smallRel, "x\n", closed - DAY);
+      const { pr: small, rel: smallRel } = smallPr(f);
       // 100 bytes over the headroom: the tick-level check passes, every one
       // of f's transcripts is bigger than 100 bytes, the small one is not.
       let free = HEADROOM + 100;
@@ -182,6 +187,35 @@ describe("the disk guard (acceptance 8)", () => {
         f.clock.ms += 60_000;
         await a.tick();
         expect(diskWakes(f)).toBe(2);
+      } finally {
+        a.stop();
+      }
+    },
+  );
+
+  it(
+    "a PR waiting on one too-large file goes after the others at every new plan — one PR a tick never starves the rest",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      const { pr: small, rel: smallRel } = smallPr(f);
+      // One PR a tick; room for the headroom and the small file, none of f's.
+      const a = onArchiver(
+        f,
+        { max_prs_per_tick: 1 },
+        { statfs: async () => ({ bavail: HEADROOM + 100, bsize: 1 }) },
+      );
+      try {
+        // The first tick's one PR is f, the oldest: its first file does not fit.
+        await a.tick();
+        expect(archiveRow(f.store, small)).toBeNull();
+        expect(a.status().files).toMatchObject({ prs_started: 1, prs_partial: 1 });
+        // The next tick plans afresh, and the small PR comes before f.
+        f.clock.ms += PLAN_REFRESH_MS;
+        expect((await a.tick()).planned).toBe(true);
+        expect(archiveRow(f.store, small)?.state).toBe("archived");
+        expect(existsSync(join(f.root, smallRel))).toBe(false);
+        untouched(f);
       } finally {
         a.stop();
       }

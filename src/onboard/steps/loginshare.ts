@@ -13,7 +13,9 @@
 //             cap), or nothing is written.
 //   restart   a stack brought up before is recreated, so the daemon has the
 //             mount and reads the config at boot (its volumes, so its data,
-//             are kept). A first switch-on's bring-up starts it this way.
+//             are kept): after a write, and on a later run whose daemon does
+//             not yet review on the login. A first switch-on's bring-up
+//             starts it this way.
 //   proof     a stack brought up before keeps its image pin and its extracted
 //             docker-compose.yml, which may be an older release's. So the
 //             compose file must define the mount before anything is written,
@@ -234,7 +236,11 @@ export function loginShareStep(o: LoginShareOptions = {}): OnboardingStep {
       ];
       const changed = patched !== null || nextEnv !== envText;
       if (typeof ctx.choices[BROUGHT_UP_CHOICE_KEY] === "string") {
-        if (changed) {
+        // A run that wrote nothing asks the daemon first: one on the login
+        // needs no recreate. One that is not (an earlier run wrote the files
+        // and its recreate failed) is recreated now, as after a write.
+        let daemon = changed ? null : await daemonLoginCheck(ctx.adapters.runner, root);
+        if (daemon === null || !daemon.ok) {
           // the mount and the config are read when the container starts
           const r = await ctx.adapters.runner.run(
             "docker",
@@ -245,9 +251,9 @@ export function loginShareStep(o: LoginShareOptions = {}): OnboardingStep {
               "daemon",
               `\`docker compose up -d --force-recreate ${DAEMON_SERVICE}\` exited ${r.code}: ${firstLine(r.stderr || r.stdout)}`,
             );
+          // a stack brought up before says so itself, or the step is not done
+          daemon = await daemonLoginCheck(ctx.adapters.runner, root);
         }
-        // a stack brought up before says so itself, or the step is not done
-        const daemon = await daemonLoginCheck(ctx.adapters.runner, root);
         checks.push(daemon);
         if (!daemon.ok) return { ok: false, checks };
       }

@@ -131,16 +131,15 @@ describe("the scan leaf runner under [engine] runtime", () => {
     }
   });
 
-  it("refuses every case on sdk, without starting a leaf", async () => {
+  // MUTATION: refuse the case when no SDK leaves are handed in — this fails.
+  it("with no SDK leaves (the companion's pi) every case on a valid config runs as a child pi leaf", async () => {
     const i = inner();
     const env = envWith(`${FIXTURE}\n[engine]\nruntime = "sdk"\n`);
-    const out = await scanLeafRunner(i.runner, ROOT, env).run(spec, new AbortController().signal);
-    expect(out).toMatchObject({
-      ok: false,
-      reason: expect.stringMatching(/not available on the scan route/),
-      cost_usd: 0,
-    });
-    expect(i.calls()).toBe(0);
+    const runner = scanLeafRunner(i.runner, ROOT, env);
+    const signal = new AbortController().signal;
+    expect(await runner.run(spec, signal)).toEqual({ ok: false, reason: "inner" });
+    expect(await runner.run(spec, signal)).toEqual({ ok: false, reason: "inner" });
+    expect(i.calls()).toBe(2);
   });
 
   it("runs on the driver's SDK leaves on sdk, built once and never on the process runner", async () => {

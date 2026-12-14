@@ -21,11 +21,14 @@
 // every other ordinary wake, oldest first — a ci or base-advance recheck
 // among them. Their rendered question remains durably owed independently of
 // this capped queue and the receipt sweep restores it. A burst of author replies is
-// delivered in chunks of at most MAX_AUTHOR_REPLIES_PER_DELIVERY, so the
-// never-evicted backlog cannot grow one prompt without bound.
+// delivered in chunks of at most MAX_AUTHOR_REPLIES_PER_DELIVERY and at most
+// MAX_DELIVERY_WIRE_BYTES, so the never-evicted backlog cannot grow one prompt
+// without bound.
 import { randomUUID } from "node:crypto";
+import { MAX_LINE_BYTES } from "./ipc/protocol.js";
 import type { WakeBatch } from "./ipc/workerspec.js";
 import { AUTHOR_REPLY_WAKE_HEADING } from "./pingpong.js";
+import { parseRecheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   AUTHOR_REPLY_WAKE_REASON,
   OPERATOR_RECOVERED_WAKE_PREFIX,
@@ -38,6 +41,12 @@ import {
 /** The most author replies one coalesced delivery carries. A longer backlog
  * goes in several runs, oldest first, so the prompt stays bounded. */
 export const MAX_AUTHOR_REPLIES_PER_DELIVERY = 10;
+
+/** The most one coalesced delivery may take as a JSON string. A worker takes
+ * its delivery as the answer to `wakes.take`, one IPC line of at most
+ * MAX_LINE_BYTES, and drops the connection on a longer one; this leaves room
+ * for the answer around the message. A single wake goes alone whatever its size. */
+export const MAX_DELIVERY_WIRE_BYTES = MAX_LINE_BYTES - 16 * 1024;
 
 export interface WakeDeps {
   store: StateStore;
@@ -81,13 +90,7 @@ export async function wakeOrHold(
       return hold(deps, pr, message, reason);
     })();
     if (id === null) return "held";
-    if (
-      (opts.deferWhilePaused && store.getPr(pr)?.paused) ||
-      store.hasRunningRound(pr) ||
-      store.blockingSessionCommand(`pr-${pr}`) ||
-      store.hostLease(pr) ||
-      store.openReviewFailure(pr)
-    )
+    if ((opts.deferWhilePaused && store.getPr(pr)?.paused) || deliveryBlocked(store, pr))
       return "held";
     // No network/process action runs inside the claim transaction.
     const flushed = await flushHeldWakeBatches(deps, pr);
@@ -103,12 +106,7 @@ export async function wakeOrHold(
     store.logEvent("wake_deferred_paused", pr, { reason });
     return "held";
   }
-  if (
-    !store.hasRunningRound(pr) &&
-    !store.blockingSessionCommand(`pr-${pr}`) &&
-    !store.hostLease(pr) &&
-    !store.openReviewFailure(pr) // owed review work keeps conversation behind it
-  ) {
+  if (!deliveryBlocked(store, pr)) {
     // An existing backlog goes first (arrival order): queue behind it and
     // flush oldest-first, rather than letting this wake take the slot ahead of
     // wakes still waiting for the stranded-wake sweep. The flush may carry
@@ -148,6 +146,18 @@ export async function wakeOrHold(
   return "held";
 }
 
+/** Does anything keep a wake from being delivered to the PR's session now: a
+ * running round, a command holding the session slot, a host lease, or owed
+ * review work (which keeps conversation behind it)? */
+function deliveryBlocked(store: StateStore, pr: number): boolean {
+  return (
+    store.hasRunningRound(pr) ||
+    !!store.blockingSessionCommand(`pr-${pr}`) ||
+    !!store.hostLease(pr) ||
+    !!store.openReviewFailure(pr)
+  );
+}
+
 /** Is this exact wake still held? Absence alone never proves delivery. */
 function stillHeld(store: StateStore, pr: number, id: number): boolean {
   return store.heldWakes(pr).some((wake) => wake.id === id);
@@ -178,7 +188,10 @@ function hold(deps: WakeDeps, pr: number, message: string, reason: string): numb
         fingerprint: wake.released_recheck,
         re_raised_by: wake.re_raised_by_reconcile ? "reconcile_backstop" : null,
       });
-      // A ci or base-advance recheck has no sweep to ask it again: a
+      // A released recheck the push backstop does not re-raise: a ci or
+      // base-advance nudge keeps its claim and saved payload (the receipt
+      // sweep delivers it again) and is never released here, so this is one
+      // whose claim was already gone, with no saved payload behind it — a
       // post-approval audit that will now run only if the same webhook comes
       // back. Recorded where the daily heartbeat reads it (quiet grade —
       // `anomalies.ts` lists it nowhere), never silent.
@@ -187,7 +200,7 @@ function hold(deps: WakeDeps, pr: number, message: string, reason: string): numb
           RECHECK_WAKE_DROPPED_KIND,
           pr,
           null,
-          `held-wake cap evicted ${wake.reason} nudge ${wake.id} (${wake.released_recheck}); its claim is released, but no sweep re-raises a ${wake.reason} recheck — only an identical webhook asks it again`,
+          `held-wake cap evicted ${wake.reason} nudge ${wake.id} (${wake.released_recheck}); its claim is released, but its push backstop does not re-raise it and no saved payload remains — only an identical webhook asks it again`,
         );
     }
     // Structurally impossible (the store never selects an author reply or an
@@ -248,17 +261,26 @@ export function withRepoFacts(wake: string, facts: string): string {
   return facts ? `${wake.replace(/\s+$/, "")}${facts}` : wake;
 }
 
-function leadingDeliveryCount(wakes: PendingWakeRow[]): number {
+/** How many of the oldest wakes go out as one delivery: a run of author replies,
+ * up to MAX_AUTHOR_REPLIES_PER_DELIVERY and while the coalesced message stays
+ * within MAX_DELIVERY_WIRE_BYTES; any other wake alone. */
+function leadingDeliveryCount(pr: number, wakes: PendingWakeRow[]): number {
   if (wakes.length === 0) return 0;
   if (!isAuthorReplyWake(wakes[0]!)) return 1;
   let count = 1;
   while (
     count < wakes.length &&
     count < MAX_AUTHOR_REPLIES_PER_DELIVERY &&
-    isAuthorReplyWake(wakes[count]!)
+    isAuthorReplyWake(wakes[count]!) &&
+    wireBytes(deliveryPayload(pr, wakes.slice(0, count + 1))) <= MAX_DELIVERY_WIRE_BYTES
   )
     count++;
   return count;
+}
+
+/** A message's size as the JSON string it travels as. */
+function wireBytes(message: string): number {
+  return Buffer.byteLength(JSON.stringify(message));
 }
 
 /** A unit an earlier flusher claimed and never acked comes back as that same unit,
@@ -326,7 +348,7 @@ function claimNextDelivery(
   // A paused PR's recheck nudges wait for the resume; the rest go now.
   const skip = store.getPr(pr)?.paused ? RECHECK_WAKE_PREFIX : undefined;
   const queued = store.heldWakes(pr, skip);
-  const batchSize = retryBatchCount(queued) ?? leadingDeliveryCount(queued);
+  const batchSize = retryBatchCount(queued) ?? leadingDeliveryCount(pr, queued);
   if (batchSize === 0) return null;
   const token = randomUUID();
   const wakes = store.claimHeldWakeBatch(
@@ -351,21 +373,64 @@ function claimNextDelivery(
  * oldest unit first, never overtaken), the same lease, and a batch id that names its
  * wakes, so a worker that died after delivering a batch but before acking it does not
  * deliver it twice: its successor finds the id's marker in the session JSONL.
+ *
+ * The ack is the delivery of every recheck question in the batch, recorded on its
+ * claim with the ack itself: the question went out inside the round's command, so no
+ * command carries its marker for the receipt sweep to find, and without the record
+ * the sweep would read "never delivered" and ask it again (or release a push claim).
+ * The injecting flush records nothing of the kind: it hands a wake to a command
+ * slot that may yet fail, and the sweep reads that command.
+ *
+ * Every wake is about the head the PR row holds: the host revives a wake's
+ * checkout at it (src/worker-session-host.ts). A worker takes held wakes after
+ * its own turn, in the checkout that turn read, which a push landing meanwhile
+ * leaves at another head. So the worker is given them only while the checkout
+ * is at the row's head (`checkoutHead`); otherwise they stay held, and go out
+ * once the worker has exited, through the host's wake path, which revives the
+ * checkout at the row's head. A checkout head that cannot be read proves
+ * nothing, and holds them too.
  */
 export class HeldWakeHandoff {
-  private readonly out = new Map<string, { pr: number; ids: number[]; token: string }>();
+  private readonly out = new Map<
+    string,
+    { pr: number; ids: number[]; token: string; rechecks: string[] }
+  >();
 
-  constructor(private readonly store: StateStore) {}
+  constructor(
+    private readonly store: StateStore,
+    private readonly opts: {
+      /** The commit the PR's checkout is at now, or null when it cannot be
+       * read. Omitted: the checkout is not asked (a host with no checkout). */
+      checkoutHead?: (pr: number) => Promise<string | null>;
+    } = {},
+  ) {}
 
   /** The shape `WorkerSupervisorDeps.wakes` takes: a request names its PR in its context. */
   forWorker(): {
-    take(ctx: { pr: number }): WakeBatch[];
+    take(ctx: { pr: number }): Promise<WakeBatch[]>;
     ack(ctx: { pr: number }, id: string): void;
   } {
     return {
-      take: (ctx) => this.take(ctx.pr),
+      take: async (ctx) => ((await this.checkoutAtRowHead(ctx.pr)) ? this.take(ctx.pr) : []),
       ack: (ctx, id) => this.ack(ctx.pr, id),
     };
+  }
+
+  /** May the worker be given the PR's held wakes: is its checkout at the head
+   * the PR row holds? True with nothing held (nothing is read), or with no
+   * checkout reader. */
+  private async checkoutAtRowHead(pr: number): Promise<boolean> {
+    const read = this.opts.checkoutHead;
+    if (read === undefined || !this.store.hasHeldWakes(pr)) return true;
+    const want = (this.store.getPr(pr)?.head_sha ?? "").toLowerCase();
+    const at = await read(pr).catch(() => null);
+    if (want !== "" && at !== null && at.toLowerCase() === want) return true;
+    this.store.logEvent("wakes_held_checkout_behind", pr, {
+      checkout_head: at,
+      pr_head: want === "" ? null : want,
+      held: this.store.heldWakes(pr).length,
+    });
+    return false;
   }
 
   /** The PR's next delivery unit, or none. One at a time: the worker takes again after its ack. */
@@ -373,13 +438,15 @@ export class HeldWakeHandoff {
     const claimed = claimNextDelivery(this.store, pr);
     if (!claimed) return [];
     const id = `held.${claimed.ids.join(".")}`;
-    this.out.set(id, { pr, ids: claimed.ids, token: claimed.token });
-    if (claimed.wakes.length > 1)
-      this.store.logEvent("wakes_coalesced", pr, {
-        ids: claimed.ids,
-        count: claimed.wakes.length,
-        reasons: claimed.wakes.map((wake) => wake.reason),
-      });
+    // The recheck claims this delivery answers: a recheck nudge carries its
+    // claim's marker (`stampPrompt`), and only this PR's counts.
+    const rechecks = claimed.wakes.flatMap((wake) => {
+      if (!wake.reason.startsWith(RECHECK_WAKE_PREFIX)) return [];
+      const claim = parseRecheckPromptMarker(wake.payload);
+      return claim && claim.pr === pr ? [claim.fingerprint] : [];
+    });
+    this.out.set(id, { pr, ids: claimed.ids, token: claimed.token, rechecks });
+    logCoalesced(this.store, pr, claimed.ids, claimed.wakes);
     return [{ id, message: claimed.payload }];
   }
 
@@ -388,7 +455,15 @@ export class HeldWakeHandoff {
     const taken = this.out.get(id);
     if (!taken || taken.pr !== pr) throw new Error(`no wake delivery ${id} is out for #${pr}`);
     this.out.delete(id);
-    if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) {
+    // Immediate: it reads the batch's ownership, then writes.
+    const acked = this.store.db
+      .transaction((): boolean => {
+        if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) return false;
+        for (const fingerprint of taken.rechecks) this.store.markRecheckReceipt(pr, fingerprint);
+        return true;
+      })
+      .immediate();
+    if (!acked) {
       this.store.logEvent("wake_ack_lost", pr, { ids: taken.ids, via: "worker" });
       return;
     }
@@ -399,6 +474,21 @@ export class HeldWakeHandoff {
       via: "worker",
     });
   }
+}
+
+/** One telemetry shape for a delivery that carried several wakes. */
+function logCoalesced(
+  store: WakeDeps["store"],
+  pr: number,
+  ids: number[],
+  wakes: { reason: string }[],
+): void {
+  if (wakes.length > 1)
+    store.logEvent("wakes_coalesced", pr, {
+      ids,
+      count: wakes.length,
+      reasons: wakes.map((wake) => wake.reason),
+    });
 }
 
 async function flushHeldWakeBatches(
@@ -438,13 +528,7 @@ async function flushHeldWakeBatches(
       }
       delivered += wakes.length;
       deliveredIds.push(...ids);
-      if (wakes.length > 1) {
-        store.logEvent("wakes_coalesced", pr, {
-          ids,
-          count: wakes.length,
-          reasons: wakes.map((wake) => wake.reason),
-        });
-      }
+      logCoalesced(store, pr, ids, wakes);
       // `inject` transferred ownership into the one durable session-command
       // slot. Stop here: deleting the upstream rows is safe, but a second
       // inject before the slot acks would put two instructions in flight.

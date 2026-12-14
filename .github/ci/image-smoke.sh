@@ -5,14 +5,18 @@
 #   .github/ci/image-smoke.sh <image>
 #
 # No model, no network, no secrets, no GitHub token: every call runs the way
-# the host wrapper runs one (--rm --init, the caller's uid, --cap-drop ALL,
-# no-new-privileges, the repo mounted read-only) and none of them reaches pi.
+# the host wrapper runs one (--rm --init, --cap-drop ALL, no-new-privileges,
+# the repo mounted read-only) and none of them reaches pi. The review starts as
+# the wrapper starts a model-reaching call: root with only CAP_SETUID and
+# CAP_SETGID, in the login group, dropping to the caller's uid inside
+# (docker/entrypoint.sh); every other call starts as the caller.
 #
 #   1. version      `version --json` names the image, the schema versions and
 #                   the pi pin, and the pin is the one config.example.toml has.
 #   2. schema       the review payload of step 3 carries the schema_version
 #                   that step 1 announced (and validates in tests/json-contract).
-#   3. review       `review --preview --json` on a throwaway fixture repo.
+#   3. review       `review --preview --json` on a throwaway fixture repo,
+#                   through the root start and the drop to the caller's uid.
 #   4. wrapper      `install` prints the host wrapper's installer; piped to sh
 #                   with HOME in a temp dir it must write an executable
 #                   ~/.local/bin/qcr that parses and is pinned to this image.
@@ -40,6 +44,20 @@ step() { echo "== $*" >&2; }
 qcr() {
   docker run --rm -i --init --user "$(id -u):$(id -g)" \
     --cap-drop ALL --security-opt no-new-privileges "$@"
+}
+
+# A model-reaching call, as the wrapper starts it (scripts/qcr-host.sh): root
+# with only SETUID/SETGID, the run uid the caller's (1000 for a root caller,
+# which the image refuses as a run uid), and the login group.
+qcr_split() {
+  local run_uid run_gid
+  run_uid="$(id -u)"
+  run_gid="$(id -g)"
+  [ "$run_uid" != 0 ] || run_uid=1000
+  [ "$run_gid" != 0 ] || run_gid=1000
+  docker run --rm -i --init --user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+    -e "QCR_RUN_UID=$run_uid" -e "QCR_RUN_GID=$run_gid" --security-opt no-new-privileges \
+    --group-add 4747 -e QCR_LOGIN_GID=4747 "$@"
 }
 
 # ---- 1. version --------------------------------------------------------------
@@ -74,7 +92,7 @@ printf 'a\nb\n' >"$repo/a.txt"
 git_fixture commit -qam feat
 chmod -R a+rX "$repo"
 # A bare image has no config home: the baked example is the config here.
-preview="$(qcr -v "$repo:/repo:ro" -w /repo -e QCR_CONFIG=/opt/qcr/config.example.toml \
+preview="$(qcr_split -v "$repo:/repo:ro" -w /repo -e QCR_CONFIG=/opt/qcr/config.example.toml \
   "$IMAGE" review --preview --json)" ||
   fail "review --preview --json exited non-zero"
 echo "$preview" >&2

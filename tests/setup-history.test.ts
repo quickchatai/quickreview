@@ -19,11 +19,12 @@ import {
   HISTORY_DIGEST_FILE,
   HISTORY_THEMES_FILE,
   MAX_THEMES,
+  historyPage,
   leaksIn,
   readHistoryThemes,
   themeEntryText,
 } from "../src/setup/history.js";
-import { buildEngine, toolDefinitions } from "../extensions/setup.js";
+import { buildEngine, renderHistory, toolDefinitions } from "../extensions/setup.js";
 
 let dir: string;
 beforeEach(() => {
@@ -81,12 +82,16 @@ const RAW_1 =
 const RAW_2 =
   "[feedback] the reviewer keeps flagging logging calls that our style guide explicitly allows here";
 
+/** The default digest's `generated_at` — what a save names as the digest it
+ * was condensed from. */
+const AT = "2026-09-29T12:00:00.000Z";
+
 function digest(over: Partial<ReviewHistoryDigest> = {}): ReviewHistoryDigest {
   return {
     kind: DIGEST_KIND,
     version: DIGEST_VERSION,
     repo: "example-org/example-app",
-    generated_at: "2026-09-29T12:00:00.000Z",
+    generated_at: AT,
     window: { since: "2026-03-29T12:00:00.000Z", until: "2026-09-29T12:00:00.000Z", months: 6 },
     human: {
       prs_enumerated: 2,
@@ -188,7 +193,7 @@ describe("reading the digest", () => {
       summary: null,
       themes: null,
     });
-    const r = await e.saveHistoryThemes(GOOD);
+    const r = await e.saveHistoryThemes(GOOD, AT);
     expect(r).toEqual({ ok: false, errors: [expect.stringMatching(/qcr history pull/)] });
   });
 
@@ -210,10 +215,74 @@ describe("reading the digest", () => {
       section: "human",
       total: 2,
       offset: 1,
-      lines: ["#11 review [COMMENTED] @quinnx: Needs a test for the empty cart."],
+      lines: ["#11 review [COMMENTED] reviewer-2: Needs a test for the empty cart."],
     });
     expect(e.history({ section: "rounds" }).page!.lines[0]).toMatch(/^#12 round 1 REQUEST_CHANGES/);
     expect(e.history({ section: "feedback", limit: 500 }).page!.lines).toHaveLength(1);
+  });
+
+  // MUTATION: print `@${c.author}` again in historyPage — this fails.
+  it("a page names no author: each login is a stable reviewer-N, in the author slot and in a body's @mention", () => {
+    const { e, put } = engine(null);
+    const d = digest();
+    d.human.comments[0]!.body = `${RAW_1} cc @QuinnX`;
+    put(d);
+    const human = e.history({ section: "human" }).page!.lines;
+    const feedback = e.history({ section: "feedback" }).page!.lines;
+    expect(human).toEqual([
+      `#12 inline pay/charge.py [CHANGES_REQUESTED] reviewer-1: ${RAW_1} cc @reviewer-2`,
+      "#11 review [COMMENTED] reviewer-2: Needs a test for the empty cart.",
+    ]);
+    expect(feedback).toEqual([`#12 feedback_comment 2026-09-02T00:00:00Z reviewer-2: ${RAW_2}`]);
+    for (const who of ["rev-alpha", "quinnx"])
+      expect([...human, ...feedback].join("\n").toLowerCase()).not.toContain(who);
+  });
+
+  // MUTATION: format `d.human.comments` whole and slice the lines after — this fails.
+  it("a page formats only its own items, never the rest of the half", () => {
+    const d = digest();
+    // The first comment is off the page: its body is counted when read.
+    let offPageReads = 0;
+    const offPage = { ...d.human.comments[0]! };
+    Object.defineProperty(offPage, "body", {
+      get: () => {
+        offPageReads++;
+        return RAW_1;
+      },
+    });
+    d.human.comments = [offPage, d.human.comments[1]!];
+    expect(historyPage(d, "human", 1, 1)).toEqual({
+      total: 2,
+      offset: 1,
+      lines: ["#11 review [COMMENTED] reviewer-2: Needs a test for the empty cart."],
+    });
+    expect(offPageReads).toBe(0);
+  });
+
+  // MUTATION: drop `d.problems.length === 0` from summarize's `empty` — this fails.
+  it("a pull that read nothing and had problems is UNKNOWN, never an empty history to save", () => {
+    const { e, put } = engine(null);
+    put(
+      digest({
+        human: {
+          prs_enumerated: 0,
+          prs_scanned: 0,
+          prs_missing: 0,
+          truncated: false,
+          comments: [],
+        },
+        rounds: [],
+        feedback: [],
+        problems: ["merged-PR search failed (is:pr is:merged): HTTP 502"],
+      }),
+    );
+    const h = e.history();
+    expect(h.summary).toMatchObject({ empty: false, human_comments: 0, rounds: 0, feedback: 0 });
+    const out = renderHistory(h);
+    expect(out).not.toMatch(/EMPTY history/);
+    expect(out).not.toMatch(/Save an empty theme list/);
+    expect(out).toMatch(/history is UNKNOWN, not empty/);
+    expect(out).toMatch(/qcr history pull/);
   });
 });
 
@@ -222,7 +291,7 @@ describe("saving themes", () => {
     const mem = new MemFake();
     const { e, put } = engine(mem);
     put(digest());
-    const r = await e.saveHistoryThemes(GOOD);
+    const r = await e.saveHistoryThemes(GOOD, AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 2, retired: 0, problems: [] } });
 
     // Memory: exactly the two theme entries, tagged #history, built from theme fields only.
@@ -258,7 +327,7 @@ describe("saving themes", () => {
         weight: 1,
       },
     ];
-    const q = await e.saveHistoryThemes(quoting);
+    const q = await e.saveHistoryThemes(quoting, AT);
     expect(q).toEqual({
       ok: false,
       errors: [expect.stringMatching(/^themes\[0\] quotes a raw review comment/)],
@@ -272,19 +341,91 @@ describe("saving themes", () => {
         weight: 1,
       },
     ];
-    expect((await e.saveHistoryThemes(feedbackQuote)).ok).toBe(false);
+    expect((await e.saveHistoryThemes(feedbackQuote, AT)).ok).toBe(false);
     const naming = [
       { title: "Tests", summary: "quinnx wants tests for empty carts", source: "human", weight: 1 },
     ];
-    expect(await e.saveHistoryThemes(naming)).toEqual({
+    expect(await e.saveHistoryThemes(naming, AT)).toEqual({
       ok: false,
       errors: [expect.stringMatching(/names a comment author \(quinnx\)/)],
     });
-    expect((await e.saveHistoryThemes([{ ...naming[0], summary: "@rev-alpha asks" }])).ok).toBe(
+    expect((await e.saveHistoryThemes([{ ...naming[0], summary: "@rev-alpha asks" }], AT)).ok).toBe(
       false,
     );
     expect(mem.ops).toEqual([]);
     expect(readHistoryThemes(stateHomeFs(join(dir, "state")))).toBeNull();
+  });
+
+  // MUTATION: drop the `generated_at` comparison from saveHistoryThemes — this fails.
+  it("a save names the digest it was condensed from; another digest in the state home refuses it", async () => {
+    const mem = new MemFake();
+    const { e, put, state } = engine(mem);
+    put(digest());
+    expect(await e.saveHistoryThemes(GOOD, undefined)).toEqual({
+      ok: false,
+      errors: [expect.stringMatching(/no `digest`/)],
+    });
+    // The owner pulled again while the companion was condensing the old digest.
+    put(digest({ generated_at: "2026-09-30T08:00:00.000Z" }));
+    expect(await e.saveHistoryThemes(GOOD, AT)).toEqual({
+      ok: false,
+      errors: [
+        expect.stringMatching(
+          /condensed from the digest of 2026-09-29T12:00:00\.000Z.*now holds the digest of 2026-09-30T08:00:00\.000Z/,
+        ),
+      ],
+    });
+    expect(mem.ops).toEqual([]);
+    expect(readHistoryThemes(state)).toBeNull();
+    const r = await e.saveHistoryThemes(GOOD, "2026-09-30T08:00:00.000Z");
+    expect(r.ok).toBe(true);
+    expect(readHistoryThemes(state)!.digest_generated_at).toBe("2026-09-30T08:00:00.000Z");
+  });
+
+  // MUTATION: drop the empty-list-on-problems refusal from saveHistoryThemes — this fails.
+  it("an empty theme list from a pull with problems is refused — it would retire the saved themes on an UNKNOWN history", async () => {
+    const mem = new MemFake();
+    const { e, put, state } = engine(mem);
+    put(digest());
+    await e.saveHistoryThemes(GOOD, AT);
+    const LATER = "2026-10-29T12:00:00.000Z";
+    put(
+      digest({
+        generated_at: LATER,
+        human: {
+          prs_enumerated: 0,
+          prs_scanned: 0,
+          prs_missing: 0,
+          truncated: false,
+          comments: [],
+        },
+        rounds: [],
+        feedback: [],
+        problems: ["merged-PR search failed (is:pr is:merged): HTTP 502"],
+      }),
+    );
+    expect(await e.saveHistoryThemes([], LATER)).toEqual({
+      ok: false,
+      errors: [expect.stringMatching(/empty theme list.*had problems.*qcr history pull/)],
+    });
+    expect(mem.entries.map((x) => x.text)).toEqual(GOOD.map((t) => themeEntryText(t as never)));
+    expect(readHistoryThemes(state)!.themes).toEqual(GOOD);
+    // The themes the companion did find on a partial pull still save.
+    expect((await e.saveHistoryThemes([GOOD[0]], LATER)).ok).toBe(true);
+  });
+
+  // MUTATION: test `lower.includes(`@${login}`)` again in leakChecker — this fails.
+  it("an @mention is a login only as a whole word: a package scope a login merely begins is not one", () => {
+    const d = digest();
+    d.human.comments[1]!.author = "type";
+    expect(leaksIn("Changes to @types/node need the lockfile bumped too.", d)).toEqual([]);
+    expect(leaksIn("@type-checker owns the build", d)).toEqual([]);
+    expect(leaksIn("as @type said, pin the lockfile", d)).toEqual([
+      expect.stringMatching(/names a comment author \(type\)/),
+    ]);
+    expect(leaksIn("ask @Type.", d)).toEqual([
+      expect.stringMatching(/names a comment author \(type\)/),
+    ]);
   });
 
   it("the round summaries are the daemon's own prose, not a colleague's — quoting one is allowed", () => {
@@ -300,17 +441,20 @@ describe("saving themes", () => {
       source: "human",
       weight: 1,
     }));
-    expect((await e.saveHistoryThemes(many)).ok).toBe(false);
-    const bad = await e.saveHistoryThemes([
-      { title: "#pinned trick", summary: "x", source: "human", weight: 1 },
-      { title: "a\nb", summary: "x", source: "human", weight: 1 },
-      { title: "ok", summary: "x", source: "gossip", weight: 0 },
-    ]);
+    expect((await e.saveHistoryThemes(many, AT)).ok).toBe(false);
+    const bad = await e.saveHistoryThemes(
+      [
+        { title: "#pinned trick", summary: "x", source: "human", weight: 1 },
+        { title: "a\nb", summary: "x", source: "human", weight: 1 },
+        { title: "ok", summary: "x", source: "gossip", weight: 0 },
+      ],
+      AT,
+    );
     expect(bad.ok).toBe(false);
     expect((bad as { errors: string[] }).errors.join("\n")).toMatch(
       /must not start with '#'[\s\S]*no newlines[\s\S]*source must be[\s\S]*weight must be/,
     );
-    expect((await e.saveHistoryThemes("nope")).ok).toBe(false);
+    expect((await e.saveHistoryThemes("nope", AT)).ok).toBe(false);
   });
 
   it("a theme's text cannot extend the entry header into a tag", () => {
@@ -332,7 +476,7 @@ describe("saving themes", () => {
     });
     const { e, put } = engine(memory);
     put(digest());
-    const r = await e.saveHistoryThemes([]);
+    const r = await e.saveHistoryThemes([], AT);
     expect(r).toMatchObject({
       ok: true,
       memory: {
@@ -349,7 +493,7 @@ describe("saving themes", () => {
     mem.add("#history source=human Theme: earlier automatic note mentions source=manual");
     const { e, put } = engine(mem);
     put(digest());
-    expect(await e.saveHistoryThemes([])).toMatchObject({ ok: true, memory: { retired: 1 } });
+    expect(await e.saveHistoryThemes([], AT)).toMatchObject({ ok: true, memory: { retired: 1 } });
     expect(mem.entries.map((entry) => entry.text)).toEqual([
       "#history source=manual Theme: operator note",
     ]);
@@ -362,8 +506,8 @@ describe("saving themes", () => {
     mem.add("#survey unrelated");
     const { e, put, state } = engine(mem);
     put(digest());
-    await e.saveHistoryThemes(GOOD);
-    const r = await e.saveHistoryThemes([GOOD[0]]);
+    await e.saveHistoryThemes(GOOD, AT);
+    const r = await e.saveHistoryThemes([GOOD[0]], AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 1, retired: 1, problems: [] } });
     expect(mem.entries.map((x) => x.text)).toEqual([
       "#history #manual the operator's own note",
@@ -383,10 +527,10 @@ describe("saving themes", () => {
     const mentioning = [
       { ...GOOD[0]!, summary: "Reviewers respect our #manual notes on payments." },
     ];
-    await e.saveHistoryThemes(mentioning);
+    await e.saveHistoryThemes(mentioning, AT);
     expect(mem.entries[0]!.text).not.toMatch(/#manual/);
     expect(mem.entries[0]!.tags).toEqual(["history"]);
-    const r = await e.saveHistoryThemes([GOOD[1]]);
+    const r = await e.saveHistoryThemes([GOOD[1]], AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 1, retired: 1, problems: [] } });
     expect(mem.entries.map((x) => x.text)).toEqual([themeEntryText(GOOD[1] as never)]);
   });
@@ -396,7 +540,7 @@ describe("saving themes", () => {
     mem.add("#history source=human weight=1 Theme: Notes — keep our #manual notes");
     const { e, put } = engine(mem);
     put(digest());
-    const r = await e.saveHistoryThemes([GOOD[0]]);
+    const r = await e.saveHistoryThemes([GOOD[0]], AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 1, retired: 1 } });
   });
 
@@ -404,13 +548,13 @@ describe("saving themes", () => {
     const mem = new MemFake();
     const { e, put } = engine(mem);
     put(digest());
-    await e.saveHistoryThemes(GOOD);
+    await e.saveHistoryThemes(GOOD, AT);
     const apply = mem.apply.bind(mem);
     mem.apply = async (op) =>
       op.op === "note" && op.text.includes("Edge-case")
         ? { ok: false, message: "refused" }
         : apply(op);
-    const r = await e.saveHistoryThemes([GOOD[0], { ...GOOD[1]!, weight: 5 }]);
+    const r = await e.saveHistoryThemes([GOOD[0], { ...GOOD[1]!, weight: 5 }], AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 1, retired: 0 } });
     expect((r as { memory: { problems: string[] } }).memory.problems.join("\n")).toMatch(
       /earlier #history entries are kept/,
@@ -430,7 +574,7 @@ describe("saving themes", () => {
     };
     const { e, put, state } = engine(mem);
     put(digest());
-    await Promise.all([e.saveHistoryThemes(GOOD), e.saveHistoryThemes([GOOD[0]])]);
+    await Promise.all([e.saveHistoryThemes(GOOD, AT), e.saveHistoryThemes([GOOD[0]], AT)]);
     expect(readHistoryThemes(state)!.themes).toEqual([GOOD[0]]);
     expect(mem.entries.map((x) => x.text)).toEqual([themeEntryText(GOOD[0] as never)]);
   });
@@ -451,7 +595,7 @@ describe("saving themes", () => {
     mem.add("#eod the sweep noted a #history theme drifting");
     const { e, put } = engine(mem);
     put(digest());
-    const r = await e.saveHistoryThemes([GOOD[0]]);
+    const r = await e.saveHistoryThemes([GOOD[0]], AT);
     expect(r).toMatchObject({ ok: true, memory: { written: 1, retired: 0, problems: [] } });
     expect(mem.entries.map((x) => x.text)).toEqual([
       quoted,
@@ -479,7 +623,7 @@ describe("saving themes", () => {
     const h = e.history({ section: "rounds" });
     expect(h.summary).toMatchObject({ empty: true, human_comments: 0, rounds: 0, feedback: 0 });
     expect(h.page).toEqual({ section: "rounds", total: 0, offset: 0, lines: [] });
-    const r = await e.saveHistoryThemes([]);
+    const r = await e.saveHistoryThemes([], AT);
     expect(r).toMatchObject({ ok: true, themes: [], memory: { written: 0, retired: 0 } });
     expect(readHistoryThemes(stateHomeFs(join(dir, "state")))!.themes).toEqual([]);
   });
@@ -487,7 +631,7 @@ describe("saving themes", () => {
   it("with no memory in the assembly the themes are still saved, and it says memory was not written", async () => {
     const { e, put } = engine(null);
     put(digest());
-    const r = await e.saveHistoryThemes(GOOD);
+    const r = await e.saveHistoryThemes(GOOD, AT);
     expect(r).toMatchObject({
       ok: true,
       memory: { written: 0, problems: [expect.stringMatching(/no reviewer memory/)] },
@@ -498,7 +642,7 @@ describe("saving themes", () => {
     const { e, put, state } = engine(new MemFake());
     put(digest());
     state.write(HISTORY_THEMES_FILE, "garbage");
-    const r = await e.saveHistoryThemes(GOOD);
+    const r = await e.saveHistoryThemes(GOOD, AT);
     expect(r).toEqual({ ok: false, errors: [expect.stringMatching(/nothing will overwrite it/)] });
     expect(state.read(HISTORY_THEMES_FILE)).toBe("garbage");
   });
@@ -537,7 +681,7 @@ describe("the tool belt", () => {
       /EMPTY history[\s\S]*human \(none\)/,
     );
     // No endpoint or reviewer key in this env: the themes save, memory says why not.
-    const saved = await call("setup_review_history_themes", { themes: [] });
+    const saved = await call("setup_review_history_themes", { themes: [], digest: AT });
     expect(saved).toMatch(/Themes saved:\n {2}\(none — an empty history has no themes\)/);
     expect(saved).toMatch(/! no reviewer memory in this assembly/);
     expect(await call("setup_review_history_themes", { themes: "x" })).toMatch(/Themes refused/);
@@ -576,7 +720,7 @@ it("keeps identical content-addressed replacements live on a repeated theme save
   };
   const { e, put } = engine(mem);
   put(digest());
-  await e.saveHistoryThemes(GOOD);
-  await e.saveHistoryThemes([GOOD[0]]);
+  await e.saveHistoryThemes(GOOD, AT);
+  await e.saveHistoryThemes([GOOD[0]], AT);
   expect(mem.entries.map((entry) => entry.text)).toEqual([themeEntryText(GOOD[0] as never)]);
 });

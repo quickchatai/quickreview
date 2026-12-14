@@ -22,15 +22,16 @@
 //   all-candidates  every raw lens candidate (validator excluded), deduped
 //                   only when path, line and claim text are identical
 //
-// The extra comments follow toOcrResult's conversion rules exactly: a
-// single-line anchor at `line`, LEFT-side excluded (the harness forces every
-// generated comment to the right side), and a candidate with no line
-// excluded — the harness SKIPS its line gate when a generated comment has no
-// line, so a lineless comment would be judged against every reference in its
-// file, a free pass no posted comment gets. Every exclusion is counted. The
-// anchor is the lens's own; only a lens that gave NO line borrows the line
-// the session's record gave the same finding in the same file (flagged
-// `anchor: "record"`), since that is where it would have been posted.
+// The extra comments follow toOcrResult's conversion rules exactly: an
+// anchor at `line` (a lens candidate names no span, so it is single-line),
+// LEFT-side excluded (the harness forces every generated comment to the
+// right side), and a candidate with no line excluded — the harness SKIPS
+// its line gate when a generated comment has no line, so a lineless comment
+// would be judged against every reference in its file, a free pass no posted
+// comment gets. Every exclusion is counted. The anchor is the lens's own;
+// only a lens that gave NO line borrows the line the session's record gave
+// the same finding in the same file (flagged `anchor: "record"`), since that
+// is where it would have been posted.
 //
 // Posted comments stay FIRST, in their original order, in every posted+
 // variant. The harness walks generated comments in order per reference and a
@@ -45,6 +46,7 @@ import {
   entryDisposition,
   findingRecordKey,
   recordSide,
+  recordString,
 } from "@quickchatai/pi-quickreview/src/findingkey.js";
 import { DOUBT_WORDS } from "@quickchatai/pi-quickreview/src/doubtwords.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
@@ -361,10 +363,7 @@ export function parseFindingsRecord(raw: unknown): RecordFinding[] {
   const out: RecordFinding[] = [];
   rows.forEach((row, i) => {
     const r = (typeof row === "object" && row !== null ? row : {}) as Record<string, unknown>;
-    const str = (k: string): string | undefined => {
-      const v = r[k];
-      return typeof v === "string" && v.trim() ? v.trim() : undefined;
-    };
+    const str = (k: string): string | undefined => recordString(r[k]) ?? undefined;
     // `name` is the production reader's older spelling of `lens`.
     const lensRaw = Array.isArray(r["lens"])
       ? (r["lens"] as unknown[]).filter((x): x is string => typeof x === "string").join(",")
@@ -424,7 +423,8 @@ export const LINK_MAX_LINE_DELTA = { sameLens: 12, otherLens: 3 } as const;
 
 /**
  * Give every record row its raw candidate — one-to-one, best pairs first. A
- * pair needs the same file; then the same lens beats another lens, a nearer
+ * line-anchored pair needs the same file (a row left unplaced may still link
+ * across files by same-lens word overlap, `lens+text`); then the same lens beats another lens, a nearer
  * line beats a farther one, an equal severity breaks a tie, and word overlap
  * between the record's evidence and the candidate's text breaks the rest.
  * The record's `reason` is never used: for a dropped row it says why it was
@@ -446,8 +446,10 @@ export function linkRecord(
     candidates.forEach((c, ci) => {
       if (!f.path || c.path !== f.path) return;
       const sameLens = f.lenses.length === 0 || f.lenses.includes(c.lens);
+      // A line counts on its own side of the diff: lines on opposite sides
+      // are not comparable, a weak but real tie like a lineless one.
       const delta =
-        f.line !== undefined && c.line !== undefined
+        f.line !== undefined && c.line !== undefined && (f.side ?? "RIGHT") === c.side
           ? Math.abs(f.line - c.line)
           : f.line === undefined && c.line === undefined
             ? 0
@@ -548,8 +550,8 @@ export interface ExtraProvenance {
   record_id?: string;
   link?: LinkHow;
   /** `lens-claim`: the lens's own claim sentence. `record-evidence`: no raw
-   * candidate could be linked to this record row, so its evidence stands in
-   * (never its `reason`). */
+   * candidate could be linked to this merged or folded record row, so its
+   * evidence stands in (never its `reason`). */
   text_source: "lens-claim" | "record-evidence";
   /** Where the anchor came from: the lens's own `path`/`line`/`side` (the
    * rule), or the record's line when the lens gave none. */
@@ -636,9 +638,11 @@ export function recordExtras(
       out.push(x);
       continue;
     }
-    // No raw candidate fits: the record's evidence is the only description of
-    // WHAT it claimed (its reason says why it was dropped). Flagged.
-    if (!l.record.evidence) continue;
+    // No raw candidate fits. A merged or folded row's evidence is the only
+    // description of WHAT it claimed (its reason says why it was dropped).
+    // Flagged. A killed or doubted row adds nothing: its evidence may be the
+    // validator's rebuttal, not the claim it rejected.
+    if (origin === "killed" || !l.record.evidence) continue;
     out.push({
       path: l.record.path,
       ...(l.record.line !== undefined ? { line: l.record.line } : {}),
@@ -707,8 +711,9 @@ export interface WhatifExcluded {
   no_line: number;
 }
 
-/** Extras → the scorer's comment shape, by toOcrResult's rules: one line,
- * RIGHT side only, and a comment with no line is excluded (never anchored). */
+/** Extras → the scorer's comment shape, by toOcrResult's rules: at its line
+ * (a candidate names no span), RIGHT side only, and a comment with no line is
+ * excluded (never anchored). */
 export function toOcrComments(extras: readonly ExtraCandidate[]): {
   comments: OcrComment[];
   excluded: WhatifExcluded;

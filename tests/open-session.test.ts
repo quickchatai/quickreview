@@ -4,6 +4,7 @@
 // that the kept JSONL resumes under the same id. Pure over temp dirs and
 // injected pi/agent-dir seams: no pi, no model, no network.
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -23,6 +24,8 @@ import {
   openArgv,
   openScratchDirs,
   openEnv,
+  openPrepare,
+  prepareOpen,
   runOpen,
   type OpenDeps,
 } from "../src/opencli.js";
@@ -36,8 +39,15 @@ import {
   readOpenMeta,
   writeOpenMeta,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
+import {
+  LOGIN_SOURCE_ENV,
+  ToolFenceError,
+  createToolFence,
+  loginSourceDirs,
+} from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import { coreExtensionPath, extensionFile } from "../src/coreext.js";
 import { sourcePath } from "./helpers/source-trees.js";
+import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "open-session-"));
@@ -229,6 +239,84 @@ describe("[open] the environment", () => {
     expect(env["GIT_CONFIG_GLOBAL"]).toBe("/dev/null");
   });
 
+  // MUTATION: drop `loginSource` from runOpen's openEnv call — pi's env names
+  // only the private copy, a lens host's file tools can read the operator's
+  // own login dir, and this fails.
+  it("names the operator's login dir the copy came from, so a lens host's file tools are fenced off it", async () => {
+    const source = join(home, "custom-pi-agent");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "auth.json"), "{}\n");
+    round(join(home, "runs", "s1", "out"), { main: "M" });
+    const { d, calls } = deps({ loginSource: source });
+    expect(await runOpen(["s1"], false, d)).toBe(0);
+    const env = calls.spawned[0]!.env;
+    expect(env["PI_CODING_AGENT_DIR"]).not.toBe(source);
+    expect(env[LOGIN_SOURCE_ENV]).toBe(source);
+    const fence = createToolFence({ dirs: loginSourceDirs(env) });
+    expect(() => fence.check(join(source, "auth.json"))).toThrow(ToolFenceError);
+  });
+
+  // A local review removes its tree when it ends (reviewapi.ts), so the path
+  // its record names is gone by the time anyone opens the round.
+  // MUTATION: pass readOpenMeta's record to openEnv as it is — the reopened
+  // session is told a worktree that no longer exists (or, later, something
+  // else at that path) is the round's, and this fails.
+  it("names the round's worktree only while it is there", async () => {
+    const tree = join(home, "run-tree");
+    const dir = round(join(home, "runs", "wt", "out"), { main: "M" });
+    writeOpenMeta(dir, {
+      version: 1,
+      sessionName: "s",
+      cwd: dir,
+      model: "m",
+      env: { QCR_PR: "7", QCR_WORKTREE: tree },
+    });
+    const gone = deps();
+    expect(await runOpen(["wt"], false, gone.d)).toBe(0);
+    expect(gone.calls.spawned[0]!.env["QCR_WORKTREE"]).toBeUndefined();
+    expect(gone.calls.spawned[0]!.env["QCR_PR"]).toBe("7");
+    expect(await runOpen(["wt", "--print"], false, gone.d)).toBe(0);
+    expect(gone.calls.out.join("\n")).not.toContain("QCR_WORKTREE");
+    mkdirSync(tree, { recursive: true });
+    const there = deps();
+    expect(await runOpen(["wt"], false, there.d)).toBe(0);
+    expect(there.calls.spawned[0]!.env["QCR_WORKTREE"]).toBe(tree);
+  });
+
+  // `qcr review` runs on the shipped defaults when the install has no config
+  // of its own (homes.ts loadOneShotConfig); what it kept opens the same way.
+  // MUTATION: load the daemon's config (`loadConfig()`) in openPrepare again
+  // — an install with no config.toml cannot open the review it just ran, and
+  // this fails.
+  it(
+    "prepares the open over the config the review ran on, the shipped defaults when the install has none",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const dir = round(join(home, "runs", "nc", "out"), { main: "M" });
+      writeFileSync(join(dir, "ledger.md"), "# ledger\n");
+      const srcAgentDir = join(home, "no-login");
+      mkdirSync(srcAgentDir, { recursive: true });
+      const prepare = await openPrepare({ root: ROOT, srcAgentDir, env: process.env });
+      const host = prepare({
+        roundDir: dir,
+        copyRound: true,
+        instance: "9",
+        dirs: openScratchDirs(dir, "9"),
+      });
+      expect(host).toMatchObject(openScratchDirs(dir, "9"));
+      expect(readFileSync(join(host.cwd, "ledger.md"), "utf8")).toBe("# ledger\n");
+      expect(readdirSync(join(host.agentDir, "agents")).length).toBeGreaterThan(0);
+      host.cleanup();
+      expect(readdirSync(dir).filter((n) => n.startsWith("open-"))).toEqual([]);
+      // the terminal side opens through it
+      const src = readFileSync(join(ROOT, "src", "opencli.ts"), "utf8");
+      const body = src.slice(src.indexOf("export async function cmdOpen("));
+      expect(body).toMatch(
+        /prepare: await openPrepare\(\{ root, srcAgentDir, env: process\.env \}\)/,
+      );
+    },
+  );
+
   it("keeps only QCR_* names in the open record, and nothing that looks like a secret", () => {
     expect(
       openEnvOf({
@@ -280,6 +368,117 @@ describe("[open] scratch dirs", () => {
     expect(base.calls.out.join("\n")).toContain(join(out, "open-agent-7"));
     expect(await runOpen(["s1"], false, d)).toBe(0);
     expect(seen).toEqual(["7"]);
+  });
+});
+
+describe("[open] preparing the open", () => {
+  // MUTATION: install the cleanup only after the host is prepared (drop the
+  // try/catch in prepareOpen) — the agent dir holding the login copy outlives
+  // the failed open, and this fails.
+  it("a preparation that fails leaves no agent dir (it may hold the login copy) and no cwd behind", () => {
+    const out = round(join(home, "runs", "p1", "out"), { main: "M" });
+    const dirs = openScratchDirs(out, "9");
+    const failing = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      writeFileSync(join(dirs.agentDir, "auth.json"), "{}");
+      mkdirSync(dirs.cwd, { recursive: true });
+      throw new Error("your pi login expires at 2026-10-19T00:10:00.000Z");
+    };
+    expect(() => prepareOpen({ roundDir: out, copyRound: true, dirs, host: failing })).toThrow(
+      /login expires/,
+    );
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+
+    // the same when copying the round's ledger into the fork's cwd fails
+    mkdirSync(join(out, "ledger.md"));
+    const host = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      mkdirSync(dirs.cwd, { recursive: true });
+      return { strayContext: [] };
+    };
+    expect(() => prepareOpen({ roundDir: out, copyRound: true, dirs, host })).toThrow();
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+  });
+
+  it("a prepared open copies the round's ledger for a fork, reports stray context, and cleans up", () => {
+    const out = round(join(home, "runs", "p2", "out"), { main: "M" });
+    writeFileSync(join(out, "ledger.md"), "the ledger");
+    const dirs = openScratchDirs(out, "9");
+    const host = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      mkdirSync(dirs.cwd, { recursive: true });
+      return { strayContext: ["/somewhere/AGENTS.md"] };
+    };
+    const prepared = prepareOpen({ roundDir: out, copyRound: true, dirs, host });
+    expect(prepared).toMatchObject({ ...dirs, strayContext: ["/somewhere/AGENTS.md"] });
+    expect(readFileSync(join(dirs.cwd, "ledger.md"), "utf8")).toBe("the ledger");
+    prepared.cleanup();
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+  });
+});
+
+describe("[open] a session inside another project's checkout", () => {
+  /** A project checkout keeping a transcript, with its own context file. */
+  function project(): { repo: string; file: string } {
+    const repo = join(home, "project");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    writeFileSync(join(repo, "AGENTS.md"), "this project's own instructions\n");
+    const file = join(repo, "notes", "2026-10-19T00-00-00-000Z_S.jsonl");
+    jsonl(file, "S");
+    return { repo, file };
+  }
+
+  // MUTATION: put the scratch dirs inside the round dir whatever holds it (drop
+  // the checkout test in openScratchDirs) — pi starts inside the project, and
+  // this fails.
+  it("starts pi outside the checkout: the scratch dirs go to the open's own place", async () => {
+    const { repo, file } = project();
+    const away = join(home, "open");
+    expect(openScratchDirs(join(repo, "notes"), "7", away)).toEqual({
+      agentDir: join(away, "open-agent-7"),
+      cwd: join(away, "open-cwd-7"),
+    });
+    // a round dir in no checkout keeps them beside it
+    const out = round(join(home, "runs", "c1", "out"), { main: "M" });
+    expect(openScratchDirs(out, "7", away)).toEqual(openScratchDirs(out, "7"));
+
+    const asked: Array<{ agentDir: string; cwd: string }> = [];
+    const base = deps();
+    const d: OpenDeps = {
+      ...base.d,
+      instance: "7",
+      scratchAway: away,
+      prepare: (o) => {
+        asked.push(o.dirs);
+        return { ...o.dirs, cleanup: () => {} };
+      },
+    };
+    expect(await runOpen([file], false, d)).toBe(0);
+    expect(asked).toEqual([
+      { agentDir: join(away, "open-agent-7"), cwd: join(away, "open-cwd-7") },
+    ]);
+    expect(base.calls.spawned[0]!.cwd).toBe(join(away, "open-cwd-7"));
+    expect(base.calls.spawned[0]!.cwd.startsWith(repo)).toBe(false);
+    // --print shows the dirs the open would use
+    base.calls.out.length = 0;
+    expect(await runOpen([file, "--print"], false, d)).toBe(0);
+    expect(base.calls.out.join("\n")).toContain(join(away, "open-agent-7"));
+  });
+
+  // MUTATION: drop the stray-context note in runOpen — the context file above
+  // pi's directory is loaded without a word, and this fails.
+  it("says which context files above pi's directory it will load too", async () => {
+    const out = round(join(home, "runs", "c2", "out"), { main: "M" });
+    const base = deps();
+    const d: OpenDeps = {
+      ...base.d,
+      prepare: (o) => ({ ...base.d.prepare(o), strayContext: ["/home/someone/AGENTS.md"] }),
+    };
+    expect(await runOpen([out], false, d)).toBe(0);
+    expect(base.calls.out.join("\n")).toMatch(/also loads .*\/home\/someone\/AGENTS\.md/);
   });
 });
 
@@ -386,6 +585,82 @@ describe("[open] finding the session", () => {
     expect(!prefixTwice.ok && prefixTwice.error).toMatch(/more than one id starts with it/);
     const none = findSession(dir, "nope", d);
     expect(!none.ok && none.error).toMatch(/aaaa1111 \(pass-a\)/);
+  });
+
+  // MUTATION: open a .jsonl as kind "main" whatever directory holds it — a
+  // lens pass's own file gets the main session's tools, the lens launcher
+  // among them, and this fails.
+  it("a lens pass's file opened by path is that lens pass: a leaf, in its round", async () => {
+    const dir = round(join(home, "runs", "lp", "out"), {
+      main: "M",
+      lenses: [{ id: "L1", agent: "pass-a" }],
+    });
+    const file = lensSessionsOf(dir)[0]!.file;
+    expect(findSession(file, undefined, deps().d)).toEqual({
+      ok: true,
+      file,
+      kind: "lens",
+      id: "L1",
+      roundDir: dir,
+    });
+    const { d, calls } = deps();
+    expect(await runOpen([file], false, d)).toBe(0);
+    const args = calls.spawned[0]!.args;
+    const loaded = args.flatMap((a, i) => (args[i - 1] === "--extension" ? [a] : []));
+    expect(loaded).toEqual(LENS_OPEN_EXTENSIONS.map((e) => extensionFile(ROOT, e)));
+    expect(args.join(" ")).not.toMatch(/cli\/lens\.ts/);
+    expect(calls.out.join("\n")).toMatch(/lens L1/);
+  });
+
+  // MUTATION: take a session file's own directory for its round again — the
+  // round's open record (beside session/, not in it) is not found, `--write`
+  // appends to the transcript while its ledger and lens sessions go to a
+  // throwaway copy, and this fails.
+  it("a main session's file opened by path belongs to its round: --write keeps the round's ledger", async () => {
+    const dir = round(join(home, "runs", "mp", "out"), { main: "M" });
+    writeOpenMeta(dir, {
+      version: 1,
+      sessionName: "s",
+      cwd: dir,
+      model: "m",
+      env: { QCR_PR: "7" },
+    });
+    const file = mainSessionOf(dir)!;
+    expect(findSession(file, undefined, deps().d)).toMatchObject({
+      ok: true,
+      kind: "main",
+      roundDir: dir,
+    });
+    const { d, calls } = deps();
+    expect(await runOpen([file, "--write"], false, d)).toBe(0);
+    expect(calls.copied).toEqual([false]);
+    expect(calls.prepared).toEqual([dir]);
+    const env = calls.spawned[0]!.env;
+    expect(env["QCR_LEDGER_FILE"]).toBe(join(dir, "ledger.md"));
+    expect(env["QCR_PR"]).toBe("7");
+    expect(calls.spawned[0]!.args.slice(-2)).toEqual(["--session", file]);
+  });
+
+  // MUTATION: pick a lens from the newest round alone — a run id kept in an
+  // older round of an extracted archive is "no lens session", and this fails.
+  it("an exact lens run id is found in whichever round of an extracted archive kept it", () => {
+    const arch = join(home, "extracted-multi");
+    const lensDir = join(arch, "files", "state", "lens", "pr-7");
+    const r1 = round(join(lensDir, "r1"), { lenses: [{ id: "old-run-1", agent: "pass-a" }] });
+    const r2 = round(join(lensDir, "r2"), { lenses: [{ id: "new-run-2", agent: "pass-a" }] });
+    const { d } = deps();
+    expect(findSession(arch, "old-run-1", d)).toMatchObject({
+      ok: true,
+      kind: "lens",
+      id: "old-run-1",
+      roundDir: r1,
+    });
+    // a name still means the newest round's pass
+    expect(findSession(arch, "pass-a", d)).toMatchObject({
+      ok: true,
+      id: "new-run-2",
+      roundDir: r2,
+    });
   });
 
   it("refuses a run that kept nothing, and a --lens that is not a name", () => {

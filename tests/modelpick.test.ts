@@ -181,6 +181,18 @@ describe("versionOf: the id table", () => {
     expect(versionOf(id)).toEqual(version);
   });
 
+  // MUTATION: drop the PRECISION test from versionOf — the bf16 row reads
+  // 16.0 and the fp8 row 8.0, and this fails.
+  const PRECISIONS: Row[] = [
+    ["CohereLabs/command-a-plus-05-2026-bf16", null],
+    ["name-fp8", null],
+    ["accounts/fireworks/models/nemotron-3-ultra-nvfp4", [3, 0]],
+    ["Qwen/Qwen3.8-Flash-Next-FP8", [3, 8]],
+  ];
+  it.each(PRECISIONS)("a weight precision is not a version: %s", (id, version) => {
+    expect(versionOf(id)).toEqual(version);
+  });
+
   const ALIASES: Row[] = [
     ["devstral-medium-latest", null],
     ["mistral-large-latest", null],

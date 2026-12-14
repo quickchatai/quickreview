@@ -116,6 +116,69 @@ describe("the handler queues one human-asked round", () => {
     expect(pumped).toBe(1);
   });
 
+  // A trigger on a PR whose round is in flight does not queue a new one: the
+  // round covers the head it started on, and a newer head is owed once it
+  // settles. The receipt says which, so the CLI never claims a queued review
+  // that is not there.
+  // MUTATION: report `queue: "queued"` whatever the trigger did — this fails.
+  it("says whether it queued a round, or the round in flight already covers the request", async () => {
+    const reviewing = (head: string): StateStore => {
+      const store = new StateStore(":memory:");
+      store.upsertPr({
+        number: 17,
+        state: "reviewing",
+        head_sha: head,
+        title: "Add the tenant filter",
+        author: "dana-op",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+      store.startRound(17, "first", ["pass-baseline"], 30);
+      return store;
+    };
+    const ask = (store: StateStore) =>
+      reviewNow({ store, getPr: async () => pr(), pump: async () => {} }, 17);
+
+    const fresh = new StateStore(":memory:");
+    expect(await ask(fresh)).toMatchObject({ ok: true, queue: "queued" });
+
+    const covered = reviewing("abc123");
+    expect(await ask(covered)).toMatchObject({ ok: true, state: "reviewing", queue: "covered" });
+    expect(covered.successorFor(17)).toBeUndefined();
+
+    const moved = reviewing("0ld5ha");
+    expect(await ask(moved)).toMatchObject({ ok: true, state: "reviewing", queue: "after-round" });
+    expect(moved.successorFor(17)?.head_sha).toBe("abc123");
+  });
+
+  // GitHub says open and the row says closed: the reopen has not reached us
+  // yet. GitHub wins, as reconcile's closed-sync does, or the ask is absorbed
+  // by the terminal state and reported as served.
+  // MUTATION: drop the reopened event in reviewNow — this fails.
+  it("reviews a reopened PR whose row still says closed (d85ef912b96f)", async () => {
+    for (const security of [false, true]) {
+      const store = new StateStore(":memory:");
+      store.upsertPr({
+        number: 17,
+        state: "closed",
+        head_sha: "abc123",
+        title: "Add the tenant filter",
+        author: "dana-op",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+      const out = await reviewNow(
+        { store, getPr: async () => pr(), pump: async () => {} },
+        17,
+        security ? { security: true } : {},
+      );
+      expect(out, String(security)).toMatchObject({ ok: true, state: "queued" });
+      expect(store.getPr(17)?.state).toBe("queued");
+    }
+  });
+
   it("unparks a PR the worker breaker parked: the person's ask is the operator's word", async () => {
     // A first install with no model login parks the PR after two worker
     // failures; a review-now after the login must be able to run.
@@ -206,6 +269,18 @@ describe("the host CLI", () => {
     expect(JSON.parse(prLeverPayload(cmd))).toEqual({ command: "review-now", pr: 17 });
     expect(() => parsePrLeverArgs("review-now", ["--reason", "x", "17"])).toThrow(/usage/);
     expect(renderPrLever(cmd, { ok: true, issuer: "operator" })).toMatchObject({ code: 0 });
+    // MUTATION: render every accepted review-now as "queued" — this fails.
+    const said = (queue?: "queued" | "after-round" | "covered"): string =>
+      renderPrLever(cmd, { ok: true, issuer: "operator", ...(queue ? { queue } : {}) }).lines.join(
+        "\n",
+      );
+    expect(said("queued")).toMatch(/✓ #17 queued for review/);
+    expect(said("covered")).toMatch(/already reviews this head — no new round queued/);
+    expect(said("covered")).not.toMatch(/queued for/);
+    expect(said("after-round")).toMatch(/queued for review once the round in flight settles/);
+    // A daemon that does not say is not read as "queued".
+    expect(said()).not.toMatch(/queued for/);
+    expect(said()).toMatch(/did not say whether it queued a round/);
     expect(renderPrLever(cmd, { ok: false, reason: "PR #17 is closed" }).lines[0]).toContain(
       "PR #17 is closed",
     );

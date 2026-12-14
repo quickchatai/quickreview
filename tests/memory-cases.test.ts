@@ -341,6 +341,42 @@ describe("which posted findings get a case", () => {
     expect(cases[0]!.fate).toBe("fixed");
   });
 
+  // MUTATION: render "No human replied in the finding's thread." whenever no
+  // reply is quoted (drop the `replyCited` branch in renderCase) — this fails.
+  it("an empty reply record is not proof nobody replied: a fate whose evidence answers a reply says the reply is not on record", async () => {
+    const h = harness();
+    const r = h.round(H1, [posted({ key: "F1" })]);
+    h.capture.observeBotComments(PR, [h.botComment({ id: 900, round: r, key: "F1" })]);
+    // The session held the finding against reply 9001 — a reply the local
+    // comment record never captured.
+    h.tick(10);
+    h.decide(900, 9001, "held");
+    await h.capture.capturePr(PR);
+    const c = prCases(h.store, h.capture, { pr: PR, repo: REPO, botLogin: BOT }).cases[0]!;
+    expect(c.fate).toBe("upheld_after_reply");
+    expect(c.replies).toEqual([]);
+    expect(c.replyCited).toBe(true);
+    const doc = renderCase(c);
+    expect(doc).not.toContain("No human replied");
+    expect(doc).toContain("no reply in the finding's thread is on record to quote");
+    // The count is unknown: no `replies=0` for the selection to rank on.
+    expect(parseEventTags(doc)["replies"]).toBeUndefined();
+    expect(doc).not.toMatch(/## Human replies — 0/);
+  });
+
+  it("a fate no reply decided, with no reply on record, still says nobody replied", async () => {
+    const h = harness({ state: "closed" });
+    const r = h.round(H1, [posted({ key: "F1" })]);
+    h.capture.observeBotComments(PR, [h.botComment({ id: 900, round: r, key: "F1" })]);
+    await h.capture.capturePr(PR);
+    const c = prCases(h.store, h.capture, { pr: PR, repo: REPO, botLogin: BOT }).cases[0]!;
+    expect(c.fate).toBe("open_at_close");
+    expect(c.replyCited).toBe(false);
+    const doc = renderCase(c);
+    expect(doc).toContain("No human replied in the finding's thread.");
+    expect(parseEventTags(doc)["replies"]).toBe("0");
+  });
+
   it("open at close is a reached fate: a case even with no human response — and a deleted bot comment is a response", async () => {
     const h = harness({ state: "closed" });
     const r = h.round(H1, [posted({ key: "F1" }), posted({ key: "F2", line: 80 })]);
@@ -399,6 +435,53 @@ describe("which posted findings get a case", () => {
     expect(caseOf.get(`${r2}\u0000F1`)).toBe(c.name);
     const tags = parseEventTags(renderCase(c));
     expect(tags).toMatchObject({ round: String(r1), rounds: `${r1},${r2}`, lines: "42-44" });
+    // The decision on round 2's thread decided it, carried back to the first.
+    expect(renderCase(c)).toContain(
+      `the fate above rests on round ${r2}'s posting, carried back to the first`,
+    );
+  });
+
+  // MUTATION: render the fixed "the fate above is the latest posting's" line
+  // again — the first posting's own decision is credited to round 2, and this fails.
+  it("a chain's fate is credited to the posting whose evidence decided it — the first's own when that is the latest", async () => {
+    const h = harness();
+    const r1 = h.round(H1, [posted({ key: "F1" })]);
+    h.capture.observeBotComments(PR, [h.botComment({ id: 900, round: r1, key: "F1" })]);
+    h.tick(30);
+    const r2 = h.round(H2, [posted({ key: "F1", line: 44, raised_in_round: r1 })]);
+    h.capture.observeBotComments(PR, [
+      h.botComment({ id: 950, round: r2, key: "F1", line: 44, original_line: 44 }),
+    ]);
+    // After the repost, on the FIRST posting's thread: a reply and the
+    // session's decision. Round 2's thread holds nothing.
+    h.reply({ id: 9001, root: 900, author: "alice", body: "Capped it now.", at: h.tick(5) });
+    h.decide(900, 9001, "fixed");
+    await h.capture.capturePr(PR);
+    const c = prCases(h.store, h.capture, { pr: PR, repo: REPO, botLogin: BOT }).cases[0]!;
+    expect(c.members.map((m) => m.row.round_no)).toEqual([r1, r2]);
+    expect(c.fate).toBe("fixed");
+    expect(c.members[0]!.outcome!.basis).toBe("pingpong_outcome");
+    const doc = renderCase(c);
+    expect(doc).not.toContain("latest posting's");
+    expect(doc).toContain(`the fate above rests on round ${r1}'s posting, its own evidence`);
+  });
+
+  it("a chain no posting's evidence decided says so — the close alone is no posting's", async () => {
+    const h = harness({ state: "closed" });
+    const r1 = h.round(H1, [posted({ key: "F1" })]);
+    h.capture.observeBotComments(PR, [h.botComment({ id: 900, round: r1, key: "F1" })]);
+    h.tick(30);
+    const r2 = h.round(H2, [posted({ key: "F1", line: 44, raised_in_round: r1 })]);
+    h.capture.observeBotComments(PR, [
+      h.botComment({ id: 950, round: r2, key: "F1", line: 44, original_line: 44 }),
+    ]);
+    await h.capture.capturePr(PR);
+    const c = prCases(h.store, h.capture, { pr: PR, repo: REPO, botLogin: BOT }).cases[0]!;
+    expect(c.members).toHaveLength(2);
+    expect(c.fate).toBe("open_at_close");
+    const doc = renderCase(c);
+    expect(doc).not.toContain("latest posting's");
+    expect(doc).toContain("no posting of it holds decisive evidence");
   });
 });
 
@@ -1365,7 +1448,7 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
     const server = new OvServer();
     const mk = () => writer(h, { server, read, backfillDays: 60, backfillPrsPerTick: 1 }).w;
     const w = mk();
-    expect(w.status().backfill).toEqual({ days: 60, done: 0, remaining: 2 });
+    expect(w.status().backfill).toEqual({ days: 60, done: 0, given_up: 0, remaining: 2 });
     expect((await w.tick()).backfilled).toEqual([4003]);
     expect(reads).toEqual([4003]);
     expect(server.files.has(caseUri(caseName(4003, 1, "K4003")))).toBe(true);
@@ -1374,7 +1457,7 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
     expect((await w2.tick()).backfilled).toEqual([4002]);
     expect((await w2.tick()).backfilled).toEqual([]);
     expect(reads).toEqual([4003, 4002]);
-    expect(w2.status().backfill).toEqual({ days: 60, done: 2, remaining: 0 });
+    expect(w2.status().backfill).toEqual({ days: 60, done: 2, given_up: 0, remaining: 0 });
     expect(server.files.has(caseUri(caseName(4001, 1, "K4001")))).toBe(false);
     const fates = h.capture.outcomesFor(4002);
     expect(fates.map((f) => f.fate)).toEqual(["open_at_close"]);
@@ -1383,6 +1466,41 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
       replies: "1",
       thread: `https://github.com/${REPO}/pull/4002#discussion_r40020`,
     });
+  });
+
+  // MUTATION: drop recordHumanReviewComments from CaseWriter.backfill — the
+  // reply GitHub returned never reaches the comment record or the case, and this fails.
+  it("a human reply the read returned but the local record lacks is recorded and quoted; the bot's own reply is not", async () => {
+    const { h } = aged();
+    const read = {
+      async listReviewCommentsFull(n: number): Promise<ReviewCommentFull[]> {
+        const root = n * 10;
+        const reply = (id: number, user: string, user_type: string, body: string) => ({
+          ...h.botComment({ id, round: 1, key: `K${n}` }),
+          user,
+          user_type,
+          body,
+          in_reply_to_id: root,
+          created_at: "2026-09-30T12:00:00.000Z",
+        });
+        return [
+          h.botComment({ id: root, round: 1, key: `K${n}` }),
+          reply(root + 2, "carol", "User", "Still spins on a poisoned message."),
+          reply(root + 3, BOT, "Bot", "Thanks, noted."),
+        ];
+      },
+    };
+    const { w, server } = writer(h, { read, backfillDays: 60, backfillPrsPerTick: 1 });
+    expect((await w.tick()).backfilled).toEqual([4003]);
+    const recorded = h.store.prComments(4003).map((c) => [c.comment_id, c.author, c.captured_via]);
+    expect(recorded).toEqual([
+      [40031, "bob", "webhook"],
+      [40032, "carol", "backfill"],
+    ]);
+    const doc = server.files.get(caseUri(caseName(4003, 1, "K4003")))!;
+    expect(parseEventTags(doc)).toMatchObject({ replies: "2" });
+    expect(doc).toContain("Still spins on a poisoned message.");
+    expect(doc).not.toContain("Thanks, noted.");
   });
 
   it("a reply recorded while the backfill's capture runs stays beyond the watermark", async () => {
@@ -1509,6 +1627,8 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
       h.tick(31);
     }
     expect(reads).toEqual([4003, 4003, 4003]);
+    // Given up is not covered: the status tells the two apart.
+    expect(w.status().backfill).toEqual({ days: 60, done: 0, given_up: 1, remaining: 1 });
     expect(h.store.db.prepare("SELECT pr, done, unread, outcome FROM case_backfill").all()).toEqual(
       [
         {
@@ -1534,6 +1654,7 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
     expect(
       h.store.db.prepare("SELECT done, unread FROM case_backfill WHERE pr = 4003").get(),
     ).toEqual({ done: 1, unread: 0 });
+    expect(w.status().backfill).toEqual({ days: 60, done: 2, given_up: 0, remaining: 0 });
   });
 
   it("a PR whose capture keeps throwing is given up on, not retried forever", async () => {
@@ -1578,8 +1699,12 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
         unread: 0,
         outcome: expect.stringMatching(/1 posted, 1 case\(s\) owed/),
       },
-      { pr: 4003, done: 1, unread: 0, outcome: expect.stringMatching(/given up.*git on fire/) },
+      // A PR given up on after a failed capture is flagged unread: re-queued daily.
+      { pr: 4003, done: 1, unread: 1, outcome: expect.stringMatching(/given up.*git on fire/) },
     ]);
+    // MUTATION: count every done = 1 row as done in status() — the PR whose
+    // capture was given up on reads as covered, and this fails.
+    expect(w.status().backfill).toEqual({ days: 60, done: 1, given_up: 1, remaining: 0 });
   });
 
   it("feeds the queue only while it is short — the write side sets the pace", async () => {
@@ -2288,6 +2413,14 @@ describe("wire.ts: the case writer is actually connected", () => {
     );
     expect(wire).toMatch(/caseWriter\.start\(\);/);
     expect(wire).toMatch(/caseWriter\?\.stop\(\);/);
+  });
+
+  // MUTATION: drop `identity: cfg.github` from wire's CaseWriter — a person's
+  // own reviewer replies in the backfill's read would be recorded as a human's.
+  it("the backfill judges the comments it reads by [github]'s own identity", () => {
+    expect(wire).toMatch(
+      /caseWriter = new CaseWriter\(\{[\s\S]*?identity: cfg\.github,[\s\S]*?\}\);/,
+    );
   });
 
   it("its knobs come from [memory], with floors", () => {

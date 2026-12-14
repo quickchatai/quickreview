@@ -14,6 +14,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
+  chownSync,
   closeSync,
   constants,
   fstatSync,
@@ -39,11 +40,6 @@ export function capsDirOf(stateDir: string): string {
   return join(runDirOf(stateDir), "caps");
 }
 
-/** Make `dir` (and parents) and force it to 0700 owned by this uid. A dir that
- * belongs to someone else is an error: the daemon's secrets live under it.
- * `searchable` makes it 0710 instead: the group may pass through it to a name it
- * already knows (the socket, for the tool uid's post and read shims),
- * never list it or create anything in it. */
 /** Whether the model's tools run as another uid of this process's group (the
  * entrypoint named one): the dirs a pane's pi must pass through to reach what
  * was shared with it are then searchable by the group (0710), never listable. */
@@ -51,12 +47,26 @@ export function toolUidSplit(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^[1-9][0-9]*$/.test(env["QCR_TOOL_UID"] ?? "");
 }
 
-export function ensurePrivateDir(dir: string, o: { searchable?: boolean } = {}): void {
+/** Make `dir` (and parents) and force it to 0700 owned by this uid. A dir that
+ * belongs to someone else is an error: the daemon's secrets live under it.
+ * `searchable` makes it 0710 instead, in the tool gid (`QCR_TOOL_GID`) where
+ * one is named: the group may pass through it to a name it already knows (the
+ * socket, for the tool uid's post and read shims; a pane's spec), never list
+ * it or create anything in it. */
+export function ensurePrivateDir(
+  dir: string,
+  o: { searchable?: boolean; env?: NodeJS.ProcessEnv } = {},
+): void {
   const mode = o.searchable === true ? 0o710 : 0o700;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = statSync(dir);
   if (typeof process.getuid === "function" && st.uid !== process.getuid())
     throw new Error(`${dir} is not owned by this user`);
+  // The tools run in a gid of their own (QCR_TOOL_GID): a searchable dir's
+  // group bit is theirs only once the dir is in that group.
+  const gid = (o.env ?? process.env)["QCR_TOOL_GID"];
+  if (o.searchable === true && gid !== undefined && /^[1-9][0-9]*$/.test(gid))
+    if (st.gid !== Number(gid)) chownSync(dir, st.uid, Number(gid));
   if ((st.mode & 0o777) !== mode) chmodSync(dir, mode);
 }
 
@@ -73,16 +83,33 @@ export function mintCapability(): string {
  * The daemon-side table of live capabilities, one per command. Verification is
  * constant-time. Revoking drops the entry and tells the listeners (the server
  * closes that command's connections).
+ *
+ * The capability reaches the worker and every process under it alike, so it
+ * cannot tell the worker from a shim. The worker says hello before any tool of
+ * its model runs, so a capability admits ONE worker hello, the first
+ * (`claimWorker`); a pane's command (a takeover, a debug round) has no worker
+ * and is minted with `worker: false`.
  */
 export class CapabilityStore {
   private readonly caps = new Map<string, string>();
+  /** Commands whose live capability has not admitted its worker hello yet. */
+  private readonly workerSlots = new Set<string>();
   private readonly revokeListeners = new Set<(commandId: string) => void>();
 
-  /** Mint (or replace) the command's capability. */
-  mint(commandId: string): string {
+  /** Mint (or replace) the command's capability, with one worker hello to
+   * admit unless `worker: false`. */
+  mint(commandId: string, o: { worker?: boolean } = {}): string {
     const cap = mintCapability();
     this.caps.set(commandId, cap);
+    if (o.worker === false) this.workerSlots.delete(commandId);
+    else this.workerSlots.add(commandId);
     return cap;
+  }
+
+  /** Take the command's one worker hello: true the first time after a mint,
+   * false after that and for a command minted with no worker. */
+  claimWorker(commandId: string): boolean {
+    return this.workerSlots.delete(commandId);
   }
 
   get(commandId: string): string | undefined {
@@ -96,6 +123,7 @@ export class CapabilityStore {
   }
 
   revoke(commandId: string): void {
+    this.workerSlots.delete(commandId);
     if (!this.caps.delete(commandId)) return;
     for (const fn of this.revokeListeners) fn(commandId);
   }
@@ -217,10 +245,11 @@ export class LaunchFiles {
     this.ttlMs = opts.ttlMs ?? LAUNCH_FILE_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
     ensurePrivateDir(opts.capsDir);
-    this.purge();
   }
 
-  /** Delete whatever a previous daemon left behind: its workers died with it. */
+  /** Delete whatever a previous daemon left behind: its workers died with it.
+   * Only once this daemon owns the socket: until then the files may be a live
+   * daemon's, waiting for their panes. */
   purge(): void {
     for (const name of readdirSync(this.opts.capsDir)) {
       try {
@@ -258,13 +287,17 @@ export class LaunchFiles {
         continue; // claimed: the launcher unlinked it
       }
       if (this.now() < entry.deadline) continue;
+      let claimed = false;
       try {
         unlinkSync(path);
-      } catch {
-        /* claimed in the meantime */
+      } catch (e) {
+        // The unlink is the claim: ENOENT means the launcher won the race
+        // between the check above and here, and its fd must stay valid.
+        claimed = (e as NodeJS.ErrnoException).code === "ENOENT";
       }
       clearTimeout(entry.timer);
       this.pending.delete(path);
+      if (claimed) continue;
       this.opts.store.revoke(entry.commandId);
       revoked.push(entry.commandId);
     }

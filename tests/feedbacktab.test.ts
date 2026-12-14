@@ -14,6 +14,7 @@ import {
 } from "../src/tui/feedbacktab.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import { IMPROVEMENTS_FAILED } from "../src/tui/proposals.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import {
   FakeChanges,
   FakeMemory,
@@ -84,11 +85,34 @@ describe("the signal, as a card", () => {
     expect(card).toMatchObject({
       episode: "comment-3000000202",
       processed: false,
-      title: "Narrow edge case judged non-actionable",
+      title: "Dispute mentions rarity",
       raw: "This edge case is too unlikely to matter in production.",
     });
-    expect(card!.summary).toContain("too rare or narrow");
+    expect(card!.summary).toBe(
+      'pmercier disputes a finding on #5372, and the comment mentions how rare or narrow the path is ("unlikely") — RAW FEEDBACK says which side they take.',
+    );
     expect(card!.learning).toContain("reachability and impact separately");
+  });
+
+  // A keyword names what a comment talks about, never which side its author
+  // takes: "not rare at all" carries the word as surely as "too rare" does.
+  it.each([
+    ["This is not rare at all — every deploy runs this path.", "rarity", /too rare|non-actionable/],
+    [
+      "The prompt injection finding is right; fix it before merge.",
+      "prompt injection",
+      /false positive|should be ignored/,
+    ],
+    ["This is no small impact: it drops customer data.", "impact", /too little|non-actionable/],
+  ])("a keyword is the comment's topic, not its author's position: %s", (comment, topic, claim) => {
+    const e = memoryEntry(
+      `#feedback kind=feedback pr=5372 day=2026-08-25 signal=feedback_comment human [feedback] by pmercier on PR #5372 (reply to bot comment 1, comment 2): "${comment}" — a review comment judged wrong`,
+    );
+    const card = feedbackPresentation(e, [e])!;
+    expect(card.raw).toBe(comment);
+    expect(card.title).toBe(`Dispute mentions ${topic}`);
+    expect(`${card.title} ${card.summary}`).not.toMatch(claim);
+    expect(card.summary).toContain("RAW FEEDBACK says which side they take");
   });
 
   it("marks only an exact episode as processed and reads the recorded outcome", () => {
@@ -160,6 +184,109 @@ describe("the signal, as a card", () => {
     expect(feedbackInbox([review, issue, receipt])).toEqual([issue]);
   });
 
+  // GitHub numbers issue comments, review comments and reviews in separate
+  // id spaces, so one number can name three objects on one PR. An episode
+  // that dropped the object type let one receipt archive all of them.
+  it("a top-level comment, a review body and an inline comment with one id are three episodes", () => {
+    const signal = (
+      scope: "review_comment" | "issue_comment" | "review",
+      ts: string,
+    ): MemoryEntry =>
+      memoryEntry(
+        memoryEntryFor(
+          {
+            kind: "feedback_comment",
+            pr: 5372,
+            comment_id: 77,
+            in_reply_to_id: scope === "review_comment" ? 76 : null,
+            author: "pmercier",
+            body: "[feedback] this is wrong",
+            scope,
+          },
+          "2026-08-25",
+        ),
+        ts,
+      );
+    const inline = signal("review_comment", "2026-08-25 09:00:00");
+    const top = signal("issue_comment", "2026-08-25 10:00:00");
+    const body = signal("review", "2026-08-25 11:00:00");
+    const all = [inline, top, body];
+    expect(feedbackPresentation(inline, all)!.episode).toBe("comment-77");
+    expect(feedbackPresentation(top, all)!.episode).toBe("issue-comment-77");
+    expect(feedbackPresentation(body, all)!.episode).toBe("review-body-77");
+    const receipt = (episode: string): MemoryEntry =>
+      memoryEntry(
+        `#feedback-action #feedback pr=5372 episode=${episode} action=landed acted=2026-08-25\nResult: noted.`,
+        "2026-08-25 12:00:00",
+      );
+    // Each receipt archives its own signal and no other.
+    expect(feedbackInbox([...all, receipt("comment-77")])).toEqual([body, top]);
+    expect(feedbackInbox([...all, receipt("issue-comment-77")])).toEqual([body, inline]);
+    expect(feedbackInbox([...all, receipt("review-body-77")])).toEqual([top, inline]);
+  });
+
+  // A memory read that answered only in part may have left a signal's
+  // disposition in the part that did not answer: its card cannot say
+  // UNPROCESSED, and the inbox cannot count it as such.
+  it("a partial read leaves a signal with no disposition found UNKNOWN, never UNPROCESSED", async () => {
+    expect(feedbackPresentation(raw, [raw], false)).toMatchObject({
+      status: "unknown",
+      processed: null,
+    });
+    // A disposition that WAS read still settles the card.
+    expect(feedbackPresentation(raw, [raw, adjudication], false)).toMatchObject({
+      status: "settled",
+      processed: true,
+    });
+    const half = memoryOf([raw]);
+    (half as unknown as { health: () => unknown }).health = () => ({
+      ok: true,
+      namespaces: [],
+      warning: "reviewer: no key file",
+    });
+    const rig = await loaded({ mem: half });
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("UNPROCESSED");
+    expect(screen).toContain("? DISPOSITION UNKNOWN");
+    expect(screen).toContain("0+1? unprocessed");
+    expect(screen).toContain("2026-08-25 ? #5372");
+    rig.app.quit();
+  });
+
+  // A disposition found in a partial read is not the last word: a later one
+  // (an adjudication over a needs-attention mark, an action receipt over
+  // either) may sit in the part that did not answer. The card says what was
+  // found AND that it may be out of date; only an action receipt, which
+  // nothing supersedes, stands as read. MUTATION: set `partial` only for
+  // `unknown` in feedbackPresentation — settled reads as final, red.
+  it("a partial read shows a settled or needs-attention signal as possibly superseded, never as final", async () => {
+    for (const [found, status] of [
+      [adjudication, "settled"],
+      [needsAttention, "needs-attention"],
+    ] as const) {
+      expect(feedbackPresentation(raw, [raw, found], false), status).toMatchObject({
+        status,
+        processed: true,
+        partial: true,
+      });
+      expect(feedbackPresentation(raw, [raw, found], true)?.partial, status).toBe(false);
+    }
+    expect(feedbackPresentation(raw, [raw, actedOn], false)?.partial).toBe(false);
+    const half = memoryOf([raw, adjudication]);
+    (half as unknown as { health: () => unknown }).health = () => ({
+      ok: true,
+      namespaces: [],
+      warning: "reviewer: no key file",
+    });
+    const rig = await loaded({ mem: half });
+    const screen = screenOf(rig);
+    expect(screen).toContain("PROCESSED · SETTLED");
+    expect(screen).toMatch(/SETTLED as read so far/);
+    expect(screen).toContain("2026-08-25 ? #5372"); // the row's mark is not a ✓ either
+    expect(screen).not.toContain("2026-08-25 ✓ #5372");
+    rig.app.quit();
+  });
+
   it("RAW FEEDBACK is the comment's FULL text when the entry carries it — not the 280-character cut", async () => {
     const body = `[feedback] First line of the complaint.\nSECONDLINE says ${"why ".repeat(90)}and ends at TAILWORD.`;
     const full = memoryEntry(
@@ -188,7 +315,10 @@ describe("the signal, as a card", () => {
 
   it("the list line carries the day, the status mark and the generated title", () => {
     expect(feedbackEntryLine(raw, feedbackPresentation(raw, [raw])!, 80)).toBe(
-      "  2026-08-25 ○ #5372 · Narrow edge case judged non-actionable",
+      "  2026-08-25 ○ #5372 · Dispute mentions rarity",
+    );
+    expect(feedbackEntryLine(raw, feedbackPresentation(raw, [raw])!, 30)).toBe(
+      "  2026-08-25 ○ #5372 · Disput…",
     );
     expect(feedbackEntryLine(raw, feedbackPresentation(raw, [raw, needsAttention])!, 80)).toContain(
       "2026-08-25 ! #5372",
@@ -209,10 +339,7 @@ describe("the surface", () => {
     const screen = screenOf(rig);
     expect(screen).toContain("feedback ── signal ▸ adjudication ▸ proposal ▸ change ▸ revert");
     expect(screen).toContain("INBOX (1)");
-    expect(screen).toContain("2026-08-25 ✓ #5372 · Narrow edge case judged n…"); // the 38% list column truncates
-    expect(screenOf(rig, 220)).toContain(
-      "2026-08-25 ✓ #5372 · Narrow edge case judged non-actionable",
-    );
+    expect(screen).toContain("2026-08-25 ✓ #5372 · Dispute mentions rarity");
     expect(screen).toContain("PROCESSED · SETTLED");
     expect(screen).toContain("WHAT WE CAN LEARN");
     expect(screen).toContain("PROPOSED (1)");
@@ -271,13 +398,13 @@ describe("the surface", () => {
     expect(rig.learning.store.improvements).toBeUndefined();
     let screen = screenOf(rig);
     expect(screen).toContain("BOT PRs / ISSUES (—)");
-    expect(screen).not.toContain("none yet — the overseer files them");
+    expect(screen).not.toContain("none yet — the improvement worker files them");
 
     ghOut.stdout = `[]\n---\n${IMPROVEMENTS_FAILED}\n`;
     rig.learning.store.reloadProposals();
     await settle();
     screen = screenOf(rig);
-    expect(screen).not.toContain("none yet — the overseer files them");
+    expect(screen).not.toContain("none yet — the improvement worker files them");
     expect(screen).toContain("could not read — the gh issue list failed");
 
     ghOut.stdout = "[]\n---\n[]\n";
@@ -285,7 +412,7 @@ describe("the surface", () => {
     await settle();
     screen = screenOf(rig);
     expect(screen).toContain("BOT PRs / ISSUES (0)");
-    expect(screen).toContain("none yet — the overseer files them");
+    expect(screen).toContain("none yet — the improvement worker files them");
   });
 
   it("an unreachable store says so in the inbox and never renders a count", async () => {
@@ -314,6 +441,101 @@ describe("the surface", () => {
     expect(screen).toContain("INBOX (0+?)");
     expect(screen).toContain("partial read — reviewer: no key file");
     expect(screen).not.toContain("INBOX (0)");
+  });
+
+  // The land skill tells the companion the first three non-blank lines of
+  // PROPOSAL.md are the card the operator ratifies from.
+  it("a proposal shows all three pitch lines, not only the first", async () => {
+    const rig = await loaded({
+      fetchProposals: () =>
+        Promise.resolve({
+          proposals: [
+            {
+              slug: "baseline-mergebase-2026-08-20",
+              head: ["## Rationale", "3 refuted blockers on PRS-ONE", "EXPECTED-EFFECT fewer FPs"],
+            },
+          ],
+          improvements: [],
+        }),
+    });
+    const screen = screenOf(rig);
+    expect(screen).toContain("## Rationale");
+    expect(screen).toContain("3 refuted blockers on PRS-ONE");
+    expect(screen).toContain("EXPECTED-EFFECT fewer FPs");
+  });
+
+  it("one gh list failing never presents the other's count as the PR/issue total", async () => {
+    const rig = await loaded({
+      fetchProposals: () =>
+        Promise.resolve({
+          proposals: [],
+          improvements: [{ kind: "pr" as const, number: 12, title: "docs fix", state: "open" }],
+          improvementsFailed: ["issue" as const],
+        }),
+    });
+    const screen = screenOf(rig);
+    expect(screen).toContain("BOT PRs / ISSUES (1+?)");
+    expect(screen).not.toContain("BOT PRs / ISSUES (1)");
+    expect(screen).toContain("could not read — the gh issue list failed");
+  });
+
+  it("on a 24-row terminal the card shows the human's comment", async () => {
+    const rig = await loaded({ mem: memoryOf([raw]) });
+    const screen = screenOf(rig, 110, 24);
+    expect(screen).toContain("RAW FEEDBACK");
+    expect(screen).toContain("This edge case is too unlikely");
+    expect(screen).not.toMatch(/… \d+ more lines/);
+  });
+
+  /** Press `]` until `want` is on screen; every press must be a key the bar
+   * offers, and the loop is bounded by what the pane can scroll. */
+  const scrollTo = (rig: Rig, want: string, cols: number, rows: number): string => {
+    let screen = screenOf(rig, cols, rows);
+    for (let i = 0; i < 40 && !screen.includes(want); i++) {
+      expect(bar(rig), `] not offered, and "${want}" is still below the fold`).toContain("]");
+      expect(key(rig, decodeKey(Buffer.from("]")))).toBe(true);
+      screen = screenOf(rig, cols, rows);
+    }
+    return screen;
+  };
+
+  it("] scrolls a long card to its last line, and [ comes back to its top", async () => {
+    const body = `[feedback] First line.\n${"why ".repeat(200)}and ends at TAILWORD.`;
+    const full = memoryEntry(
+      memoryEntryFor(
+        {
+          kind: "feedback_comment",
+          pr: 5372,
+          comment_id: 3000000202,
+          in_reply_to_id: 3000000101,
+          author: "pmercier",
+          body,
+          scope: "review_comment",
+        },
+        "2026-08-25",
+      ),
+    );
+    const rig = await loaded({ mem: memoryOf([full]) });
+    expect(screenOf(rig, 110, 24)).not.toContain("TAILWORD");
+    expect(bar(rig)).not.toContain("["); // at the top: nothing above to scroll to
+    expect(scrollTo(rig, "TAILWORD", 110, 24)).toContain("TAILWORD");
+    expect(bar(rig)).toContain("[");
+    for (let i = 0; i < 40 && bar(rig).includes("["); i++) key(rig, decodeKey(Buffer.from("[")));
+    expect(screenOf(rig, 110, 24)).toContain("SIGNAL");
+    expect(bar(rig)).not.toContain("[");
+  });
+
+  it("LESSONS, FILED and BOT PRs / ISSUES below the fold are reachable with ]", async () => {
+    const rig = await loaded();
+    const first = screenOf(rig, 110, 24);
+    expect(first).not.toContain("BOT PRs / ISSUES");
+    const screen = scrollTo(rig, "PR #12 [open]", 110, 24);
+    expect(screen).toContain("BOT PRs / ISSUES (1)");
+    expect(screen).toContain("PR #12 [open]");
+    // Where everything fits, the scroll keys are not offered at all.
+    expect(screenOf(rig, 140, 60)).toContain("BOT PRs / ISSUES (1)");
+    expect(bar(rig)).not.toContain("]");
+    expect(bar(rig)).not.toContain("[");
   });
 
   it("renders every line at exactly cols cells", async () => {
@@ -574,6 +796,63 @@ describe("the revert, armed and confirmed", () => {
     key(rig, { kind: "char", ch: "R" });
     expect(rig.learning.feedback.armed).toBe("b".repeat(40));
   });
+
+  it("a selection the operator moves while git is scanning stays where they put it", async () => {
+    const a = changeEntry("a".repeat(40), "first change");
+    const b = changeEntry("b".repeat(40), "second change");
+    const changes = new FakeChanges([a, b]);
+    const rig = await loaded({ changes });
+    key(rig, { kind: "char", ch: "t" });
+    key(rig, { kind: "char", ch: "t" }); // focus changed, on a
+    let finish!: () => void;
+    changes.refresh = () =>
+      new Promise((resolve) => {
+        finish = () => {
+          changes.register = {
+            ...changes.register!,
+            entries: [changeEntry("c".repeat(40), "newest change"), a, b],
+          };
+          resolve(undefined);
+        };
+      });
+    key(rig, { kind: "refresh" });
+    key(rig, { kind: "down" }); // b, chosen while git log runs
+    finish();
+    await settle();
+    key(rig, { kind: "char", ch: "R" });
+    expect(rig.learning.feedback.armed).toBe("b".repeat(40));
+  });
+
+  // The confirmation says "any other key cancels". A key the companion
+  // column takes is another key: the revert must not wait, armed, for the
+  // operator to come back and type `y` for something else.
+  it.each(["the / key", "a click on the column"])(
+    "handing the keyboard to the companion (%s) cancels an armed revert — a later y runs nothing",
+    async (how) => {
+      const changes = new FakeChanges([changeEntry("a".repeat(40), "severity change")]);
+      const rig = await loaded({ changes });
+      rig.app.sidebar = new CompanionSidebar(
+        { container_name: "c", session: "s" },
+        () => Promise.resolve({ ok: true, stdout: "", stderr: "", code: 0 }),
+        { available: () => true },
+      );
+      key(rig, { kind: "char", ch: "t" });
+      key(rig, { kind: "char", ch: "t" }); // focus changed
+      key(rig, { kind: "char", ch: "R" });
+      expect(rig.learning.feedback.armed).toBe("a".repeat(40));
+      if (how === "the / key") rig.app.pressKey("/");
+      // A click acts on its release (app.ts handlePointer), as a terminal sends it.
+      else rig.app.pressKey("\x1b[<0;109;12M\x1b[<0;109;12m"); // the column is the terminal's right edge
+      expect(rig.app.sidebar.focused).toBe(true);
+      expect(rig.learning.feedback.armed).toBeUndefined();
+      rig.app.pressKey("\x11"); // Ctrl-q: the keyboard back on the tab
+      expect(rig.app.sidebar.focused).toBe(false);
+      rig.app.pressKey("y");
+      await settle();
+      expect(changes.reverted).toEqual([]);
+      rig.app.sidebar.stop();
+    },
+  );
 
   it("the register is scanned once behind the first paint, and again on r", async () => {
     const changes = new FakeChanges([]);

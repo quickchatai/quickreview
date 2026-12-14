@@ -2721,7 +2721,13 @@ function persistedShapes(run: AnchorRun, c: Changed, p: PersistCtx, headText: st
       return;
     }
   }
-  if (headText === null) return;
+  if (headText === null) {
+    // The checks below read the head: a changed file whose head was not read
+    // clears none of them.
+    if (c.code && c.entry.status !== "removed" && c.headWhy !== undefined && lines.length > 0)
+      addUnknown(run, "persisted-shape", `${c.path}: not read (${c.headWhy})`);
+    return;
+  }
   const js = dialectOf(c.path) === "js";
   // b) redux-persist slice state
   if (
@@ -2878,9 +2884,11 @@ function protoScopes(text: string, ids: Map<string, number>): number[] {
   const out: number[] = [0];
   const stack: number[] = [];
   const now = (): number => stack[stack.length - 1] ?? 0;
+  let carry = "";
   for (const code of text.split("\n")) {
     let at: number | null = null;
     let quote = "";
+    let cut = code.length;
     for (let i = 0; i < code.length; i++) {
       const ch = code[i]!;
       if (quote) {
@@ -2889,9 +2897,15 @@ function protoScopes(text: string, ids: Map<string, number>): number[] {
         continue;
       }
       if (ch === '"' || ch === "'") quote = ch;
-      else if (ch === "/" && code[i + 1] === "/") break;
-      else if (ch === "{") {
-        const m = PROTO_SCOPE_RE.exec(code.slice(Math.max(0, i - PROTO_SCOPE_HEAD), i));
+      else if (ch === "/" && code[i + 1] === "/") {
+        cut = i;
+        break;
+      } else if (ch === "{") {
+        // A header whose brace is on the next line reads from `carry`.
+        const before = code.slice(Math.max(0, i - PROTO_SCOPE_HEAD), i);
+        const m = PROTO_SCOPE_RE.exec(
+          before.trim() === "" ? `${carry} ${before}`.slice(-PROTO_SCOPE_HEAD) : before,
+        );
         if (!m) stack.push(now());
         else {
           const key = `${now()}\0${m[1] === "extend" ? `(extend ${m[2]!})` : m[2]!}`;
@@ -2902,6 +2916,9 @@ function protoScopes(text: string, ids: Map<string, number>): number[] {
       } else if (ch === "}") stack.pop();
       else if (ch === ";" && at === null) at = now();
     }
+    // The unfinished statement a following `{` completes.
+    const body = code.slice(0, cut).trim();
+    if (body !== "") carry = /[;{}]$/.test(body) ? "" : `${carry} ${body}`.slice(-PROTO_SCOPE_HEAD);
     out.push(at ?? now());
   }
   return out;
@@ -3097,8 +3114,9 @@ function cachePairs(c: Changed): CachePair[] {
     for (const rl of removed)
       pairing: for (const al of added) {
         if (seen.has(al.line)) continue;
-        const was = rl.text.slice(0, LINE_MAX);
-        const now = al.text.slice(0, LINE_MAX);
+        // The code view: a commented-out call or read is no replacement.
+        const was = (c.base?.lines[rl.line - 1]?.code ?? rl.text).slice(0, LINE_MAX);
+        const now = (c.head?.lines[al.line - 1]?.code ?? al.text).slice(0, LINE_MAX);
         for (const { token, at } of tokensOf(was)) {
           if (
             was.charCodeAt(at + token.length) !== 40 &&
@@ -3441,7 +3459,7 @@ function writerCompanions(
         return sub === null || s === null || s === sub;
       });
       const local = others.filter((o) => o.path === path);
-      const key = `${unitCount(local) >= FILE_PEERS ? path : ""}\0${sub ?? ""}\0${strict ? "strict" : ""}`;
+      const key = `${unitCount(local) >= FILE_PEERS ? path : ""}\0${sub === null ? "\x01unknown" : `=${sub}`}\0${strict ? "strict" : ""}`;
       let known = rowsBy.get(key);
       if (!known) {
         const tree = key.startsWith("\0");

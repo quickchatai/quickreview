@@ -216,7 +216,7 @@ function makeScratch(opts: {
   /** The inventory text — host vars on the host line outrank group_vars. */
   inventory?: string;
   /** A `[github]` table appended to config.toml (the clone name). */
-  github?: { repo?: string; cloneDir?: string; secretsDir?: string };
+  github?: { repo?: string; cloneDir?: string; secretsDir?: string; auth?: string };
   /** `[review] profile` in config.toml. */
   profile?: string;
   /** Tracked files to commit with the scratch tree, path → contents. */
@@ -257,6 +257,7 @@ function makeScratch(opts: {
             ...(opts.github.secretsDir === undefined
               ? []
               : [`secrets_dir = "${opts.github.secretsDir}"`]),
+            ...(opts.github.auth === undefined ? [] : [`auth = "${opts.github.auth}"   # c`]),
             "",
           ].join("\n")) +
       (opts.profile === undefined ? "" : `\n[review]\nprofile = "${opts.profile}"   # c\n`),
@@ -694,6 +695,56 @@ describe("deploy.sh provision", () => {
       .digest("hex");
     expect(r.conf).toContain(`RUNSPEC_FINGERPRINT=${want}\n`);
     expect(fingerprintOf(env)).toBe(want);
+  });
+
+  // MUTATION: drop `-e "github_auth=$GITHUB_AUTH"` from deploy.sh's provision
+  // argv — the playbook ships the App's files under "user" and this fails.
+  it("hands the playbook the GitHub credential [github] auth selects: app by default, user when set", () => {
+    env = makeScratch({
+      configPi: "0.84.1",
+      groupVarsPi: "0.84.1",
+      github: { repo: "acme/widgets" },
+    });
+    const app = provisionWithStub(env);
+    expect(app.code, app.stderr).toBe(0);
+    expect(app.argv).toMatch(/(^| )-e github_auth=app( |$)/m);
+    rmSync(env.dir, { recursive: true, force: true });
+
+    env = makeScratch({
+      configPi: "0.84.1",
+      groupVarsPi: "0.84.1",
+      github: { repo: "acme/widgets", auth: "user" },
+    });
+    const user = provisionWithStub(env);
+    expect(user.code, user.stderr).toBe(0);
+    expect(user.argv).toMatch(/(^| )-e github_auth=user( |$)/m);
+  });
+
+  it("refuses an [github] auth it does not know before running ansible", () => {
+    env = makeScratch({
+      configPi: "0.84.1",
+      groupVarsPi: "0.84.1",
+      github: { repo: "acme/widgets", auth: "token" },
+    });
+    const r = provisionWithStub(env);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain('[github] auth = "token"');
+    expect(r.argv).toBe("");
+  });
+
+  it("provisions only the inventory's first host — the one whose host vars render the run spec", () => {
+    // MUTATION: drop the `--limit` from deploy.sh's provision argv — this fails.
+    env = makeScratch({
+      configPi: "0.84.1",
+      groupVarsPi: "0.84.1",
+      github: { repo: "acme/widgets" },
+      inventory: "[quickreview]\nquickreview-vm container_memory=12g\nother-vm\n",
+    });
+    const r = provisionWithStub(env);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.argv).toMatch(/(^| )--limit quickreview-vm( |$)/m);
+    expect(r.argv).not.toContain("other-vm");
+    expect(r.conf).toContain("DAEMON_MEMORY=12g\n");
   });
 
   it("an inventory host var outranks group_vars in the run spec, and the fingerprint moves", () => {
@@ -2183,6 +2234,28 @@ describe("deploy.sh — base clone name", () => {
     for (const d of copied) expect(list, d).toContain(d);
   });
 
+  // MUTATION: drop BUILD_SHA from BASE_CLONE_RESERVED in scripts/deploy.sh — this fails.
+  it("also reserves a file the image writes under the app root, not only its COPY lines", () => {
+    const reserved = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m.exec(readFileSync(deploySh, "utf8"))?.[1];
+    const list = reserved!.split(/\s+/).filter(Boolean);
+    const dockerfile = readFileSync(join(root, "docker", "Dockerfile"), "utf8");
+    const written = [...dockerfile.matchAll(/> \/opt\/qcr\/([A-Za-z0-9._-]+)\s*$/gm)].map(
+      (m) => m[1]!,
+    );
+    expect(written).toContain("BUILD_SHA");
+    for (const f of written) expect(list, f).toContain(f);
+  });
+
+  // MUTATION: put "'release <previous version>'" back in the post-deploy triage — this fails.
+  it("does not tell a failed post-deploy check to roll back over a migrated state", () => {
+    const sh = readFileSync(deploySh, "utf8");
+    const from = sh.indexOf("One or more post-deploy checks failed");
+    const triage = sh.slice(from, sh.indexOf("\nEOF\n", from));
+    expect(triage).not.toMatch(/release <previous version>/);
+    expect(triage).not.toMatch(/untouched/);
+    expect(triage).toMatch(/fix forward/);
+  });
+
   it("refuses a clone name that is a runtime/build dir of the sandbox root — the list names every directory the updater mounts", () => {
     const reserved = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m.exec(readFileSync(deploySh, "utf8"))?.[1];
     expect(reserved).toBeDefined();
@@ -2484,6 +2557,220 @@ describe("deploy — what the playbook does (provision) and no longer does", () 
     expect(text).toContain('src: "{{ secrets_src }}/openai_api_key"');
   });
 
+  type Task = Record<string, unknown> & { name: string; when?: string; loop?: unknown };
+  const plays = parseYaml(text) as { name: string; tasks?: Task[] }[];
+  /** The task whose name starts with `prefix`, and the index of its play. */
+  const task = (prefix: string): { t: Task; play: number; at: number } => {
+    for (const [play, p] of plays.entries()) {
+      const i = (p.tasks ?? []).findIndex((t) => t.name.startsWith(prefix));
+      if (i >= 0) return { t: p.tasks![i]!, play, at: i };
+    }
+    throw new Error(`no task named ${prefix}… in the playbook`);
+  };
+
+  // MUTATION: put back `loop: [app_id, app.pem, webhook_secret]` on "Secrets
+  // into place" — a user-auth VM never gets its github_token and this fails.
+  it("copies the GitHub credential [github] auth selects: the App's three files, or github_token under user", () => {
+    const { t } = task("Secrets into place");
+    const copy = t["ansible.builtin.copy"] as Record<string, string>;
+    expect(copy.src).toBe("{{ secrets_src }}/{{ item }}");
+    expect(copy.mode).toBe("0400");
+    expect(t.no_log).toBe(true);
+    expect(t.loop).toMatch(/github_auth/);
+    expect(t.loop).toContain("'github_token'");
+    expect(t.loop).toContain("'app_id', 'app.pem', 'webhook_secret'");
+  });
+
+  // MUTATION: delete the "Fail: port {{ webhook_port }} has a listener besides
+  // the daemon container's" task — a provisioned VM accepts any listener and
+  // this fails.
+  it("a provisioned host accepts on the webhook port only the daemon container's published port", () => {
+    const check = task("Check whether the webhook port is already bound");
+    // -p: each listener names its process, so Docker's proxy can be told apart
+    expect(check.t["ansible.builtin.command"]).toMatch(/^ss -ltnpH /);
+    const pubs = task("Containers publishing the webhook port");
+    expect((pubs.t["ansible.builtin.command"] as { argv: string[] }).argv).toEqual([
+      "docker",
+      "ps",
+      "--filter",
+      "publish={{ webhook_port }}",
+      "--format",
+      "{% raw %}{{.Names}}{% endraw %}",
+    ]);
+    const refuse = task("Fail: port {{ webhook_port }} has a listener besides");
+    expect(refuse.play).toBe(0);
+    expect(refuse.at).toBeGreaterThan(pubs.at);
+    expect(refuse.t.when).toContain("sandbox_dir.stat.exists and");
+    expect(refuse.t.when).not.toContain("not sandbox_dir");
+    expect(refuse.t.when).toContain(`reject('search', '"docker-proxy"')`);
+    expect(refuse.t.when).toContain("!= [image_name]");
+  });
+
+  // MUTATION: delete the "Fail: the container uid or user name belongs to
+  // another host account" task — a person's uid would own the credentials and
+  // this fails.
+  it("refuses a container uid held by another host account, and holds the uid with the sandbox's own", () => {
+    const groupVars = readFileSync(
+      join(root, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    expect(groupVars).toMatch(/^container_user: quickreview$/m);
+    const lookup = task("Host accounts holding the container uid");
+    expect(lookup.play).toBe(0);
+    expect((lookup.t["ansible.builtin.command"] as { argv: string[] }).argv).toEqual([
+      "getent",
+      "passwd",
+      "{{ item }}",
+    ]);
+    expect(lookup.t.loop).toEqual(["{{ container_uid }}", "{{ container_user }}"]);
+    const refuse = task("Fail: the container uid or user name belongs to another host account");
+    expect(refuse.play).toBe(0);
+    expect(refuse.t.when).toContain("container_account.results");
+    // the account is made before anything is chowned to the uid
+    const account = task("The container user's host account");
+    const layout = task("Directory layout (container user");
+    expect(account.play).toBe(layout.play);
+    expect(account.at).toBeLessThan(layout.at);
+    expect(account.t["ansible.builtin.user"]).toEqual({
+      name: "{{ container_user }}",
+      uid: "{{ container_uid }}",
+      system: true,
+      create_home: false,
+      shell: "/usr/sbin/nologin",
+    });
+  });
+
+  // The preflight's conditions and the credential's loop, evaluated by ansible
+  // itself on the host states they judge. Skipped where ansible is absent.
+  it("ansible evaluates the port, account and credential expressions as intended (when installed)", () => {
+    try {
+      execFileSync("ansible-playbook", ["--version"], { stdio: "ignore" });
+    } catch {
+      return;
+    }
+    const portWhen = task("Fail: port {{ webhook_port }} has a listener besides").t.when!;
+    const uidWhen = task("Fail: the container uid or user name belongs").t.when!;
+    const loop = String(task("Secrets into place").t.loop).replace(/^\{\{\s*|\s*\}\}$/g, "");
+    const proxy = (addr: string) =>
+      `LISTEN 0 4096 ${addr}:8787 0.0.0.0:* users:(("docker-proxy",pid=11,fd=4))`;
+    const ss = (...lines: string[]) => ({ stdout: lines.join("\n"), stdout_lines: lines });
+    const pubs = (...names: string[]) => ({ stdout: names.join("\n"), stdout_lines: names });
+    const portCases: [string, boolean, Record<string, unknown>][] = [
+      [
+        "ours alone",
+        false,
+        { port_check: ss(proxy("127.0.0.1")), port_publishers: pubs("quickreview-sandbox") },
+      ],
+      ["nothing bound", false, { port_check: ss(), port_publishers: { skipped: true } }],
+      [
+        "a process beside ours",
+        true,
+        {
+          port_check: ss(
+            proxy("127.0.0.1"),
+            'LISTEN 0 5 [::1]:8787 [::]:* users:(("python3",pid=12,fd=3))',
+          ),
+          port_publishers: pubs("quickreview-sandbox"),
+        },
+      ],
+      [
+        "another container",
+        true,
+        { port_check: ss(proxy("0.0.0.0")), port_publishers: pubs("other") },
+      ],
+      [
+        "ours and another",
+        true,
+        { port_check: ss(proxy("0.0.0.0")), port_publishers: pubs("quickreview-sandbox", "other") },
+      ],
+      ["docker unreadable", true, { port_check: ss(proxy("0.0.0.0")), port_publishers: pubs() }],
+      [
+        "not docker at all",
+        true,
+        {
+          port_check: ss('LISTEN 0 5 127.0.0.1:8787 0.0.0.0:* users:(("node",pid=13,fd=3))'),
+          port_publishers: pubs(),
+        },
+      ],
+    ];
+    const got = (rc: number, stdout = "") => ({ rc, stdout });
+    const uidCases: [string, boolean, { rc: number; stdout: string }[]][] = [
+      ["neither exists yet", false, [got(2), got(2)]],
+      [
+        "ours",
+        false,
+        [
+          got(0, "quickreview:x:1001:1001::/home/quickreview:/usr/sbin/nologin"),
+          got(0, "quickreview:x:1001:1001::/home/quickreview:/usr/sbin/nologin"),
+        ],
+      ],
+      [
+        "a person holds the uid",
+        true,
+        [got(0, "alice:x:1001:1001:Alice,,,:/home/alice:/bin/bash"), got(2)],
+      ],
+      [
+        "the name has another uid",
+        true,
+        [got(2), got(0, "quickreview:x:1005:1005::/home/quickreview:/bin/sh")],
+      ],
+      [
+        "a longer name holds the uid",
+        true,
+        [got(0, "quickreviewer:x:1001:1001::/:/bin/sh"), got(2)],
+      ],
+    ];
+    const common = {
+      sandbox_dir: { stat: { exists: true } },
+      image_name: "quickreview-sandbox",
+      container_uid: 1001,
+      container_user: "quickreview",
+    };
+    const tasks = [
+      ...portCases.map(([name, refused, vars]) => ({
+        name: `port: ${name}`,
+        "ansible.builtin.assert": { that: [refused ? portWhen : `not (${portWhen})`] },
+        vars: { ...common, ...vars },
+      })),
+      ...uidCases.map(([name, refused, results]) => ({
+        name: `uid: ${name}`,
+        "ansible.builtin.assert": { that: [refused ? uidWhen : `not (${uidWhen})`] },
+        vars: { ...common, container_account: { results } },
+      })),
+      {
+        name: "credential: app by default",
+        "ansible.builtin.assert": {
+          that: [`(${loop}) == ['app_id', 'app.pem', 'webhook_secret']`],
+        },
+      },
+      {
+        name: "credential: app",
+        "ansible.builtin.assert": {
+          that: [`(${loop}) == ['app_id', 'app.pem', 'webhook_secret']`],
+        },
+        vars: { github_auth: "app" },
+      },
+      {
+        name: "credential: user",
+        "ansible.builtin.assert": { that: [`(${loop}) == ['github_token']`] },
+        vars: { github_auth: "user" },
+      },
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "qcr-playbook-eval-"));
+    try {
+      const book = join(dir, "eval.yml");
+      writeFileSync(book, JSON.stringify([{ hosts: "localhost", gather_facts: false, tasks }]));
+      const r = spawnSync("ansible-playbook", ["-i", "localhost,", "-c", "local", book], {
+        encoding: "utf8",
+        env: { ...process.env, ANSIBLE_LOCAL_TEMP: dir, ANSIBLE_NOCOLOR: "1" },
+      });
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(r.stdout).toMatch(new RegExp(`ok=${tasks.length}\\b`));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("parses as YAML and the tracked group_vars carries every knob it uses", () => {
     const groupVars = readFileSync(
       join(root, "deploy", "ansible", "group_vars", "all.yml"),
@@ -2694,7 +2981,7 @@ describe("deploy — the memory sidecar", () => {
         "(polled) sudo docker exec quickreview-memory curl -fsS http://127.0.0.1:1933/ready",
       );
       expect(r.stdout).toContain(
-        "(polled) sudo docker exec quickreview-sandbox node /opt/qcr/scripts/memory-search-check.mjs --base http://quickreview-memory:1933 --key-file /opt/quickreview/secrets/openviking_reviewer_key",
+        "(polled) sudo sh -c 'test -e /opt/quickreview/secrets/openviking_reviewer_key || exit 3' && sudo docker exec quickreview-sandbox node /opt/qcr/scripts/memory-search-check.mjs --base http://quickreview-memory:1933 --key-file /opt/quickreview/secrets/openviking_reviewer_key",
       );
     });
 
@@ -2885,6 +3172,42 @@ describe("deploy — the memory sidecar", () => {
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("CHECK FAILED: memory sidecar search");
       expect(r.stdout).toContain("the reviewer key was refused");
+    });
+
+    it("passes, saying the search was not checked, while the VM has no reviewer key yet", () => {
+      // A first release: the server mints the key once it runs, and the next
+      // provision ships it. Exit 3 is the command's own "no key placed".
+      const r = verifyRemote({
+        QC_MEMORY_PROBE_CMD: "echo ready",
+        QC_MEMORY_SEARCH_CMD: "exit 3",
+      });
+      expect(r.code).toBe(0);
+      expect(r.stderr).toContain("memory sidecar search NOT checked");
+      expect(r.stderr).toContain("/opt/quickreview/secrets/openviking_reviewer_key");
+      expect(r.stderr).toContain("provision");
+      expect(r.stderr).not.toContain("CHECK FAILED");
+    });
+
+    // Memory switched off in config.toml: the sidecar idles and serves no
+    // /ready (src/openviking/sidecar-main.ts), and the updater awaits none.
+    // MUTATION: drop the memory-off branch around check_memory_sidecar in
+    // scripts/deploy.sh — the /ready that never comes fails verify and this fails.
+    it("awaits no sidecar /ready when config.toml switches memory off", () => {
+      env = scratch({ ...OV_REMOTE, configLines: ["enabled = false"] }, OV_REMOTE);
+      const bin = join(env.dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "ssh"), "#!/bin/sh\necho stub-ok\n", { mode: 0o755 });
+      const r = run(env, ["verify"], {
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        QC_HEARTBEAT_PROBE_CMD: fresh,
+        QC_HEARTBEAT_WAIT_S: "0",
+        QC_MEMORY_WAIT_S: "0",
+        QC_MEMORY_PROBE_CMD: "exit 22",
+        QC_MEMORY_SEARCH_CMD: "exit 1",
+      });
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stderr).toContain("memory sidecar NOT checked");
+      expect(r.stderr).not.toContain("CHECK FAILED");
     });
 
     it("runs no sidecar check under endpoint local", () => {
@@ -3128,6 +3451,15 @@ describe("scripts/memory-search-check.mjs", () => {
       target_uri: "viking://user/reviewer/",
       limit: 1,
     });
+  });
+
+  it("its body is exactly the production client's buildFindBody for the same query", async () => {
+    const mod = (await import(checker)) as typeof import("../scripts/memory-search-check.mjs");
+    const { buildFindBody } = await import("../src/openviking/client.js");
+    const { init } = mod.searchRequest("http://h:1", "KEY");
+    expect(JSON.parse(init.body as string)).toEqual(
+      buildFindBody("post-deploy search check", { targetUri: "viking://user/reviewer/", limit: 1 }),
+    );
   });
 
   it("an empty store is a pass; a refused key, a server error and a garbled body are not", async () => {

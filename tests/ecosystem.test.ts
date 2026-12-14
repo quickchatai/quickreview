@@ -222,6 +222,70 @@ describe("the seam's two implementations", () => {
     });
   });
 
+  // MUTATION: drop `filesTruncated` from the Django gate — a cut list with no
+  // migration in view reads as "no migrations", and the round loses the tier
+  // floor and the data-safety lens the gate names.
+  it("django: a list GitHub cut short keeps the gate on; none stays off", () => {
+    const cut = Object.assign([{ filename: "src/models.py", additions: 5, deletions: 0 }], {
+      truncated: true,
+    });
+    expect(DJANGO_ECOSYSTEM.migrationGate(cut)).toBe(true);
+    expect(NONE_ECOSYSTEM.migrationGate(cut)).toBe(false);
+  });
+
+  // MUTATION: drop the `filesTruncated` branch in djangoPreCheck — a cut list
+  // whose visible part has no collision is answered "checked, none", and the
+  // lens stays muzzled over the migrations past the cut.
+  it("django: a cut file list degrades the pre-check before any base read", async () => {
+    const events: Array<{ kind: string; payload: unknown }> = [];
+    let baseReads = 0;
+    const io: EcosystemPreCheckIo = {
+      logEvent: (kind, _pr, payload) => {
+        events.push({ kind, payload });
+      },
+      migrationCollisionCommented: () => "not_commented",
+      createReview: async () => ({ ok: true }) as unknown as GateResult,
+      listBaseMigrations: async () => {
+        baseReads += 1;
+        return [];
+      },
+    };
+    const files = Object.assign([{ filename: "src/views.py" }], { truncated: true });
+    await expect(DJANGO_ECOSYSTEM.preCheck(io, { ...round, files })).resolves.toEqual({
+      status: "degraded",
+    });
+    expect(baseReads).toBe(0);
+    expect(events).toEqual([
+      {
+        kind: "migration_precheck_skipped",
+        payload: { head_sha: "headsha", reason: "files_truncated" },
+      },
+    ]);
+  });
+
+  // MUTATION: drop `withheld_reason` from the withheld outcome — the caller
+  // cannot tell an unconfirmed delivery from a torn row, and raises the
+  // torn-row alert for both.
+  it("django: an unconfirmed earlier delivery withholds the comment and says so", async () => {
+    let posted = 0;
+    const io: EcosystemPreCheckIo = {
+      logEvent: () => {},
+      migrationCollisionCommented: () => "pending",
+      createReview: async () => {
+        posted += 1;
+        return { ok: true } as unknown as GateResult;
+      },
+      listBaseMigrations: async () => ["backend/chat/migrations/0042_add_widget_flag.py"],
+    };
+    const outcome = await DJANGO_ECOSYSTEM.preCheck(io, round);
+    expect(posted).toBe(0);
+    expect(outcome).toMatchObject({
+      status: "checked",
+      comment_withheld: true,
+      withheld_reason: "unconfirmed_delivery",
+    });
+  });
+
   it("ecosystemFor maps names to the two implementations", () => {
     expect(ecosystemFor("django")).toBe(DJANGO_ECOSYSTEM);
     expect(ecosystemFor("none")).toBe(NONE_ECOSYSTEM);

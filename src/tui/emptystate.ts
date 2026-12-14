@@ -23,17 +23,23 @@ export function countLabel(n: number | undefined): string {
   return n === undefined ? "(—)" : `(${n})`;
 }
 
-/** The one line an empty list shows, styled: muted for a real emptiness,
- * warning-coloured for a read that failed. */
-export function emptyLine(e: Emptiness): string {
+/** The empty's words and the colour they are painted in: muted for a real
+ * emptiness, warning-coloured for a read that failed. */
+export function emptyParts(e: Emptiness): { style: string; text: string } {
   switch (e.kind) {
     case "none":
-      return `${MUTED}none yet — ${e.what}${RESET}`;
+      return { style: MUTED, text: `none yet — ${e.what}` };
     case "filtered":
-      return `${MUTED}none matching — ${e.what}${RESET}`;
+      return { style: MUTED, text: `none matching — ${e.what}` };
     case "unread":
-      return `${MUTED}not read yet — ${e.how}${RESET}`;
+      return { style: MUTED, text: `not read yet — ${e.how}` };
     case "unreadable":
-      return `${WARN}could not read — ${e.why}${RESET}`;
+      return { style: WARN, text: `could not read — ${e.why}` };
   }
+}
+
+/** The one line an empty list shows, styled. */
+export function emptyLine(e: Emptiness): string {
+  const { style, text } = emptyParts(e);
+  return `${style}${text}${RESET}`;
 }

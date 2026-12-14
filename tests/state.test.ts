@@ -15,6 +15,7 @@ import {
 } from "../src/state.js";
 import { routeChangeText, type RouteReport } from "../src/ipc/routereport.js";
 import { maybeWriteModelRouteAlert, type ModelRouteAlertMemory } from "../src/tui/alerts.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const T0 = new Date("2026-08-13T09:00:00.000Z");
@@ -274,6 +275,28 @@ describe("rounds", () => {
     expect(spendIsUnknown({ est_usd: 0, tokens_in: 10, tokens_out: 1 })).toBe(false);
   });
 
+  // Cache reads are measured tokens too: a round whose every recorded token
+  // was a cache read, with no price, spent something nobody priced. It read
+  // as never measured and dropped out of the count beside the sum.
+  // MUTATION: drop tokens_cache_read from spendIsUnknown (or from the SQL in
+  // totalUnknownSpendRounds) — this fails.
+  it("a round with only cache-read tokens and no price is unknown spend, not unmeasured", () => {
+    const cached = store.startRound(7, "initial", [], 45);
+    const unmeasured = store.startRound(8, "initial", [], 45);
+    store.recordRoundUsage(cached, {
+      tokens_in: 0,
+      tokens_out: 0,
+      tokens_cache_read: 40_000,
+      est_usd: null,
+    });
+    const rows = [cached, unmeasured].map(
+      (id) => store.db.prepare("SELECT * FROM rounds WHERE id = ?").get(id) as RoundRow,
+    );
+    expect(rows.map(spendIsUnknown)).toEqual([true, false]);
+    expect(roundUsage(rows).unknown_spend_rounds).toBe(1);
+    expect(store.totalUnknownSpendRounds()).toBe(1);
+  });
+
   it("the snapshot carries each sum's unknown-round count beside it", () => {
     const a = store.startRound(7, "initial", [], 45);
     const b = store.startRound(8, "initial", [], 45);
@@ -362,6 +385,53 @@ describe("additive schema migrations", () => {
       expect(() => new StateStore(path)).toThrow(
         /state\.db migration failed: ALTER TABLE rounds ADD COLUMN merge_base TEXT: .*readonly/,
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A store first made by a build that keyed owed_base_rechecks on (pr,
+  // after_sha) kept that key through every later boot (CREATE TABLE IF NOT
+  // EXISTS changes nothing), so the upsert's ON CONFLICT named a key the
+  // table did not have and every owed base recheck threw.
+  // MUTATION: drop the migrateOwedBaseRecheckKey call from the boot — this fails.
+  it("a store with the older owed-recheck key is rebuilt on the current one, its rows kept", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-state-migration-"));
+    try {
+      const path = join(dir, "state.db");
+      new StateStore(path).close();
+      const raw = new Database(path);
+      raw.exec(`DROP TABLE owed_base_rechecks;
+        CREATE TABLE owed_base_rechecks (
+          pr INTEGER NOT NULL, branch TEXT NOT NULL, before_sha TEXT NOT NULL,
+          after_sha TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT NOT NULL, last_error TEXT, created_at TEXT NOT NULL,
+          PRIMARY KEY (pr, after_sha));
+        INSERT INTO owed_base_rechecks VALUES
+          (7, 'master', 'b0', 'b1', 2, '2026-08-13T10:00:00.000Z', 'GitHub 502', '2026-08-13T09:00:00.000Z');`);
+      raw.close();
+      const s = new StateStore(path);
+      try {
+        expect(s.owedBaseRecheck(7, { branch: "master", before: "b0", after: "b1" })).toMatchObject(
+          {
+            before_sha: "b0",
+            attempts: 2,
+            last_error: "GitHub 502",
+          },
+        );
+        // A second branch that reached the same commit is its own question.
+        expect(
+          s.oweBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }, "502", () => 1),
+        ).toBe(1);
+        expect(
+          s.oweBaseRecheck(7, { branch: "master", before: "b0", after: "b1" }, "502", () => 1),
+        ).toBe(3);
+        expect(
+          s.owedBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }),
+        ).toMatchObject({ before_sha: "r0" });
+      } finally {
+        s.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -605,6 +675,33 @@ describe("status.json", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // MUTATION: drop `last_verdict_at` from the snapshot's PR entries, or take
+  // it from the row's updated_at (src/state.ts buildStatusSnapshot) - a title
+  // edit after the review would date the verdict, and this fails.
+  it("dates each PR's verdict by the round that recorded it, never the row's update", () => {
+    store.upsertPr(prRow(7));
+    const first = store.startRound(7, "initial", [], 45);
+    clock = new Date("2026-08-13T09:10:00.000Z");
+    store.finishRound(first, "COMMENT", 1);
+    // a later round still running has recorded no verdict
+    clock = new Date("2026-08-13T10:00:00.000Z");
+    store.startRound(7, "re-review", [], 45);
+    // the PR's title changes after the review; another PR has no review
+    clock = new Date("2026-08-13T11:00:00.000Z");
+    store.upsertPr(prRow(7, { title: "renamed" }));
+    store.upsertPr(prRow(8));
+    const prs = buildStatusSnapshot(store, true, undefined, now).prs;
+    expect(prs.find((p) => p.number === 7)).toMatchObject({
+      updated_at: "2026-08-13T11:00:00.000Z",
+      last_verdict: "COMMENT",
+      last_verdict_at: "2026-08-13T09:10:00.000Z",
+    });
+    expect(prs.find((p) => p.number === 8)).toMatchObject({
+      last_verdict: null,
+      last_verdict_at: null,
+    });
+  });
+
   it("builds a snapshot from the store", () => {
     store.upsertPr(prRow(7, { state: "reviewing", stale_recheck: 1 }));
     const id = store.startRound(7, "initial", [], 45);
@@ -633,6 +730,8 @@ describe("status.json", () => {
         paused: 0,
         rounds: 1,
         last_verdict: "APPROVE",
+        // when the round that recorded the verdict finished
+        last_verdict_at: expect.any(String),
         approval_withheld: null,
       },
     ]);
@@ -678,6 +777,32 @@ describe("status.json", () => {
     const noHeadline = buildStatusSnapshot(store, false, undefined, now);
     expect("digest_headline" in noHeadline).toBe(false);
     expect(noHeadline.dry_run).toBe(false);
+  });
+
+  it("a cancelled approval retry still shows the approval as owed while the PR waits to be redispatched", () => {
+    store.upsertPr(prRow(7, { state: "queued" }));
+    const first = store.startRound(7, "initial", [], 45);
+    store.finishRound(first, "APPROVE", 2);
+    const retry = store.startRound(7, "re-review", [], 45);
+    store.logEvent("approval_retry_dispatched", 7, {
+      head_sha: "abc1234567",
+      round_id: retry,
+      ci_state: "red",
+      reason: "red-ci",
+    });
+    store.markRoundCancelled(retry, "self-requeue", "deadline_overrun");
+    // MUTATION: return null when no round is running — this fails (an ordinary APPROVE).
+    expect(buildStatusSnapshot(store, false, undefined, now).prs[0]).toMatchObject({
+      last_verdict: "APPROVE",
+      approval_withheld: { head_sha: "abc1234567", ci_state: "red" },
+    });
+    expect(
+      buildStatusSnapshot(store, false, undefined, now).prs[0]?.approval_withheld,
+    ).not.toHaveProperty("retry_round");
+    // A round that came after the cancelled retry decides it afresh.
+    const later = store.startRound(7, "re-review", [], 45);
+    store.finishRound(later, "APPROVE", 1);
+    expect(buildStatusSnapshot(store, false, undefined, now).prs[0]?.approval_withheld).toBeNull();
   });
 
   it("carries correctness-supervisor health separately from the process heartbeat", () => {
@@ -866,6 +991,27 @@ describe("the model route workers report", () => {
       // The same route again says nothing more.
       expect(maybeWriteModelRouteAlert(dir, { ...keyed, at }, true, m, now)).toBeUndefined();
       expect(alerts()).toEqual([name]);
+    });
+
+    // The daemon tells of a change twice: the `model_route_changed` anomaly's
+    // wake in the companion inbox, which names the anomaly, and status.json
+    // `model_route`. Filed under one cause, the second copy folds into the
+    // cooldown. MUTATION: drop `model_route_changed` from BRIDGED_CAUSES
+    // (src/tui/alerts.ts) — red.
+    it("the inbox's copy of a change folds into this one: one desktop notification", () => {
+      const wake = wireWakePath(store, join(dir, "bot"));
+      const alertsDir = join(dir, "alerts");
+      const m = mem();
+      const route = () => buildStatusSnapshot(store, true, undefined, now).model_route;
+      store.recordModelRoute(A, from(1));
+      expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeUndefined();
+      store.recordModelRoute({ ...A, credential_origin: "env-key" }, from(2));
+      expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeDefined();
+      expect(pullInboxAlerts(wake.inbox, alertsDir).map((i) => i.anomaly)).toEqual([
+        { kind: "model_route_changed", pr: null },
+      ]);
+      expect(desktopPopups(alertsDir)).toHaveLength(1);
+      wake.stop();
     });
 
     // MUTATION: remember an unknown block as the last route (set `mem.last`
@@ -2493,6 +2639,47 @@ describe("a transient failure with nothing posted waits on the automatic retry l
     });
     expect(store.dueSessionCommands(clock.toISOString()).map((c) => c.id)).toEqual(["wake-5609"]);
   });
+
+  // A conversation command that failed owes its author an answer, which its
+  // own replay delivers: its incident holds the PR's next round, and queues
+  // none. A round command's failure is review work and still queues.
+  // MUTATION: drop the `owesReview` test from openReviewFailure's queue
+  // publication — the PR moves to a system-queued review and this fails.
+  it.each(["wake", "answer"] as const)(
+    "a failed %s command's incident queues no review",
+    (kind) => {
+      store.upsertPr(prRow(5610, { state: "awaiting_author", head_sha: "conv-head" }));
+      store.createSessionCommand({
+        id: `${kind}-5610`,
+        pr: 5610,
+        session: "pr-5610",
+        kind,
+        round_no: null,
+        payload_sha256: "e".repeat(64),
+        payload_path: `/payload/${kind}-5610.md`,
+        inject_path: `/inject/${kind}-5610.md`,
+        next_check_at: clock.toISOString(),
+      });
+      store.failPendingSessionCommand(`${kind}-5610`, "fixed bound exhausted");
+      store.openReviewFailure({
+        pr: 5610,
+        command_id: `${kind}-5610`,
+        round_id: null,
+        round_no: null,
+        head_sha: "conv-head",
+        stage: "session_command",
+        detail: "replays exhausted",
+        attempts: 2,
+        retry_cap: 2,
+      });
+      expect(store.openReviewFailure(5610)).toMatchObject({ command_id: `${kind}-5610` });
+      expect(store.getPr(5610)).toMatchObject({
+        state: "awaiting_author",
+        trigger_ts: null,
+        trigger_provenance: null,
+      });
+    },
+  );
 });
 
 describe("durable fresh-head successor obligation", () => {
@@ -2548,6 +2735,92 @@ describe("durable fresh-head successor obligation", () => {
     expect(store.settleSuccessor(5408, "old")).toBe(false);
     expect(store.settleSuccessor(5408, "new")).toBe(true);
     expect(store.successorFor(5408)).toBeUndefined();
+  });
+
+  // The obligation is retained after it is promoted, until a verdict covers
+  // its head. A person asking again at that head queues a request of their
+  // own: dispatch runs a human request in full, while a system re-trigger at
+  // an unchanged head is skipped with its triggers consumed — so promotion
+  // must never turn the person's request back into the system's.
+  // MUTATION: stamp `successor.requested_at`/`successor.provenance` over a
+  // queued human request in promoteSuccessor again — this fails.
+  it("never turns a fresh human request at the head back into the system's", () => {
+    store.upsertPr(prRow(5408, { state: "reviewing", head_sha: "old" }));
+    const roundId = store.startRound(5408, "re-review", ["pass-baseline"], 75);
+    store.recordSuccessor({
+      pr: 5408,
+      predecessor_round_id: roundId,
+      head_sha: "new",
+      provenance: "system",
+      reason: "push",
+    });
+    store.markRoundCancelled(roundId, "old head finished", "head_moved");
+    expect(store.promoteSuccessor(5408)).toBe(true);
+    // Its round ended with no verdict; the obligation stands, the PR is tracked.
+    store.upsertPr(prRow(5408, { state: "tracked", head_sha: "new" }));
+    clock = new Date(T0.getTime() + 10 * 60_000);
+    const asked = clock.toISOString();
+    store.upsertPr(
+      prRow(5408, {
+        state: "queued",
+        head_sha: "new",
+        trigger_ts: asked,
+        trigger_provenance: "human",
+      }),
+    );
+
+    store.promoteSuccessor(5408);
+    expect(store.getPr(5408)).toMatchObject({
+      state: "queued",
+      head_sha: "new",
+      trigger_ts: asked,
+      trigger_provenance: "human",
+    });
+    expect(store.successorFor(5408)?.head_sha).toBe("new");
+  });
+
+  // The same rule where a failure publishes the queue: a waiting human
+  // request keeps its identity even when a successor is owed.
+  // MUTATION: restore `!successor &&` in openReviewFailure's keepQueuedHuman —
+  // the failure stamps the successor's system identity over it and this fails.
+  it("a failure's queue publication keeps a waiting human request beside an owed successor", () => {
+    store.upsertPr(prRow(5411, { state: "reviewing", head_sha: "old" }));
+    const roundId = store.startRound(5411, "re-review", ["pass-baseline"], 75);
+    store.recordSuccessor({
+      pr: 5411,
+      predecessor_round_id: roundId,
+      head_sha: "new",
+      provenance: "system",
+      reason: "push",
+    });
+    store.markRoundCancelled(roundId, "old head finished", "head_moved");
+    clock = new Date(T0.getTime() + 10 * 60_000);
+    const asked = clock.toISOString();
+    store.upsertPr(
+      prRow(5411, {
+        state: "queued",
+        head_sha: "new",
+        trigger_ts: asked,
+        trigger_provenance: "human",
+      }),
+    );
+    clock = new Date(T0.getTime() + 20 * 60_000);
+    store.openReviewFailure({
+      pr: 5411,
+      round_id: roundId,
+      round_no: 1,
+      head_sha: "new",
+      stage: "round_deadline",
+      detail: "overdue",
+      attempts: 1,
+      retry_cap: 2,
+    });
+    expect(store.getPr(5411)).toMatchObject({
+      state: "queued",
+      head_sha: "new",
+      trigger_ts: asked,
+      trigger_provenance: "human",
+    });
   });
 
   it("keeps a paused obligation durable and clears one on close", () => {

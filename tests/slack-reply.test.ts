@@ -150,6 +150,24 @@ describe("slack_reply execution", () => {
     expect(threadIsKnown(store, CHANNEL, THREAD)).toBe(true);
   });
 
+  it("a channel-join notification (or any other subtype) does not make its thread known", async () => {
+    // A person's id is on a join, but joining is not speaking to the bot.
+    store.recordSlackEvent({
+      event_id: "EvJoin",
+      channel: CHANNEL,
+      ts: THREAD,
+      thread_ts: null,
+      slack_user: "U0ALICE",
+      tier: "author",
+      disposition: "dropped_subtype",
+    });
+    expect(threadIsKnown(store, CHANNEL, THREAD)).toBe(false);
+    const out = await reply()({ thread: THREAD, text: "welcome!", file: "cmd-1" });
+    expect(out.ok).toBe(false);
+    expect(out.reason).toContain("unknown thread");
+    expect(posts).toHaveLength(0);
+  });
+
   it("rejects a malformed ts and a thread known only in another channel", async () => {
     seenInbound();
     expect((await reply()({ thread: "nope", text: "x", file: "c" })).ok).toBe(false);
@@ -221,6 +239,26 @@ describe("slack_reply execution", () => {
     expect(store.slackPostsBetween("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")).toBe(0);
   });
 
+  it("keeps the reservation of a reply whose delivery is unknown, and says so", async () => {
+    seenInbound();
+    const out = await reply({ ok: false, error: "ECONNRESET", ambiguous: true })({
+      thread: THREAD,
+      text: "x",
+      file: "cmd-1",
+    });
+    expect(out).toMatchObject({ ok: false, delivery: "unknown" });
+    expect(out.reason).toContain("delivery unknown");
+    expect(out.reason).toContain("ECONNRESET");
+    expect(out.reason).not.toContain("slack post failed");
+    // The claim stands, unsettled: Slack may hold the reply, so it still
+    // spends its budget and the same command cannot post it again.
+    expect(store.slackPost("reply:cmd-1")).toMatchObject({ ok: 1, ts: null, error: "ECONNRESET" });
+    expect(store.slackPostsBetween("2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")).toBe(1);
+    const again = await reply()({ thread: THREAD, text: "x", file: "cmd-1" });
+    expect(again.ok).toBe(false);
+    expect(posts).toHaveLength(1);
+  });
+
   it("survives a transport that throws", async () => {
     seenInbound();
     const send = makeSlackReply({
@@ -236,6 +274,9 @@ describe("slack_reply execution", () => {
     const out = await send({ thread: THREAD, text: "x", file: "cmd-1" });
     expect(out.ok).toBe(false);
     expect(out.reason).toContain("socket closed");
+    // A throw may follow a post Slack took: the delivery is unknown, not failed.
+    expect(out.delivery).toBe("unknown");
+    expect(store.slackPost("reply:cmd-1")).toMatchObject({ ok: 1, ts: null });
   });
 
   it("refuses entirely when Slack is disabled", async () => {

@@ -265,6 +265,46 @@ describe("the bin's front door where the SQLite driver cannot load", () => {
     expect(err.join("\n")).toMatch(/usage: qcr model/);
   });
 
+  // The own-account refresh the crontab runs every 20 minutes, and its check:
+  // a secrets dir and gh's token, never the store.
+  // MUTATION: route `github-token` to the app's main again — the main loads
+  // the store, the driver throws, and the hint replaces the refresh.
+  it("qcr github-token sync and check answer", { timeout: HEAVY_TIMEOUT_MS }, async () => {
+    const env = { GH_TOKEN: process.env.GH_TOKEN, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+    delete process.env.GH_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    process.env.PATH = join(dir, "no-gh");
+    const secrets = join(dir, "secrets");
+    try {
+      await runBin(["github-token", "check", "--secrets-dir", secrets]);
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(out.join("\n"))).toMatchObject({
+        ok: false,
+        problem: expect.stringMatching(/ENOENT/),
+      });
+      out.length = 0;
+      // no gh and no variable: said as itself, nothing sent anywhere
+      const gh = join(dir, "no-gh", "gh");
+      await runBin([
+        "github-token",
+        "sync",
+        "--gh",
+        gh,
+        "--login",
+        "dana-op",
+        "--secrets-dir",
+        secrets,
+      ]);
+      expect(process.exitCode).toBe(1);
+      expect(out.join("\n")).toMatch(/^✗ github-token sync: no GitHub sign-in found/);
+    } finally {
+      for (const [k, v] of Object.entries(env))
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    expect(err.join("\n")).not.toMatch(/state database|better-sqlite3/);
+  });
+
   it("qcr login refuses a bad provider by itself", { timeout: HEAVY_TIMEOUT_MS }, async () => {
     await runBin(["login", "x'; rm -rf /"]);
     expect(process.exitCode).toBe(2);

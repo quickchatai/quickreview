@@ -476,6 +476,28 @@ describe("qcr_locate_secrets / qcr_locate_keys_file ≡ src/install.ts", () => {
   });
 });
 
+// The fallback parser used when python3 has no tomllib. A quoted value followed
+// by trailing whitespace (with or without a comment) must lose its closing quote.
+// MUTATION: strip the trailing whitespace after the quotes again in cfg_sed — this fails.
+describe("mint-token cfg_sed fallback", () => {
+  it("drops both quotes of a quoted value with trailing whitespace", () => {
+    const sh = readFileSync(join(repo, "scripts", "mint-token.sh"), "utf8");
+    const fn = /^cfg_sed\(\) \{[\s\S]*?\n\}\n/m.exec(sh)![0];
+    const cfg = join(dir, "fallback.toml");
+    writeFileSync(
+      cfg,
+      '[github]\nauth = "user"   \nother = "x"  # note\nplain = value  \n[next]\nauth = "no"\n',
+    );
+    const get = (key: string): string =>
+      spawnSync("bash", ["-c", `CONFIG="$1"\n${fn}\ncfg_sed github ${key}`, "b", cfg], {
+        encoding: "utf8",
+      }).stdout.trim();
+    expect(get("auth")).toBe("user");
+    expect(get("other")).toBe("x");
+    expect(get("plain")).toBe("value");
+  });
+});
+
 // `[github] auth = "user"`: the git credential helper and the session helpers
 // print the person's token FILE, and never reach for the App or the network.
 describe('mint-token under [github] auth = "user"', () => {

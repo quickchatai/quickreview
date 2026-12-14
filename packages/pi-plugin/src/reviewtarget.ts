@@ -23,3 +23,12 @@ export type ReviewTarget =
    * where it came from: a file name, or "-" (or nothing) for a piped diff.
    * The repo dir is optional and only read; a diff is never posted. */
   | { kind: "diff"; diff: string | (() => Promise<string>); name?: string };
+
+/** A target as a run resolved it: what names it apart from any other target,
+ * for a caller that claimed it before the run read it (`ReviewOptions
+ * .confirmTarget`). A PR is its repository and number; a branch, or the
+ * uncommitted tree on one, its repository and branch; a diff its text. */
+export type ResolvedTargetId =
+  | { kind: "pr"; repo: string; number: number }
+  | { kind: "branch" | "uncommitted"; repo: string; branch: string }
+  | { kind: "diff"; text: string };
