@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 1.8.0
 
 - **A check GitHub never marked finished no longer holds an approval back for
   good.** GitHub can leave the check-run of a finished job reporting
