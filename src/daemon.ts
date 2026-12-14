@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AnomalyWakePolicy } from "./anomalies.js";
+import { APP_SECRET_FILES } from "./secretfiles.js";
 import { CompanionInbox, type InboxWriter } from "./companioninbox.js";
 import { retryWithheldApproval, type CiAdapter, type WithheldRetryDeps } from "./ciretry.js";
 import {
@@ -17,6 +18,7 @@ import {
   DEFAULT_POSTING_RETRY_OFFSETS_MIN,
   DEFAULT_POSTING_RETRY_WINDOW_MIN,
   loadConfig,
+  pollIntervalS,
   sandboxRoot,
   webhooksEnabled,
   type Config,
@@ -40,14 +42,16 @@ import {
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import { REVIEW_SET_ASIDE_STALE_WINDOW_MS, type FeedbackEvent } from "./feedback.js";
 import { enforceLedgerFreshness } from "./ledgercheck.js";
+import { ledgerFilePath } from "./sessionpaths.js";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import type { RepoFactsQuery } from "./lessonselect.js";
-import { sweepExpiredLevers } from "./levers.js";
+import { bootDrainFate, sweepExpiredLevers } from "./levers.js";
 import {
   PingPongLedger,
   ThreadDecisionWatcher,
   buildWakeMessage,
   type AuthorReplyEvent,
+  type ReviewRequestTriggers,
 } from "./pingpong.js";
 import { OutcomeCapture, type AnchorGit } from "./outcomes.js";
 import { reconcileOnce, type ReconcileAdapter } from "./reconcile.js";
@@ -75,7 +79,7 @@ import {
 import { PiAuthWatch, credentialRefusedText } from "@quickchatai/pi-quickreview/src/authwatch.js";
 import { SessionCommandSupervisor } from "./session-command-supervisor.js";
 import { readRoundProgress } from "./requiredpasses.js";
-import { SingleFlight } from "./singleflight.js";
+import { SingleFlight, type FlightPass } from "./singleflight.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import { stubSessionHooks } from "./stubs.js";
 import type { SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
@@ -91,11 +95,13 @@ import {
   type ReviewRequestKind,
 } from "./securityrequest.js";
 import { STATE_REQUEST } from "./staterequest.js";
+import { operatorDir, operatorStateDir } from "./homes.js";
 import {
   PostingOutbox,
   jobPath as postingJobPath,
   outboxProcesses,
   readPostingJob,
+  type DeferredPostingDeps,
   type PostingDeliveryAdapter,
   type PostingJob,
 } from "./posting-outbox.js";
@@ -300,6 +306,16 @@ export interface DaemonDeps {
    * FeedbackEngine's ingest here. Absent (tests, stub daemons) ⇒ signals are
    * interpreted but go nowhere. */
   onFeedback?: (e: FeedbackEvent) => Promise<void> | void;
+  /** Whether a [feedback] signal is owed a reviewer-memory entry: memory
+   * configured on, even in a boot that cannot open it (a failed boot
+   * migration — its rows wait `pending` for a later clean boot's pump).
+   * Default `cfg.openviking.enabled`; false is the operator's off, whose rows
+   * are `skipped`. Handed to the close paths that ledger a signal themselves. */
+  feedbackMemoryOwed?: boolean;
+  /** Why memory is off when it is neither owed nor the operator's off (a
+   * host with no Docker, `hostMemoryOffNote`): the note a skipped row
+   * carries. Handed to the same close paths. */
+  feedbackMemoryOffNote?: string;
   /** Extra periodic work (EOD timer arm, command watcher)
    * started after the core loops; wired by src/wire.ts. */
   onStart?: (daemon: Daemon) => Promise<void> | void;
@@ -309,7 +325,8 @@ export interface DaemonDeps {
 }
 
 // Sub-poll cadences (seconds). The authoritative reconcile interval is
-// config.daemon.poll_interval_s; these are cheap local ticks.
+// config.daemon.poll_interval_s, read through `pollIntervalS` (its floor);
+// these are cheap local ticks.
 const DISPATCH_TICK_S = 15;
 const VERDICT_SWEEP_S = 10;
 const DEADLINE_TICK_S = 60;
@@ -332,6 +349,10 @@ export interface Daemon {
   scanRoundStages(): Promise<void>;
   /** Public deterministic verdict-sweep seam; the periodic tick calls the same watcher. */
   sweepVerdicts(): Promise<unknown>;
+  /** Public deterministic authwatch seam: one scan of the pi session logs for
+   * a refused model credential; the periodic tick calls the same function. A
+   * daemon with no sessions dir watches nothing. */
+  scanPiAuth(): void;
   wakeThreadDecisions(): void;
   retryThreadDecision(commentId: number): { ok: boolean; reason?: string; file?: string };
   readonly store: StateStore;
@@ -354,7 +375,7 @@ export interface Daemon {
  * delivery, webhook.ts). `[github] auth = "user"` is always polling. */
 function readWebhookSecret(cfg: Config): string {
   if (!webhooksEnabled(cfg)) return "";
-  return readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
+  return readFileSync(join(cfg.github.secrets_dir, APP_SECRET_FILES.webhookSecret), "utf8").trim();
 }
 
 /** The real adapter: credential (`[github] auth`) → mutation gate (dry-run
@@ -379,6 +400,9 @@ export interface AuthorReplyDeps {
   inject: (pr: number, message: string) => Promise<void>;
   /** The sandbox root: the wake names the PR's worktree under it. */
   root: string;
+  /** The repository's review triggers, which a hold tells the author to use
+   * (`[github] trigger_label`, `[github] review_team`). */
+  reviewRequest: ReviewRequestTriggers;
   log: (msg: string, extra?: unknown) => void;
   /** The repo-fact lessons for the replied thread's file,
    * rendered — "" unless `[memory] delivery = "on"`. Must not reject (the
@@ -450,6 +474,7 @@ export async function serveAuthorReply(
         {
           head_sha: row?.head_sha,
           worktree: join(deps.root, prWorktreeRel(reply.pr)),
+          review_request: deps.reviewRequest,
         },
         pingpong.discipline(reply.in_reply_to_id),
       ),
@@ -475,7 +500,10 @@ export async function serveAuthorReply(
 export function createDaemon(deps: DaemonDeps = {}): Daemon {
   const cfg = deps.cfg ?? loadConfig();
   const root = deps.root ?? sandboxRoot();
-  const stateDir = join(root, "state");
+  // Where the daemon's state lives, for every reader of it (src/homes.ts
+  // operatorStateDir): `<root>/state` for a checkout and the image, the state
+  // home for a package-manager install (wire.ts places it there first).
+  const stateDir = operatorStateDir(root);
   const log =
     deps.log ??
     ((msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? ""));
@@ -499,11 +527,18 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     kind: ReviewRequestKind = SECURITY_REQUEST,
   ): Promise<void> => {
     if (!gh.createIssueComment) return;
-    await gh.createIssueComment(
+    const result = await gh.createIssueComment(
       pr,
       securityAckBody(by, kind),
       `acknowledge the ${kind.commandName} review requested on #${pr}`,
     );
+    // A failed GitHub read inside the posting guard sent nothing, and the
+    // request records fresh only once: the webhook delivery stays owed (its
+    // retry replays that answer) rather than ending with no acknowledgement.
+    if (result.blocked === "pr-unreadable")
+      throw new Error(
+        `#${pr}: the ${kind.commandName} acknowledgement could not be sent: PR unreadable`,
+      );
   };
 
   // The daemon measures its own event loop and the container's CPU
@@ -529,7 +564,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
     : undefined;
 
-  const verdictDir = join(root, "verdict");
+  // Where the sessions' verdicts land, by the rule that places the state
+  // (src/homes.ts operatorDir).
+  const verdictDir = operatorDir(root, "verdict");
   const verdicts = new VerdictWatcher({
     cfg,
     store,
@@ -586,8 +623,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
                 windowMs:
                   (cfg.daemon.posting_retry_window_min ?? DEFAULT_POSTING_RETRY_WINDOW_MIN) *
                   60_000,
-                deliver: (pr: number, payload: PostingJob["payload"], key: string) =>
-                  deps.postingDelivery!.createDeferredReview!(pr, payload, key),
+                // Every argument goes on as given: `owed` and the window's
+                // end (the gate's deadline for the POST) included.
+                deliver: (...args: Parameters<DeferredPostingDeps["deliver"]>) =>
+                  deps.postingDelivery!.createDeferredReview!(...args),
                 // A new push does not end the debt (the review posts at its
                 // original commit_id); a cancelled round — an operator's `u`
                 // — does.
@@ -731,7 +770,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       await enforceLedgerFreshness(
         {
           store,
-          ledgerPathFor: (n) => join(root, "state", "ledgers", `pr-${n}.md`),
+          ledgerPathFor: (n) => ledgerFilePath(root, `pr-${n}`),
           inject: (n, message) => hooks.inject(n, message),
           log,
         },
@@ -747,7 +786,8 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
 
   const timers: NodeJS.Timeout[] = [];
   let server: ReturnType<typeof createWebhookServer> | null = null;
-  let stopping = false;
+  /** The one shutdown, once begun: every later `stop()` waits for it. */
+  let stopped: Promise<void> | null = null;
 
   const onInterpretation = async (i: Interpretation, ctx?: { guid: string }): Promise<void> => {
     const ingressGuard = async (what: string, fn: () => Promise<unknown>): Promise<void> => {
@@ -761,7 +801,15 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
     };
     const requireRecheckHandoff = (req: RecheckRequest, outcome: RecheckOutcome): void => {
-      if (!ctx?.guid || outcome.action !== "noop" || outcome.reason !== "delivery-failed") return;
+      if (!ctx?.guid || outcome.action !== "noop") return;
+      // A CI result for a head the row has not observed yet is kept by this
+      // delivery alone: left in the inbox, it is asked again on the backoff,
+      // by when the poll has caught the row up.
+      if (outcome.reason === "head-unobserved")
+        throw new Error(
+          `recheck #${req.pr}: the PR's row has not observed head ${(req.head_sha ?? "").slice(0, 7)} yet — the CI result is kept for the retry`,
+        );
+      if (outcome.reason !== "delivery-failed") return;
       const head = req.head_sha ?? store.getPr(req.pr)?.head_sha ?? "";
       if (!store.recheckDelivery(req.pr, recheckFingerprint(req, head))) {
         throw new Error(`recheck #${req.pr} failed before durable question handoff`);
@@ -775,8 +823,18 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         cfg,
         store,
         deliveryGuid: ctx?.guid,
-        onPrTouched: async () => {
-          await pump();
+        ...(deps.feedbackMemoryOwed !== undefined
+          ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
+          : {}),
+        // The row is queued durably; the pump is a kick, not part of the
+        // delivery. Awaited here, one slow dispatch would hold every later
+        // delivery of the inbox behind it, a close among them, which dispatch's
+        // own closed-PR checks read from the store.
+        onPrTouched: () => {
+          void pump();
         },
         onAuthorPrComment: async (comment) => {
           await prConversation.accept(comment);
@@ -789,6 +847,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
               inject: (pr, message) => hooks.inject(pr, message),
               root,
               log,
+              reviewRequest: {
+                label: cfg.github.trigger_label,
+                team: cfg.github.review_team,
+              },
               ...(deps.lessons?.repoFacts ? { repoFacts: repoFactsFor } : {}),
             },
             reply,
@@ -915,11 +977,11 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
   // can never stop every later pass (and with them the backstop and the
   // undelivered-recheck sweep).
   const reconcileFlight = new SingleFlight({
-    overdueMs: () => RECONCILE_OVERDUE_INTERVALS * cfg.daemon.poll_interval_s * 1000,
+    overdueMs: () => RECONCILE_OVERDUE_INTERVALS * pollIntervalS(cfg.daemon) * 1000,
     onOverdue: (ageMs) => {
       const detail =
         `a reconcile pass has run ${Math.round(ageMs / 1000)} s ` +
-        `(over ${RECONCILE_OVERDUE_INTERVALS} poll intervals of ${cfg.daemon.poll_interval_s} s) ` +
+        `(over ${RECONCILE_OVERDUE_INTERVALS} poll intervals of ${pollIntervalS(cfg.daemon)} s) ` +
         `without settling — no longer waited for; the next pass starts beside it`;
       log(`reconcile: ${detail}`);
       store.logAnomaly("reconcile_pass_overdue", null, null, detail);
@@ -943,8 +1005,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     void reconcile();
   };
   /** The guarded part of a pass; true when it completed (the follow-ups run
-   * only then). */
-  const reconcilePass = async (): Promise<boolean> => {
+   * only then). A pass abandoned as overdue that settles later keeps none of
+   * its observations (the poll record, the open-PR list): a newer pass may
+   * already have kept its own, and an older one never overwrites them. */
+  const reconcilePass = async (pass: FlightPass): Promise<boolean> => {
     const bootFirstPass = !firstReconcileSeen;
     firstReconcileSeen = true;
     let completed = false;
@@ -953,6 +1017,12 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       const report = await reconcileOnce({
         cfg,
         store,
+        ...(deps.feedbackMemoryOwed !== undefined
+          ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
+          : {}),
         adapter: gh,
         hooks,
         log,
@@ -966,12 +1036,6 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         },
         // The polling route of `@<bot> security`: the same acknowledgement.
         ackSecurityRequest: (pr, by, kind) => ackSecurityRequest(pr, by, kind),
-        // Feedback backstop: merged-over-block for closes the webhook missed.
-        onMergedOverBlock: async (pr) => {
-          await guard(`feedback #${pr}`, async () =>
-            deps.onFeedback?.({ kind: "merged_over_block", pr }),
-          );
-        },
         outcomes,
         // The boot's first pass lifts a deploy drain; the undelivered-recheck
         // sweep reads session transcripts and is not needed for that, so it
@@ -981,13 +1045,15 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         thrown = err;
         throw err;
       });
-      lastPoll = {
-        at: report.ran_at,
-        ok: report.errors.length === 0,
-        ...(report.errors[0] !== undefined ? { error: report.errors[0] } : {}),
-      };
-      // The board's "review a PR" list: kept from the last pass that listed.
-      if (report.open_list) openPrs = { listed_at: report.ran_at, prs: report.open_list };
+      if (pass.current()) {
+        lastPoll = {
+          at: report.ran_at,
+          ok: report.errors.length === 0,
+          ...(report.errors[0] !== undefined ? { error: report.errors[0] } : {}),
+        };
+        // The board's "review a PR" list: kept from the last pass that listed.
+        if (report.open_list) openPrs = { listed_at: report.ran_at, prs: report.open_list };
+      }
       log(
         `reconcile: open=${report.open_prs} triggered=${report.triggered.length} ` +
           `closed=${report.closed.length} captured=${report.captured_comments} ` +
@@ -996,7 +1062,8 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       if (report.errors.length === 0 && firstHealthyReconcileAt === null)
         firstHealthyReconcileAt = deps.now ? deps.now() : new Date();
       const standing = store.drainState();
-      if (bootFirstPass && standing.draining && standing.hold) {
+      const fate = bootDrainFate(standing);
+      if (bootFirstPass && standing.draining && fate === "kept_hold") {
         // The operator's hold: the boot keeps it, and says so — a healthy
         // first pass is exactly where a plain drain would have lifted.
         if (report.errors.length === 0) {
@@ -1011,14 +1078,14 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
             "drain hold stands — first reconcile pass had errors; only an explicit drain off lifts it",
           );
         }
-      } else if (bootFirstPass && standing.draining && standing.reason !== null) {
+      } else if (bootFirstPass && standing.draining && fate === "kept_for_reason") {
         // A drain a system set for a reason (the worker crash-loop breaker,
         // `worker_failures`) is not a deploy window: a restart does not clear what
         // made it. It lapses at its own expiry, or an explicit `drain off` lifts it.
         log(
           `drain stands — held for ${standing.reason}; ${standing.expires_at ? `it lifts itself at ${standing.expires_at}, or` : "only"} an explicit drain off lifts it`,
         );
-      } else if (bootFirstPass && report.errors.length === 0 && standing.draining) {
+      } else if (bootFirstPass && report.errors.length === 0 && fate === "lifted") {
         // The operator's lift: this is the deploy flow's drain completing, so
         // it clears whatever hold stands — a session's included.
         const { dropped } = store.liftDrain("operator");
@@ -1030,7 +1097,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
       completed = true;
     });
-    if (thrown !== undefined)
+    if (thrown !== undefined && pass.current())
       lastPoll = {
         at: (deps.now ? deps.now() : new Date()).toISOString(),
         ok: false,
@@ -1199,6 +1266,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         loginRefresh,
         permits,
         deps.runtimeOf && runtimeReader(deps.runtimeOf),
+        cfg.ops.timezone,
       );
       if (postingOutbox)
         for (const pr of snapshot.prs) {
@@ -1219,11 +1287,12 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
             };
         }
       if (openPrs) snapshot.open_prs = openPrs;
+      snapshot.repo = cfg.github.repo;
       snapshot.poll = {
         last_at: lastPoll?.at ?? null,
         ok: lastPoll?.ok ?? null,
         ...(lastPoll?.error !== undefined ? { error: lastPoll.error } : {}),
-        interval_s: cfg.daemon.poll_interval_s,
+        interval_s: pollIntervalS(cfg.daemon),
       };
       if (deps.runHost) snapshot.run_host = deps.runHost;
       writeStatusJson(stateDir, snapshot);
@@ -1249,6 +1318,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     retryDueReviewFailures,
     scanRoundStages: () => roundStages.scan(),
     sweepVerdicts: () => verdicts.sweep(),
+    scanPiAuth: authWatchTick,
     wakeThreadDecisions: () => threadDecisions.requestSweep(),
     retryThreadDecision: (commentId) => threadDecisions.retryFailed(commentId),
 
@@ -1338,7 +1408,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       // left waiting there would install no later reconcile, no recovery scan
       // and no status heartbeat. A tick that finds the boot pass still
       // running is skipped like any other overlap.
-      every(cfg.daemon.poll_interval_s, reconcileTick);
+      every(pollIntervalS(cfg.daemon), reconcileTick);
       every(DISPATCH_TICK_S, () => void pump());
       every(
         VERDICT_SWEEP_S,
@@ -1401,23 +1471,27 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       await reconcile();
     },
 
-    async stop(reason?: string): Promise<void> {
-      if (stopping) return;
-      stopping = true;
-      log("stopping");
-      if (deps.onStop) await guard("onStop", async () => deps.onStop!(reason));
-      for (const t of timers) clearInterval(t);
-      timers.length = 0;
-      load.stop();
-      wakePolicy.stop();
-      verdicts.stop();
-      threadDecisions.stop();
-      rechecks.stop();
-      if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
-      server = null;
-      writeStatus();
-      store.logEvent("daemon_stop", null, {});
-      if (!deps.store) store.close();
+    // One shutdown runs, whoever asks: a second request (the other signal, a
+    // failed boot's stop) joins the one in progress and resolves only when its
+    // cleanup has finished, because its caller exits the process next.
+    stop(reason?: string): Promise<void> {
+      stopped ??= (async () => {
+        log("stopping");
+        if (deps.onStop) await guard("onStop", async () => deps.onStop!(reason));
+        for (const t of timers) clearInterval(t);
+        timers.length = 0;
+        load.stop();
+        wakePolicy.stop();
+        verdicts.stop();
+        threadDecisions.stop();
+        rechecks.stop();
+        if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = null;
+        writeStatus();
+        store.logEvent("daemon_stop", null, {});
+        if (!deps.store) store.close();
+      })();
+      return stopped;
     },
   };
 }

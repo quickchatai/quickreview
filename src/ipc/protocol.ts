@@ -18,6 +18,25 @@ export const IPC_VERSION = `${IPC_PROTOCOL_MAJOR}.${IPC_PROTOCOL_MINOR}`;
  * (src/ghread.ts) and the read shim requests it. */
 export const GH_READ_OP = "github.read";
 
+/** What the post shim (postshim.ts) prints last, alone on its line after its
+ * script's name (`post-review: posted by the daemon`), on an exit 0 for a post
+ * the daemon sent to GitHub in answer to this call. The worker counts a post
+ * from it alone (src/botworker.ts), never from a command that only names a
+ * post script, as `cat` would. */
+export const POST_LANDED = "posted by the daemon";
+
+/** What the post shim prints last instead, the same way
+ * (`post-review: handed to the daemon`), on an exit 0 for a post the daemon
+ * has but this call did not land: found already confirmed, taken over
+ * (deferred), or in flight. The session reads it as "do not post again"; the
+ * worker counts no post from it, since nothing reached GitHub on this call. */
+export const POST_HANDED_OVER = "handed to the daemon";
+
+/** What the post shim prints last instead, the same way, on an exit 0 for a
+ * post the daemon only recorded in dry-run: nothing reached GitHub, so the
+ * worker counts no post from it. */
+export const POST_DRY_RUN = "recorded by the daemon in dry-run, not posted";
+
 /** The longest line, in bytes without the newline. A result file travels by
  * PATH, never inline, so nothing legitimate comes near this. */
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -164,7 +183,7 @@ export function parseVersion(v: unknown): { major: number; minor: number } | nul
   return m ? { major: Number(m[1]), minor: Number(m[2]) } : null;
 }
 
-function isRecord(x: unknown): x is Record<string, unknown> {
+export function isRecord(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
@@ -175,7 +194,8 @@ function str(o: Record<string, unknown>, key: string, max = 256): string {
   return x;
 }
 
-function nat(o: Record<string, unknown>, key: string): number {
+/** A non-negative safe integer field; shared with worker-spec validation. */
+export function nat(o: Record<string, unknown>, key: string): number {
   const x = o[key];
   if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 0)
     throw new IpcError("bad_request", `\`${key}\` must be a non-negative integer`);
@@ -185,17 +205,23 @@ function nat(o: Record<string, unknown>, key: string): number {
 function wireError(x: unknown): WireError {
   if (!isRecord(x)) throw new IpcError("bad_request", "`error` must be an object");
   const code = x.code;
-  if (!IPC_ERROR_CODES.includes(code as IpcErrorCode))
-    throw new IpcError("bad_request", "`error.code` is not a known code");
-  return { code: code as IpcErrorCode, message: typeof x.message === "string" ? x.message : "" };
+  const message = typeof x.message === "string" ? x.message : "";
+  if (IPC_ERROR_CODES.includes(code as IpcErrorCode))
+    return { code: code as IpcErrorCode, message };
+  // A code a newer peer added is still a refusal: read as `internal`, its own
+  // name kept in the message, so a caller never mistakes it for no answer.
+  if (typeof code === "string" && /^[a-z_]{1,64}$/.test(code))
+    return { code: "internal", message: message === "" ? code : `${code}: ${message}` };
+  throw new IpcError("bad_request", "`error.code` is not a known code");
 }
 
 /**
  * One line to one message. The version is judged FIRST, before any other field
  * is read, so a future major whose shapes differ is refused as such rather than
- * as a malformed request.
+ * as a malformed request. Null is a newer minor's event of a kind this build
+ * does not know: the reader ignores it, as the version rule promises.
  */
-export function decodeMessage(line: string): IpcMessage {
+export function decodeMessage(line: string): IpcMessage | null {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
@@ -254,8 +280,10 @@ export function decodeMessage(line: string): IpcMessage {
     }
     case "event": {
       const kind = raw.kind;
-      if (!IPC_EVENT_KINDS.includes(kind as IpcEventKind))
+      if (!IPC_EVENT_KINDS.includes(kind as IpcEventKind)) {
+        if (ver.minor > IPC_PROTOCOL_MINOR && typeof kind === "string" && kind !== "") return null;
         throw new IpcError("bad_request", "`kind` is not a known event kind");
+      }
       return {
         v,
         type: "event",

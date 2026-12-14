@@ -110,6 +110,15 @@ qcr_ghcr_expiry_file() {
   printf '%s\n' "$home/ghcr-token-expiry"
 }
 
+# The registry-expiry reading both deploy.sh (verify/release) and cutover.sh
+# (preconditions) apply, so the two cannot drift apart. The epoch of an ISO UTC
+# timestamp (GNU date, then BSD date), empty when it is not a date; and the
+# renewal-warning window, in whole days: at or inside it, warn.
+QCR_GHCR_WARN_DAYS=14
+qcr_ghcr_expiry_epoch() { # qcr_ghcr_expiry_epoch <iso>
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null || true
+}
+
 qcr_locate_config() { # qcr_locate_config [checkout-root]
   local override="${QCR_CONFIG:-}" home
   override="${override#"${override%%[![:space:]]*}"}"
@@ -325,4 +334,14 @@ qcr_config_fingerprint() { # qcr_config_fingerprint <config-file>
     fi | _qcr_sha256
   )" || return 1
   printf 'config=%s profiles=%s\n' "$cfg_h" "$prof_h"
+}
+
+# qcr_first_inventory_host <inventory-file> — the first host of an ansible
+# inventory (comments and [group] headers skipped); prints nothing when the
+# file is missing or empty. The one rule deploy, cutover and the ghcr login share.
+qcr_first_inventory_host() {
+  [[ -f "$1" ]] || return 0
+  awk '/^[[:space:]]*[#;]/ { next }
+       /^[[:space:]]*\[/   { next }
+       NF { print $1; exit }' "$1"
 }

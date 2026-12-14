@@ -46,7 +46,8 @@ export function parseLegacyMemory(md: string): MemoryEntry[] {
     block = [];
     if (!header || text.length === 0) return;
     // `tags` stays a full-text scan: it feeds the import classifier, where
-    // over-inclusion is merely noisy.
+    // over-inclusion is merely noisy. The classifier reads the tags that
+    // decide a thread (`#bug`, the closing tags) off the header itself.
     const tags = tagsOf(text);
     const links = linksOf(text);
     entries.push({
@@ -88,17 +89,21 @@ export function parseLegacyMemory(md: string): MemoryEntry[] {
   return entries;
 }
 
-/** The import's source: one archived markdown file, read on demand. An
- * unreadable file is an empty source, never a throw — the import has no abort
- * path, and "the file is already gone" is a legitimate outcome. */
+/** The import's source: one archived markdown file, read on demand. A file
+ * that is not there is an empty source — "the file is already gone" is a
+ * legitimate outcome. Any other read failure rejects, naming the file, so the
+ * import stops before writing instead of reporting zero entries. */
 export function legacyMemoryFileSource(path: string = legacyMemoryPath()): MemorySource {
   return {
     async read(): Promise<MemoryEntry[]> {
+      let md: string;
       try {
-        return parseLegacyMemory(await readFile(path, "utf8"));
-      } catch {
-        return [];
+        md = await readFile(path, "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw new Error(`memory import: could not read ${path}: ${String(err)}`, { cause: err });
       }
+      return parseLegacyMemory(md);
     },
   };
 }

@@ -102,6 +102,12 @@ function sample(paths: readonly string[]): string {
   return paths.length > SAMPLE ? `${head}, … (+${paths.length - SAMPLE} more)` : head;
 }
 
+/** The save-only problem `checkCut` reports for files no unit claims: how
+ * many, and a sample of them. */
+export function unassignedProblem(paths: readonly string[]): string {
+  return `${paths.length} file(s) belong to no unit: ${sample(paths)} — add them to a unit, add a catch-all unit with root "", or ignore them`;
+}
+
 /**
  * Structural refusals (bad names, duplicate names or roots, a root that could
  * leave the repo or matches no file, an ignored repo root) and the two
@@ -150,11 +156,7 @@ export function checkCut(cut: UnitCut, files: readonly string[]): CutProblems {
         );
       }
     }
-    if (a.unassigned.length > 0) {
-      blocking.push(
-        `${a.unassigned.length} file(s) belong to no unit: ${sample(a.unassigned)} — add them to a unit, add a catch-all unit with root "", or ignore them`,
-      );
-    }
+    if (a.unassigned.length > 0) blocking.push(unassignedProblem(a.unassigned));
   }
   return { errors, blocking_save: blocking };
 }

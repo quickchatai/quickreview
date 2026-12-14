@@ -6,36 +6,45 @@
 //
 // Lifecycle contract:
 //   `qcr tui` start → adopt a running container, else `docker start`, else
-//   `docker run` it. Quit → `docker stop` (conversation, pihome auth and
-//   the pi home survive on volumes; next start is a fast resume). TUI crash →
-//   the container keeps running and the next start adopts it. A second
-//   concurrent TUI attaches to the same container, never spawns a twin:
-//   ensureUp() and spawnPi() are both idempotent. A container goes away only
-//   on the explicit `qcr companion down`, or when ensureUp() recreates one
-//   whose mounts or DNS drifted from runArgv() or that can no longer start —
-//   the conversation and the pi home survive both on their volumes.
+//   `docker run` it. Quit → `docker stop` once no other TUI holds a client
+//   lease on it (conversation, pihome auth and the pi home survive on
+//   volumes; next start is a resume). TUI crash → the container keeps
+//   running and the next start adopts it. A second concurrent TUI attaches
+//   to the same container, never spawns a twin: ensureUp() and spawnPi() are
+//   both idempotent, and the first one to quit leaves it to the other. A
+//   container goes away only on the explicit `qcr companion down`, or when
+//   ensureUp() recreates one whose mounts, DNS or memory env drifted from
+//   runArgv() or that can no longer start — the conversation and the pi home
+//   survive both on their volumes.
 import { spawn } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   companionConfigMirrorDir,
   CONFIG_FILE,
   companionGithubDir,
   configHome,
+  DAEMON_PIHOME_DIR,
+  DAEMON_RUNTIME_DIRS,
+  DAEMON_STATE_DIR,
   KEYS_FILE,
   homeProfileDirs,
   legacySecretsDir,
   locateConfig,
   locateKeysFile,
+  operatorStateHome,
   PORTRAIT_DIR,
   PROFILES_DIR,
   stateHome,
@@ -45,7 +54,10 @@ import { COMPANION_IMAGE, isPinned, piModelFlags, type CompanionConfig } from ".
 import { writeAtomic } from "../channelfs.js";
 import { appStamp } from "../appstamp.js";
 import { TOKEN_FILE } from "./ghread.js";
-import { MEMORY_PORT } from "./memoryurl.js";
+import { MEMORY_KEYS_DOC } from "../memory/health.js";
+import { MEMORY_PORT, memoryForwardPort } from "./memoryurl.js";
+import { MEMORY_BRIDGE } from "../plain/memory-bridge-defaults.mjs";
+import { rubricDir } from "./proposals.js";
 
 export interface DockerResult {
   ok: boolean;
@@ -95,6 +107,17 @@ export interface CompanionFs {
   read(path: string): string | undefined;
   /** Unix mode bits of a file, or undefined. */
   mode(path: string): number | undefined;
+  /** A directory's entry names, or undefined when it cannot be listed.
+   * Optional: a seam without it lists nothing. */
+  list?(dir: string): string[] | undefined;
+  /** Is `path` a directory itself, never through a link? Optional: a seam
+   * without it has none, and covers none of the daemon's dirs (`daemonCovers`). */
+  isDir?(path: string): boolean;
+  /** Write a small file, its directory made first; total. Optional, with
+   * `remove`: the client leases (`joinClients`) — a seam without them holds
+   * none, and a quit then stops the companion as it always did. */
+  write?(path: string, text: string): void;
+  remove?(path: string): void;
 }
 
 export const realCompanionFs: CompanionFs = {
@@ -113,7 +136,56 @@ export const realCompanionFs: CompanionFs = {
       return undefined;
     }
   },
+  list: (dir) => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return undefined;
+    }
+  },
+  isDir: (p) => {
+    try {
+      return lstatSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  },
+  write: (p, text) => {
+    try {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, text);
+    } catch {
+      /* no lease: a quit then stops the companion, as before leases */
+    }
+  },
+  remove: (p) => {
+    try {
+      rmSync(p, { force: true });
+    } catch {
+      /* a lease left behind names a dead process and is swept */
+    }
+  },
 };
+
+/** Is `pid` a running process? EPERM is one we may not signal, still alive. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** One mount of the companion container: a host path or a named volume at
+ * `dest`, or, with `tmpfs`, an empty tmpfs there (`source` "", as docker
+ * reports it back). */
+export interface CompanionMount {
+  dest: string;
+  source: string;
+  mode?: "ro" | "rw";
+  tmpfs?: true;
+}
 
 /** In-container paths. Fixed by the image (docker/Dockerfile, run in its
  * `companion` mode), so they are constants rather than knobs — the host side
@@ -244,7 +316,7 @@ export interface SshSources {
 }
 
 /** An absolute single-line path, else undefined. */
-function hostPath(v: string | undefined): string | undefined {
+export function hostPath(v: string | undefined): string | undefined {
   const t = (v ?? "").trim();
   return t !== "" && isAbsolute(t) && !/[\n\r]/.test(t) ? t : undefined;
 }
@@ -271,9 +343,9 @@ const VENDOR_EXTENSION = "extensions/vendor/openviking-pi/index.ts";
  */
 export const MEMORY = {
   /** User-defined docker bridge shared by the forward and the companion. */
-  network: "qcr-memory",
-  subnet: "198.51.100.0/24",
-  gateway: "198.51.100.1",
+  network: MEMORY_BRIDGE.network,
+  subnet: MEMORY_BRIDGE.subnet,
+  gateway: MEMORY_BRIDGE.gateway,
   /** Same port the server listens on in the VM container ([openviking] port). */
   port: MEMORY_PORT,
   /** The OpenViking user whose memory the companion owns — becomes the
@@ -299,7 +371,9 @@ export const MEMORY = {
  * an SDK session of the companion's own pi process, over its own login and
  * reusing pi's HTTP dispatcher, and read their agents from the agents dir
  * under pi's agent dir, which the entrypoint links at the companion agent set
- * (explore/evidence/study, docker/companion/agents in the image). A lens
+ * (explore/evidence/study, docker/companion/agents in the image); the native
+ * companion, whose agent dir is the user's own, names the set with
+ * `QCR_LENS_AGENTS_DIR` instead (src/tui/nativecompanion.ts). A lens
  * session is never given a lens tool (leaves, rule 9), and there is no cwd or
  * scope knob to pin: the tool takes `{agent, task}` and nothing else. */
 export const LENS = {
@@ -444,11 +518,22 @@ export function parseGateway(stdout: string): string {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(line.trim()) ? line.trim() : "";
 }
 
+/** The dir the daemon keeps its sessions' wake drop-boxes in under its root
+ * (src/sessions.ts `injectDir`, placed by src/homes.ts `operatorDir`), which the
+ * companion's own inject dir sits in: under the workspace, `<repo_dir>/inject/`. */
+export const INJECT_DIR = "inject";
+
 /** Host side of the companion's inject dir (`/workspace/inject/<session>`):
  * the rollover's day-open and `qcr setup`'s request land here. */
 export function companionInjectDir(cfg: Pick<CompanionConfig, "repo_dir" | "session">): string {
-  return `${cfg.repo_dir}/inject/${cfg.session}`;
+  return `${cfg.repo_dir}/${INJECT_DIR}/${cfg.session}`;
 }
+
+/** The rollover's day-open message lands in the inject dir as
+ * `<date>-day-open.md` (src/tui/rollover.ts `dayOpenFileName`). While one is
+ * waiting there, the day has rolled and its fresh conversation is not born
+ * yet (the inject bridge moves a delivered file into `.done/`). */
+export const DAY_OPEN_SUFFIX = "-day-open.md";
 
 /** Set on the companion's pi: code that runs there (the setup belt, a
  * `qcr scan` the companion runs) knows it is inside the companion container. */
@@ -467,13 +552,39 @@ export function isReleaseImage(image: string): boolean {
  * (docker/entrypoint.sh): provision pi, start the tmux server, stay alive. */
 export const COMPANION_MODE = "companion";
 
-/** Why the companion image cannot be built from `ctx`, or null: the build
- * compiles the app itself, so all it needs is the release Dockerfile. */
-export function imageBuildProblem(ctx: string, exists: (p: string) => boolean): string | null {
+/** The release image's own ignore file (docker/Dockerfile), relative to the
+ * app root: the one list of what its build context admits. */
+const RELEASE_IGNORE = "docker/Dockerfile.dockerignore";
+
+/**
+ * Why the companion image cannot be built from `ctx`, or null. The build
+ * compiles the app itself, so what it needs is a qcr CHECKOUT: the release
+ * Dockerfile, its ignore file, and every path that file admits
+ * (`releaseContextPaths`) — each one is a COPY source, so a missing one fails
+ * `docker build` after a rebuild has already removed the working container.
+ * The published npm package is the case this catches: it ships docker/ but
+ * not the lockfile, the root tsconfig.json or packages/.
+ */
+export function imageBuildProblem(
+  ctx: string,
+  fs: Pick<CompanionFs, "exists" | "read">,
+): string | null {
   const dockerfile = join(ctx, "docker", "Dockerfile");
-  return exists(dockerfile)
-    ? null
-    : `the companion image is built from the release Dockerfile, and ${dockerfile} is not there — is ${ctx} a qcr checkout?`;
+  if (!fs.exists(dockerfile))
+    return `the companion image is built from the release Dockerfile, and ${dockerfile} is not there — is ${ctx} a qcr checkout?`;
+  const ignore = fs.read(join(ctx, RELEASE_IGNORE));
+  if (ignore === undefined)
+    return `the companion image's build context is read from ${join(ctx, RELEASE_IGNORE)}, and it is not there — is ${ctx} a qcr checkout?`;
+  const missing = releaseContextPaths(ignore).filter((rel) => !fs.exists(join(ctx, rel)));
+  if (missing.length === 0) return null;
+  const named =
+    missing.length > 4
+      ? `${missing.slice(0, 4).join(", ")} and ${missing.length - 4} more`
+      : missing.join(", ");
+  return (
+    `the companion image is built from a qcr checkout, and ${ctx} lacks ${named} — an installed package cannot build it; ` +
+    `set [companion] build_context to a checkout, or [companion] image to a release image`
+  );
 }
 
 /** `docker build` of the companion image: the release image
@@ -510,17 +621,90 @@ export function releaseContextPaths(ignoreText: string): string[] {
   return ["docker/Dockerfile", "docker/Dockerfile.dockerignore", ...admitted];
 }
 
-/** Copy the release image's context out of `ctx` into a fresh temp dir
- * (node_modules, .git and tsbuildinfo files left out); the caller removes it. */
+/** One rule of a .dockerignore: its pattern over a slash path, and whether
+ * it is an exception (`!`). */
+export interface IgnoreRule {
+  re: RegExp;
+  exception: boolean;
+}
+
+/** A pattern as docker reads it: `*` and `?` within one path segment,
+ * `**` across any number of them, `[…]` a character class. */
+function ignorePatternRegex(pattern: string): RegExp {
+  let re = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === "*") {
+      if (pattern[i + 1] === "*") {
+        i++;
+        if (pattern[i + 1] === "/") {
+          i++;
+          re += "(?:.*/)?";
+        } else re += ".*";
+      } else re += "[^/]*";
+    } else if (c === "?") re += "[^/]";
+    else if (c === "[" && pattern.indexOf("]", i + 1) > i + 1) {
+      const end = pattern.indexOf("]", i + 1);
+      re += pattern.slice(i, end + 1).replace(/^\[!/, "[^");
+      i = end;
+    } else re += c.replace(/[.+^${}()|[\]\\/]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** A .dockerignore's rules in order — comments and blanks skipped, a leading
+ * or trailing `/` dropped, as docker cleans them. */
+export function dockerignoreRules(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = [];
+  for (const raw of text.split("\n")) {
+    let line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const exception = line.startsWith("!");
+    if (exception) line = line.slice(1).trim();
+    line = line.replace(/^\/+/, "").replace(/\/+$/, "");
+    if (line !== "") rules.push({ re: ignorePatternRegex(line), exception });
+  }
+  return rules;
+}
+
+/** Does the ignore file leave `rel` (a slash path under the context root)
+ * out? Docker's own order: the last rule that matches the path or one of
+ * its parent directories decides, an exception only once excluded and an
+ * exclusion only until. */
+export function contextExcluded(rel: string, rules: readonly IgnoreRule[]): boolean {
+  const parts = rel.split("/");
+  let excluded = false;
+  for (const rule of rules) {
+    if (rule.exception !== excluded) continue;
+    let match = rule.re.test(rel);
+    for (let i = 1; !match && i < parts.length; i++)
+      match = rule.re.test(parts.slice(0, i).join("/"));
+    if (match) excluded = !rule.exception;
+  }
+  return excluded;
+}
+
+/** Copy the release image's context out of `ctx` into a fresh temp dir; the
+ * caller removes it. The legacy builder reads no per-Dockerfile ignore file,
+ * so the copy applies that file whole — its `!` admissions and the exclusions
+ * below them (every CLAUDE.md, each package's dist and assets, node_modules,
+ * .git) — and either builder sees the same context. */
 export function assembleReleaseContext(ctx: string): string {
   const out = mkdtempSync(join(tmpdir(), "qcr-companion-ctx-"));
-  const ignore = readFileSync(join(ctx, "docker", "Dockerfile.dockerignore"), "utf8");
-  for (const rel of releaseContextPaths(ignore)) {
+  const ignore = readFileSync(join(ctx, RELEASE_IGNORE), "utf8");
+  const rules = dockerignoreRules(ignore);
+  const paths = releaseContextPaths(ignore);
+  // The Dockerfile and its ignore file ride outside the context's rules.
+  const always = new Set(paths.slice(0, 2));
+  for (const rel of paths) {
     const from = join(ctx, rel);
     if (!existsSync(from)) continue;
     cpSync(from, join(out, rel), {
       recursive: true,
-      filter: (src) => !/(^|\/)(node_modules|\.git)(\/|$)|\.tsbuildinfo$/.test(src),
+      filter: (src) => {
+        const r = relative(ctx, src).split(sep).join("/");
+        return always.has(r) || !contextExcluded(r, rules);
+      },
     });
   }
   return out;
@@ -536,13 +720,10 @@ export function hostUser(): string {
 }
 
 export class CompanionLifecycle {
-  /** Resolved by ensureUp() before any `docker run`; the constants are the
-   * safe standing answer so runArgv() stays pure and callable in tests. */
-  private wiring: MemoryWiring = {
-    network: MEMORY.network,
-    endpoint: memoryEndpoint(MEMORY.gateway),
-    notes: [],
-  };
+  /** Resolved by ensureUp() before any `docker run`; until then the
+   * constants (and the env's forward port) are the safe standing answer, set
+   * in the constructor, so runArgv() stays pure and callable in tests. */
+  private wiring: MemoryWiring;
 
   constructor(
     readonly cfg: CompanionConfig,
@@ -564,11 +745,22 @@ export class CompanionLifecycle {
     /** Builds the image's context from the app root (`assembleReleaseContext`);
      * injectable so the build argv is assertable without copying a tree. */
     private readonly assembleContext: (ctx: string) => string = assembleReleaseContext,
-  ) {}
+  ) {
+    this.wiring = {
+      network: MEMORY.network,
+      endpoint: memoryEndpoint(MEMORY.gateway, memoryForwardPort(env)),
+      notes: [],
+    };
+  }
 
   /** How long `ensureUp` waits, in `tmux-socket` mode, for the wrapper-run
    * companion's tmux server. A field so tests need not wait it out. */
   wrapperStartWaitMs = WRAPPER_START_WAIT_MS;
+
+  /** This process, as its client lease names it; and whether a lease's
+   * holder still runs. Fields so a test can be two TUIs on one host. */
+  pid = process.pid;
+  isAlive: (pid: number) => boolean = processAlive;
 
   /** An image already on this machine to run instead of BUILDING the default
    * one: the release image a compose box pulled (`ghcr.io/…:<QCR_VERSION>`,
@@ -577,6 +769,13 @@ export class CompanionLifecycle {
    * local build of that default exists — so an explicit image and a
    * contributor's `qcr companion rebuild` both keep winning. */
   preferredImage: string | undefined;
+
+  /** The name of the daemon's base clone under its root: `[github] clone_dir`,
+   * else the reviewed repository's name (src/config.ts `githubCloneDir`). One of
+   * the daemon's dirs a workspace that is a daemon's checkout holds
+   * (`daemonCovers`); the TUI and `qcr companion` set it from the install's
+   * config. Unset, no dir is covered by that name. */
+  daemonCloneDir: string | undefined;
 
   /** The image this instance runs: `[companion] image`, until a cold create
    * adopts `preferredImage`. */
@@ -639,7 +838,8 @@ export class CompanionLifecycle {
     if (this.socketPath !== undefined)
       argv.push("--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges");
     for (const m of this.mountSpec())
-      argv.push("--volume", `${m.source}:${m.dest}${m.mode ? `:${m.mode}` : ""}`);
+      if (m.tmpfs) argv.push("--mount", `type=tmpfs,dst=${m.dest}`);
+      else argv.push("--volume", `${m.source}:${m.dest}${m.mode ? `:${m.mode}` : ""}`);
     argv.push(...this.memoryEnvArgv());
     // A pinned `[companion] model` is pi's default, set by the entrypoint on
     // every start. With none pinned the name is not passed at all: the
@@ -675,8 +875,13 @@ export class CompanionLifecycle {
    * pihome volume without an image rebuild.
    *
    * The session dir lives on the pihome volume so the conversation survives
-   * `docker stop` (that is what makes quit-then-restart a resume rather than a
-   * fresh start), and so daily rollover can archive "the newest .jsonl".
+   * `docker stop`, and so daily rollover can archive "the newest .jsonl".
+   * Surviving is not reopening: `--continue` is what makes quit-then-restart
+   * a resume — pi opens the newest conversation in the session dir — except
+   * while a day-open is waiting (`dayOpenPending`): then the rollover has
+   * rolled the day and killed yesterday's session, and pi starts the fresh
+   * conversation that drains the day-open. A retry after a failed spawn finds
+   * it still waiting, so it is fresh too.
    */
   piArgv(): string[] {
     const ext = `${CONTAINER.app}/extensions`;
@@ -743,21 +948,29 @@ export class CompanionLifecycle {
       // won't start.
       `${ext}/cli/setup.ts`,
       "--extension",
-      // `!{cmd}` inline expansion in typed prompts — vendored
-      // verbatim from the pinned pi package's shipped examples (see its
-      // header; byte-identical at 0.84.1 and 0.84.4). QoL for the operator
-      // typing into the mirrored terminal.
+      // `!{cmd}` inline expansion in typed prompts — adapted from the
+      // pinned pi package's shipped examples (its header lists the
+      // changes). Expands only input typed into the mirrored terminal, never
+      // an injected wake. QoL for the operator.
       `${ext}/inline-bash.ts`,
       // `--model` only for a pinned `[companion] model` (config.ts
       // piModelFlags): with none, pi starts on its own choice for the login.
       ...piModelFlags(this.cfg.model),
       "--session-dir",
       companionSessionDir(this.cfg.session),
+      ...(this.dayOpenPending() ? [] : ["--continue"]),
       "--system-prompt",
       `${CONTAINER.app}/prompts/companion.md`,
       "--name",
       this.cfg.session,
     ];
+  }
+
+  /** Is a rollover's day-open still waiting in the host inject dir — the day
+   * rolled and its fresh conversation is not born yet? An inject dir that
+   * cannot be listed is no new day: the conversation resumes. */
+  dayOpenPending(): boolean {
+    return (this.fs.list?.(this.hostInjectDir()) ?? []).some((n) => n.endsWith(DAY_OPEN_SUFFIX));
   }
 
   /** QCR_* routing vars. They ride the pi command line, never the client env:
@@ -795,6 +1008,22 @@ export class CompanionLifecycle {
       `QCR_OV_RETIRED_FILE=${CONTAINER.stateHome}/${MEMORY.retiredFile}`,
       // What a `qcr scan` run here reads to default its sandbox to the host.
       `${IN_COMPANION_ENV}=1`,
+    ];
+  }
+
+  /** The host directories a cold start creates as the user before docker
+   * binds them (one list for the lifecycle and the wrapper's plan). */
+  coldStartDirs(): string[] {
+    const homes = this.hostHomes();
+    return [
+      this.cfg.feed_dir,
+      this.cfg.alerts_dir,
+      this.cfg.evidence_dir,
+      homes.profiles,
+      homes.portrait,
+      homes.configMirror,
+      homes.state,
+      homes.github,
     ];
   }
 
@@ -938,6 +1167,61 @@ export class CompanionLifecycle {
       .filter((s) => s !== "");
   }
 
+  /**
+   * The memory env the container was created with: the NAMES of its
+   * variables — never a value, the key file's values ride `--env-file` and
+   * stay out of this process — and the one non-secret value the drift check
+   * reads, its OPENVIKING_URL. Undefined when docker could not be asked (no
+   * opinion — never drift). Its own inspect, like `createdDns`.
+   */
+  async createdMemoryEnv(): Promise<{ names: Set<string>; endpoint?: string } | undefined> {
+    const res = await this.docker([
+      "inspect",
+      "--format",
+      '{{range .Config.Env}}{{$n := index (split . "=") 0}}{{if eq $n "OPENVIKING_URL"}}{{.}}{{else}}{{$n}}{{end}}\n{{end}}',
+      this.cfg.container_name,
+    ]);
+    if (!res.ok) return undefined;
+    const names = new Set<string>();
+    let endpoint: string | undefined;
+    for (const line of res.stdout.split("\n")) {
+      const t = line.trim();
+      if (t === "") continue;
+      const eq = t.indexOf("=");
+      const name = eq < 0 ? t : t.slice(0, eq);
+      names.add(name);
+      if (eq >= 0 && name === "OPENVIKING_URL") endpoint = t.slice(eq + 1);
+    }
+    return { names, endpoint };
+  }
+
+  /**
+   * The memory env is frozen at creation exactly like the mounts and DNS, so
+   * a container created before the key file was usable keeps no keys, and one
+   * created on another forward port dials it, through every adopt and start
+   * (`attachToMemoryNetwork` repairs the network, not the env). Drift against
+   * THIS start's wiring: its endpoint, and every key name the key file now
+   * defines. Memory-less now is never drift — a recreate must not take
+   * memory away.
+   */
+  memoryEnvDrift(created: { names: Set<string>; endpoint?: string }): string[] {
+    const drift: string[] = [];
+    if (this.wiring.endpoint !== "" && created.endpoint !== this.wiring.endpoint)
+      drift.push(
+        `memory endpoint is ${created.endpoint ?? "unset"}, expected ${this.wiring.endpoint}`,
+      );
+    if (this.wiring.keysFile !== undefined) {
+      const missing = keyNamesIn(this.fs.read(this.wiring.keysFile) ?? "").filter(
+        (n) => !created.names.has(n),
+      );
+      if (missing.length > 0)
+        drift.push(
+          `memory keys ${missing.join(", ")} are in ${this.wiring.keysFile} but not in the container`,
+        );
+    }
+    return drift;
+  }
+
   /** True when the companion tmux session is already live in the container. */
   async piRunning(): Promise<boolean> {
     const res = await this.docker([
@@ -1015,7 +1299,7 @@ export class CompanionLifecycle {
         `${this.image} is a published release image — it is pulled (docker pull ${this.image}), never built over; ` +
           `set [companion] image = "${COMPANION_IMAGE}" to build one from this checkout`,
       );
-    const problem = imageBuildProblem(this.cfg.build_context, (p) => this.fs.exists(p));
+    const problem = imageBuildProblem(this.cfg.build_context, this.fs);
     if (problem !== null) throw new Error(problem);
   }
 
@@ -1076,7 +1360,7 @@ export class CompanionLifecycle {
     let usableKeys: string | undefined;
     if (keysText === undefined) {
       notes.push(
-        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see docs/companion-memory-access.md)`,
+        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see ${MEMORY_KEYS_DOC})`,
       );
       // The old-place copy is never read; say so when it is the reason.
       const stranded = `${legacySecretsDir({ ...this.env, HOME: homedir() })}/${KEYS_FILE}`;
@@ -1104,7 +1388,9 @@ export class CompanionLifecycle {
     }
     this.wiring = {
       network: MEMORY.network,
-      endpoint: memoryEndpoint(gateway),
+      // The port the forward listens on (`QCR_MEMORY_PORT`, read the way the
+      // forward and the TUI read it), never only the default.
+      endpoint: memoryEndpoint(gateway, memoryForwardPort(this.env)),
       keysFile: usableKeys,
       notes,
     };
@@ -1188,10 +1474,14 @@ export class CompanionLifecycle {
    * one list `runArgv()` turns into `--volume` flags and `expectedMounts()`
    * (the drift check) reads, so the two can never disagree.
    */
-  mountSpec(): Array<{ dest: string; source: string; mode?: "ro" | "rw" }> {
-    const spec: Array<{ dest: string; source: string; mode?: "ro" | "rw" }> = [
+  mountSpec(): CompanionMount[] {
+    const spec: CompanionMount[] = [
       { dest: CONTAINER.piHome, source: this.cfg.pihome_volume },
       { dest: CONTAINER.workspace, source: this.cfg.repo_dir, mode: "rw" },
+      // A daemon run from that checkout keeps its dirs in it: each is hidden,
+      // and the companion's own channels among them are bound back.
+      ...this.daemonCovers(),
+      ...this.companionChannels(),
     ];
     // The tmux socket volume, shared with the containerised TUI. The only
     // thing in it is the socket; it is no ssh agent and no docker.sock.
@@ -1246,6 +1536,75 @@ export class CompanionLifecycle {
   }
 
   /**
+   * The daemon's dirs under the workspace, each covered by an empty tmpfs only
+   * root can write (docker makes a tmpfs root's, 0755), the way the scan
+   * sandbox covers the companion's `commands/` (src/scanbox.ts `scanMounts`).
+   *
+   * A daemon run from a checkout keeps its state (state.db), the sessions' pi
+   * home (the reviewer's model login), its wake drop-boxes, verdicts,
+   * worktrees, command channel, archive, digests and base clone under that
+   * checkout (`daemonDirNames`, the daemon's own names), and the companion's
+   * workspace is that checkout by default, read-write. Covered:
+   * each of them that is a directory there. Not one that is absent: docker
+   * makes a missing mount point on the host, root-owned, and in a package
+   * install `<root>/<name>` must stay the link `placeDaemonState` makes, which
+   * refuses a directory there. Not a link either: docker mounts a tmpfs at a
+   * link's target inside the container and leaves the link in view (both
+   * verified on docker 29), so a package install's links stay visible, and
+   * replaceable, through the workspace. A dir made after the container was is
+   * mount drift: the next start recreates the container with its cover.
+   */
+  daemonCovers(): CompanionMount[] {
+    const isDir = this.fs.isDir;
+    if (isDir === undefined) return [];
+    return this.daemonDirNames()
+      .filter((name) => isDir(join(this.cfg.repo_dir, name)))
+      .map((name) => ({ dest: `${CONTAINER.workspace}/${name}`, source: "", tmpfs: true }));
+  }
+
+  /**
+   * Every dir a daemon keeps under its root when it runs from a checkout, by its
+   * name there, from the names the daemon places them by (src/homes.ts): its
+   * state (`operatorStateDir`), the `DAEMON_RUNTIME_DIRS` and the sessions' pi
+   * home (`operatorDir`), its wake drop-boxes (`INJECT_DIR`, the dir the
+   * companion's own inject dir sits in), and the base clone (`baseCloneDir`,
+   * `daemonCloneDir`). A new runtime dir of the daemon's is covered with no
+   * change here.
+   */
+  daemonDirNames(): string[] {
+    return [
+      DAEMON_STATE_DIR,
+      ...DAEMON_RUNTIME_DIRS,
+      DAEMON_PIHOME_DIR,
+      INJECT_DIR,
+      ...(this.daemonCloneDir ? [this.daemonCloneDir] : []),
+    ];
+  }
+
+  /**
+   * The companion's own channels that sit inside a covered daemon dir, bound
+   * back over the cover, read-write: its inject dir (`companionInjectDir`,
+   * which the TUI drops its day-open and inbox items into) and the rubric
+   * proposal store (src/tui/proposals.ts `rubricDir`, which its `land` skill
+   * writes and the TUI's feedback tab reads). One whose dir is not covered is
+   * reached through the workspace as before.
+   */
+  companionChannels(): CompanionMount[] {
+    const covered = this.daemonCovers().map((m) => m.dest);
+    const at = (repo: string): string[] => [
+      companionInjectDir({ repo_dir: repo, session: this.cfg.session }),
+      rubricDir(repo),
+    ];
+    const inside = at(CONTAINER.workspace);
+    return at(this.cfg.repo_dir).flatMap((source, i) => {
+      const dest = inside[i]!;
+      return covered.some((d) => dest.startsWith(`${d}/`))
+        ? [{ dest, source, mode: "rw" as const }]
+        : [];
+    });
+  }
+
+  /**
    * The host's ssh sources the companion is given (`SSH`): the agent socket
    * `SSH_AUTH_SOCK` names, and `config` and `known_hosts` under the
    * configured `ssh_dir` — each only when it exists. In `tmux-socket` mode
@@ -1277,9 +1636,61 @@ export class CompanionLifecycle {
     return new Map(this.mountSpec().map((m) => [m.dest, m.source]));
   }
 
-  /** Idempotent: running → adopt; stopped → start; absent → run. */
-  async ensureUp(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
-    if (this.socketPath !== undefined) return this.adoptWrapperRun(onProgress);
+  /**
+   * Where the TUIs using this companion on this host hold their client
+   * leases: one file per process, named by its pid, under the operator's
+   * state home and the container's name. A quit stops the companion only
+   * when no other live process holds one (`leaveClients`) — the direct-mode
+   * twin of the wrapper's "unless another TUI container still uses it"
+   * (scripts/qcr-host.sh stop_companion).
+   */
+  clientsDir(): string {
+    return join(operatorStateHome(this.installEnv()), "companion-clients", this.cfg.container_name);
+  }
+
+  /** Hold this process's lease (after a start or an adopt). Total. */
+  joinClients(): void {
+    this.fs.write?.(join(this.clientsDir(), String(this.pid)), `${new Date().toISOString()}\n`);
+  }
+
+  /** Drop this process's lease; true when no other LIVE process holds one,
+   * so this one is the last out and may stop the companion. A lease whose
+   * process is gone (a TUI that crashed) is swept, never counted. A dir
+   * that cannot be listed counts nobody — the quit stops, as before. */
+  leaveClients(): boolean {
+    const dir = this.clientsDir();
+    this.fs.remove?.(join(dir, String(this.pid)));
+    let others = 0;
+    for (const name of this.fs.list?.(dir) ?? []) {
+      if (!/^\d+$/.test(name) || Number(name) === this.pid) continue;
+      if (this.isAlive(Number(name))) others += 1;
+      else this.fs.remove?.(join(dir, name));
+    }
+    return others === 0;
+  }
+
+  /** Idempotent: running → adopt; stopped → start; absent → run. This
+   * process then holds a client lease (`joinClients`).
+   *
+   * `onRunning` is told the moment docker has the container running on this
+   * start's account (adopted, started or created) — before the memory-network
+   * attach behind it, which can still be in flight (or fail) when a quit
+   * lands: a clean quit stops what this start put up (unless another client
+   * holds a lease), so it must not wait for this to return to know. */
+  async ensureUp(
+    onProgress?: (line: string) => void,
+    onRunning?: () => void,
+  ): Promise<EnsureOutcome> {
+    if (this.socketPath !== undefined) return this.adoptWrapperRun(onProgress, onRunning);
+    const outcome = await this.bringUp(onProgress, onRunning);
+    this.joinClients();
+    return outcome;
+  }
+
+  private async bringUp(
+    onProgress?: (line: string) => void,
+    onRunning?: () => void,
+  ): Promise<EnsureOutcome> {
     await this.resolveMemoryWiring(onProgress);
     // Say which of the two worlds this start is in, either way. A missing
     // checkout is a normal, non-fatal state — but a companion silently reading
@@ -1301,17 +1712,28 @@ export class CompanionLifecycle {
       // mounts, so an empty set means the answer was unreadable — no opinion,
       // never a recreate. An unreadable createdDns() is no opinion too.
       const mountIssues = this.mountDrift(st.mounts);
-      const dns =
-        mountIssues.length === 0 && st.mounts.size > 0 ? await this.createdDns() : undefined;
-      const drift = [...mountIssues, ...(dns === undefined ? [] : this.dnsDrift(dns))];
+      const readable = mountIssues.length === 0 && st.mounts.size > 0;
+      const dns = readable ? await this.createdDns() : undefined;
+      // The memory env, under the same "no opinion" rule, and only when this
+      // start wires memory at all.
+      const memoryEnv =
+        readable && (this.wiring.endpoint !== "" || this.wiring.keysFile !== undefined)
+          ? await this.createdMemoryEnv()
+          : undefined;
+      const drift = [
+        ...mountIssues,
+        ...(dns === undefined ? [] : this.dnsDrift(dns)),
+        ...(memoryEnv === undefined ? [] : this.memoryEnvDrift(memoryEnv)),
+      ];
       if (drift.length > 0) {
-        onProgress?.(`companion mounts drifted (${drift.join("; ")}) — recreating`);
+        onProgress?.(`companion drifted from its run argv (${drift.join("; ")}) — recreating`);
         await this.forceRemove();
         st = { exists: false, running: false, mounts: new Map() };
         recreating = true;
       }
     }
     if (st.running) {
+      onRunning?.();
       // A container created before the memory forward existed is still on the
       // old network; connecting is live and needs no recreate.
       await this.attachToMemoryNetwork();
@@ -1320,6 +1742,7 @@ export class CompanionLifecycle {
     if (st.exists) {
       const started = await this.docker(["start", this.cfg.container_name]);
       if (started.ok) {
+        onRunning?.();
         // Same repair as adopting a running container: one created before
         // the memory network existed joins it now.
         await this.attachToMemoryNetwork();
@@ -1340,19 +1763,27 @@ export class CompanionLifecycle {
       if (isReleaseImage(this.image)) await this.pullImage(onProgress);
       else await this.buildImage(onProgress);
     }
-    const homes = this.hostHomes();
-    this.ensureDirs([
-      this.cfg.feed_dir,
-      this.cfg.alerts_dir,
-      this.cfg.evidence_dir,
-      homes.profiles,
-      homes.portrait,
-      homes.configMirror,
-      homes.state,
-      homes.github,
-    ]);
+    this.ensureDirs(this.coldStartDirs());
+    // The companion's own channels inside a covered daemon dir, made as the user
+    // before docker binds them (docker would invent a missing source
+    // root-owned). After the dirs above, which may hold one.
+    this.ensureDirs(this.companionChannels().map((m) => m.source));
     const created = await this.docker(this.runArgv(), { timeoutMs: 120_000 });
-    if (!created.ok) throw new Error(`docker run ${this.image} failed: ${errText(created)}`);
+    if (!created.ok) {
+      // Another start (a second TUI, `qcr companion up`) saw the same absence
+      // — a first build or pull takes minutes — and its run claimed the name
+      // first. Its container is this companion: adopt it, as spawnPi adopts a
+      // session another start created. A conflict with nothing running
+      // behind it is still this start's failure.
+      if (NAME_CONFLICT.test(errText(created)) && (await this.waitRunning())) {
+        onProgress?.(`another start created ${this.cfg.container_name} first — adopting it`);
+        onRunning?.();
+        await this.attachToMemoryNetwork();
+        return "adopted";
+      }
+      throw new Error(`docker run ${this.image} failed: ${errText(created)}`);
+    }
+    onRunning?.();
     return st.exists || recreating ? "recreated" : "created";
   }
 
@@ -1363,9 +1794,15 @@ export class CompanionLifecycle {
    * A server that never answers is the wrapper's failure to report, not ours
    * to repair.
    */
-  private async adoptWrapperRun(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
+  private async adoptWrapperRun(
+    onProgress?: (line: string) => void,
+    onRunning?: () => void,
+  ): Promise<EnsureOutcome> {
     onProgress?.(`companion container run by the qcr wrapper — tmux socket ${this.socketPath}`);
-    if (await this.waitRunning(this.wrapperStartWaitMs, 250)) return "adopted";
+    if (await this.waitRunning(this.wrapperStartWaitMs, 250)) {
+      onRunning?.();
+      return "adopted";
+    }
     throw new Error(
       `the companion's tmux server is not answering on ${this.socketPath} — the qcr wrapper starts the companion container before the TUI (is ${this.cfg.container_name} running?)`,
     );
@@ -1421,12 +1858,16 @@ export class CompanionLifecycle {
   }
 
   /** Graceful `docker stop` — SIGTERM to the entrypoint; volumes persist.
+   * A TUI's quit stops it only as the last client out (`leaveClients`): one
+   * TUI detaching is not the companion going down under another. `force` —
+   * the explicit `qcr companion down` — stops it whoever still uses it.
    * A container docker could not be asked about is not a stopped one: that
    * throws rather than return as if the stop had happened. */
-  async gracefulStop(): Promise<void> {
+  async gracefulStop(opts: { force?: boolean } = {}): Promise<void> {
     // The wrapper that ran the container stops it, after the TUI container
     // has exited; this process cannot, and must not pretend to.
     if (this.socketPath !== undefined) return;
+    if (!this.leaveClients() && opts.force !== true) return;
     const st = await this.status();
     if (st.unknown !== undefined)
       throw new Error(
@@ -1437,6 +1878,10 @@ export class CompanionLifecycle {
     if (!res.ok) throw new Error(`docker stop ${this.cfg.container_name} failed: ${errText(res)}`);
   }
 }
+
+/** docker's refusal of a `docker run --name` whose name another container
+ * already holds. */
+const NAME_CONFLICT = /Conflict\. The container name .* is already in use/i;
 
 /** One-line cause from a failed docker call: the last line of stderr, else
  * of stdout, else the exit status. */
@@ -1464,13 +1909,15 @@ export const realDockerRunner: DockerRunner = (argv, opts) => runCommand("docker
 export function runCommand(
   bin: string,
   argv: string[],
-  /** `env`: the child's whole environment, in place of this process's own. */
-  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv },
+  /** `env`: the child's whole environment, in place of this process's own.
+   * `cwd`: the child's directory, in place of this process's own. */
+  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; cwd?: string },
 ): Promise<DockerResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(bin, argv, {
       stdio: ["ignore", "pipe", "pipe"],
       ...(opts?.env !== undefined ? { env: opts.env } : {}),
+      ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
     });
     let stdout = "";
     let stderr = "";

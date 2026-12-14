@@ -6,12 +6,21 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type Server } from "node:http";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { classifyCi } from "@quickchatai/pi-quickreview/src/cigate.js";
 import { SUPERSESSION_CASES } from "./helpers/superseded-run-fixture.js";
+import { ON_OPEN_RUN, STALE_CHECK, STALE_STATUS_CASES } from "./helpers/stale-status-fixture.js";
 
 const run = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,6 +51,13 @@ beforeEach(async () => {
     join(root, "scripts", "install-locator.sh"),
     join(dir, "scripts", "install-locator.sh"),
   );
+  // The workflow-run rules are the built core's one implementation.
+  copyFileSync(
+    join(root, "scripts", "workflow-run-suites.mjs"),
+    join(dir, "scripts", "workflow-run-suites.mjs"),
+  );
+  mkdirSync(join(dir, "packages"));
+  symlinkSync(join(root, "packages", "pi-plugin"), join(dir, "packages", "pi-plugin"));
   writeFileSync(join(dir, "scripts", "mint-token.sh"), "#!/usr/bin/env bash\necho test-token\n");
   chmodSync(join(dir, "scripts", "mint-token.sh"), 0o755);
   writeFileSync(join(dir, "config.toml"), '[github]\nrepo = "o/r"\n');
@@ -305,5 +321,23 @@ describe("pr-checks.sh — a workflow run superseded by a newer run of its workf
       expect(stdout).toMatch(
         /pre_checks \/ detect_changes: completed\/cancelled .*\[superseded run — run \d+ replaced it; does not count\]/,
       );
+  });
+});
+
+describe("pr-checks.sh — a check-run left in_progress by a workflow run that completed", () => {
+  // The session's half of the gate, driven with the same case table as the
+  // adapter (tests/cigate.test.ts), so the two cannot drift.
+  it.each(STALE_STATUS_CASES.map((c) => [c.name, c] as const))("%s", async (_name, c) => {
+    pagedRuns = c.checkRuns();
+    workflowRuns = c.runs(HEAD);
+    workflowTotal = c.totalCount ?? null;
+    const { stdout } = await checks();
+    expect(stdout.trim().split("\n").pop()).toBe(`CLASSIFIED: ${c.want}`);
+    const row = stdout.split("\n").find((l) => l.startsWith(`${STALE_CHECK}:`)) ?? "";
+    // The row says why a check that reads in_progress was counted as finished,
+    // and says it only when it was.
+    const tag = `[stale status — its workflow run ${ON_OPEN_RUN} completed; the conclusion counts]`;
+    if (c.want === "pending") expect(row).not.toContain("stale status");
+    else expect(row).toContain(tag);
   });
 });

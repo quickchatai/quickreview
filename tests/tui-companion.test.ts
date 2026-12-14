@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -30,9 +31,14 @@ import {
 } from "../src/install.js";
 import {
   appImageBuildArgv,
+  assembleReleaseContext,
+  imageBuildProblem,
+  realCompanionFs,
   releaseContextPaths,
   CompanionLifecycle,
+  companionInjectDir,
   CONTAINER,
+  DAY_OPEN_SUFFIX,
   MEMORY,
   mirrorConfigFile,
   PUBLIC_DNS,
@@ -47,6 +53,8 @@ import {
 import { lensRunConfigFromEnv } from "@quickchatai/pi-quickreview/extensions/lens.js";
 import type { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { RETIRED_FILE_ENV } from "../extensions/vendor/openviking-pi/qcr-recall.js";
+import { dayOpenFileName } from "../src/tui/rollover.js";
+import { companionDown } from "../src/cli.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -115,9 +123,17 @@ const inspect = (running: boolean | "absent") => (argv: string[]) =>
 const okFor = (verb: string) => (argv: string[]) => (argv[0] === verb ? OK : undefined);
 const noDirs = (): void => {};
 
+/** The host's real files, read-only: a lifecycle under test never writes
+ * (its client leases included) under the HOST_ENV paths. */
+const READ_ONLY_FS: CompanionFs = {
+  exists: realCompanionFs.exists,
+  read: realCompanionFs.read,
+  mode: realCompanionFs.mode,
+};
+
 function lifecycle(answers: Parameters<typeof fakeDocker>[0], env: NodeJS.ProcessEnv = HOST_ENV) {
   const { runner, calls } = fakeDocker(answers);
-  return { lc: new CompanionLifecycle(CFG, runner, env, noDirs), calls };
+  return { lc: new CompanionLifecycle(CFG, runner, env, noDirs, READ_ONLY_FS), calls };
 }
 
 /** Same, but with the reviewed-repo checkout PRESENT on the host.
@@ -142,8 +158,13 @@ function withBuiltApp(
 ) {
   const { runner, calls } = fakeDocker(answers);
   const fs: CompanionFs = {
-    exists: (p) => p === resolve(CFG.build_context, "docker/Dockerfile"),
-    read: () => undefined,
+    // The build context is this checkout: every path its release context
+    // admits is there, and the ignore file is the real one.
+    exists: (p) => p.startsWith(`${CFG.build_context}/`) && existsSync(p),
+    read: (p) =>
+      p === resolve(CFG.build_context, "docker/Dockerfile.dockerignore")
+        ? readFileSync(p, "utf8")
+        : undefined,
     mode: () => undefined,
   };
   return {
@@ -425,6 +446,8 @@ describe("CompanionLifecycle argv", () => {
       // own choice for the login it has.
       "--session-dir",
       `${CONTAINER.piHome}/agent/sessions/companion`,
+      // The saved conversation is reopened (no day-open is waiting).
+      "--continue",
       "--system-prompt",
       `${app}/prompts/companion.md`,
       "--name",
@@ -1002,7 +1025,13 @@ describe("CompanionLifecycle state machine", () => {
       okFor("pull"),
       okFor("run"),
     ]);
-    const lc = new CompanionLifecycle({ ...CFG, image: release }, runner, HOST_ENV, noDirs);
+    const lc = new CompanionLifecycle(
+      { ...CFG, image: release },
+      runner,
+      HOST_ENV,
+      noDirs,
+      READ_ONLY_FS,
+    );
     await lc.ensureUp();
     expect(containerCalls(calls).map((c) => c[0])).toEqual(["inspect", "image", "pull", "run"]);
     expect(() => lc.checkBuildable()).toThrow(/published release image .* never built over/);
@@ -1045,6 +1074,47 @@ describe("CompanionLifecycle state machine", () => {
     expect(await lc.ensureUp()).toBe("adopted");
     expect(calls.filter((c) => c[0] === "run")).toHaveLength(0);
     expect(calls.filter((c) => c[0] === "start")).toHaveLength(1);
+  });
+
+  // Two starts (a second TUI, `qcr companion up`) can both see no container
+  // before a minutes-long first build; the first `docker run` claims the
+  // name. The loser's conflict is the winner's companion, adopted the way
+  // spawnPi adopts a session another start created. MUTATION: throw on every
+  // failed run — red.
+  it("a cold start that loses the container name to another start adopts the winner", async () => {
+    let created = false;
+    const conflict = {
+      ok: false,
+      stdout: "",
+      stderr:
+        'docker: Error response from daemon: Conflict. The container name "/qcr-companion" is already in use by container "4f2a". You have to remove (or rename) that container to be able to reuse that name.\n',
+      code: 125,
+    };
+    const { lc, calls } = withBuiltApp([
+      (argv) =>
+        argv[0] === "inspect" ? (created ? { ...OK, stdout: "true\n" } : FAIL) : undefined,
+      okFor("image"),
+      (argv) => {
+        if (argv[0] !== "run") return undefined;
+        created = true; // the other start's run landed first
+        return conflict;
+      },
+    ]);
+    expect(await lc.ensureUp()).toBe("adopted");
+    expect(calls.filter((c) => c[0] === "run")).toHaveLength(1);
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+  });
+
+  it("a name conflict with no container behind it is still a failure", async () => {
+    const { lc } = withBuiltApp([
+      inspect("absent"),
+      okFor("image"),
+      (argv) =>
+        argv[0] === "run"
+          ? { ...FAIL, stderr: 'Conflict. The container name "/qcr-companion" is already in use\n' }
+          : undefined,
+    ]);
+    await expect(lc.ensureUp()).rejects.toThrow(/docker run .* failed: Conflict/);
   });
 
   it("reports a docker run failure with the stderr tail", async () => {
@@ -1134,6 +1204,91 @@ describe("CompanionLifecycle state machine", () => {
       running: true,
       mounts: none,
     });
+  });
+});
+
+describe("quit: the last TUI out stops the companion", () => {
+  /** One host's files, in memory, shared by every TUI the test runs. */
+  function sharedFs(): CompanionFs & { files: Map<string, string> } {
+    const files = new Map<string, string>();
+    return {
+      files,
+      exists: (p) => files.has(p),
+      read: (p) => files.get(p),
+      mode: () => undefined,
+      list: (dir) =>
+        [...files.keys()].filter((p) => dirname(p) === dir).map((p) => p.slice(dir.length + 1)),
+      write: (p, text) => void files.set(p, text),
+      remove: (p) => void files.delete(p),
+    };
+  }
+  /** A direct-mode TUI: its own pid, the shared files, one docker. */
+  function tui(pid: number, fs: CompanionFs, alive: Set<number>, calls: string[][]) {
+    const runner: DockerRunner = async (argv) => {
+      calls.push(argv);
+      if (argv[0] === "inspect") return { ...OK, stdout: "true\n" };
+      return argv[0] === "stop" ? OK : FAIL;
+    };
+    const lc = new CompanionLifecycle(CFG, runner, HOST_ENV, noDirs, fs);
+    lc.pid = pid;
+    lc.isAlive = (p) => alive.has(p);
+    return lc;
+  }
+
+  // Two TUIs attach to one companion (the second adopts). Either one's clean
+  // quit used to `docker stop` it under the other. MUTATION: stop
+  // unconditionally in gracefulStop — red.
+  it("quitting one of two TUIs leaves the companion running; the second's quit stops it", async () => {
+    const fs = sharedFs();
+    const alive = new Set([101, 102]);
+    const calls: string[][] = [];
+    const a = tui(101, fs, alive, calls);
+    const b = tui(102, fs, alive, calls);
+    expect(await a.ensureUp()).toBe("adopted");
+    expect(await b.ensureUp()).toBe("adopted");
+    await a.gracefulStop();
+    alive.delete(101);
+    expect(calls.some((c) => c[0] === "stop")).toBe(false);
+    await b.gracefulStop();
+    expect(calls.filter((c) => c[0] === "stop")).toEqual([["stop", CFG.container_name]]);
+    expect([...fs.files.keys()]).toEqual([]);
+  });
+
+  it("a crashed TUI's lease is swept, never mistaken for a live one", async () => {
+    const fs = sharedFs();
+    const alive = new Set([102]); // 101 crashed with its lease on disk
+    const calls: string[][] = [];
+    await tui(101, fs, new Set([101]), calls).ensureUp();
+    const b = tui(102, fs, alive, calls);
+    await b.ensureUp();
+    await b.gracefulStop();
+    expect(calls.some((c) => c[0] === "stop")).toBe(true);
+    expect([...fs.files.keys()]).toEqual([]);
+  });
+
+  it("`qcr companion down` stops it whoever still uses it", async () => {
+    const fs = sharedFs();
+    const alive = new Set([101, 102]);
+    const calls: string[][] = [];
+    const a = tui(101, fs, alive, calls);
+    await a.ensureUp();
+    await tui(102, fs, alive, calls).ensureUp();
+    await companionDown(a);
+    expect(calls.some((c) => c[0] === "stop")).toBe(true);
+  });
+
+  it("leases live in the operator state home, one per process, under the container's name", async () => {
+    const fs = sharedFs();
+    const lc = tui(4242, fs, new Set([4242]), []);
+    await lc.ensureUp();
+    expect([...fs.files.keys()]).toEqual([
+      join(
+        HOST_ENV.HOME,
+        ".local/state/qcr-operator/default/companion-clients",
+        CFG.container_name,
+        "4242",
+      ),
+    ]);
   });
 });
 
@@ -1315,17 +1470,19 @@ describe("companion image", () => {
   // array the skills are plain files the system prompt has to name one at a
   // time — no descriptions in context, no invocation, no progressive
   // disclosure. The skills are DATA of the checkout, so they stay on /workspace.
+  const settingsPolicy = readFileSync(resolve(root, "docker/pi-settings-lib.cjs"), "utf8");
+
   it("registers the vendored skill set with pi, guarded on the dir existing", () => {
     expect(entrypoint).toContain(
-      'const skillDirs = ["/workspace/.claude/skills", "/workspace/skills/companion"]',
+      'lib.registerSkillDirs(cfg, ["/workspace/.claude/skills", "/workspace/skills/companion"]',
     );
-    expect(entrypoint).toMatch(/if \(!Array\.isArray\(cfg\.skills\)\) cfg\.skills = \[\]/);
+    expect(settingsPolicy).toMatch(/if \(!Array\.isArray\(cfg\.skills\)\) cfg\.skills = \[\]/);
     // Degrade, never wedge: an unmounted /workspace leaves the companion
     // under-equipped, not unable to start.
-    expect(entrypoint).toMatch(/fs\.existsSync\(d\)/);
+    expect(settingsPolicy).toMatch(/fs\.existsSync\(d\)/);
     // Dedupe — the volume carries settings.json across every restart.
-    expect(entrypoint).toMatch(/cfg\.skills\.includes\(d\)/);
-    expect(entrypoint).toMatch(/cfg\.skills\.push\(d\)/);
+    expect(settingsPolicy).toMatch(/cfg\.skills\.includes\(d\)/);
+    expect(settingsPolicy).toMatch(/cfg\.skills\.push\(d\)/);
     // `/skill:<name>` from pi's own input line: the companion column is a
     // terminal, so the operator's `/` commands land in pi. Unconditional,
     // because seed-only-if-absent stops landing keys once pi writes settings.
@@ -1336,8 +1493,8 @@ describe("companion image", () => {
     for (const k of ["defaultProvider", "defaultModel", "defaultThinkingLevel"])
       expect(entrypoint).toContain(`cfg.${k} =`);
     // Registered before the file is written.
-    expect(entrypoint.indexOf("fs.writeFileSync(file,")).toBeGreaterThan(
-      entrypoint.indexOf("cfg.skills.push(d)"),
+    expect(entrypoint.indexOf("atomicJsonWrite(file, cfg)")).toBeGreaterThan(
+      entrypoint.indexOf("lib.registerSkillDirs(cfg,"),
     );
   });
 
@@ -1365,7 +1522,8 @@ describe("companion image", () => {
   it("registers our own skills tree as a second entry, guarded independently", () => {
     expect(entrypoint).toContain('"/workspace/skills/companion"');
     // Each missing dir says so on its own line: the two degrade independently.
-    expect(entrypoint).toMatch(/is missing - its skills are not registered/);
+    expect(settingsPolicy).toContain('is missing - " + missingNote');
+    expect(entrypoint).toContain('"its skills are not registered."');
   });
 
   // A registration pointing at nothing is worse than none (same rule as the
@@ -1541,8 +1699,11 @@ describe("lens tools (companion)", () => {
     expect(entry).toContain(
       'QCR_COMPANION_AGENTS="${QCR_COMPANION_AGENTS:-$APP/docker/companion/agents}"',
     );
-    expect(entry).toContain("fs.symlinkSync(companionAgents, agentsLink)");
-    expect(entry).toContain("is not a symlink - NOT touching it");
+    expect(entry).toContain("lib.linkAgentsDir(agentsLink, companionAgents)");
+    const policy = readFileSync(resolve(root, "docker/pi-settings-lib.cjs"), "utf8");
+    expect(policy).toContain("fs.symlinkSync(target, link)");
+    expect(policy).toContain("st && !st.isSymbolicLink()");
+    expect(policy).toContain("is not a symlink - NOT touching it");
     // The image carries the set, so the link target exists in a container.
     const dockerfile = readFileSync(resolve(root, "docker/Dockerfile"), "utf8");
     expect(dockerfile).toContain("COPY docker/companion/agents ./docker/companion/agents");
@@ -1824,6 +1985,55 @@ it("mounts supported profiles beside an explicit config override", () => {
   expect(lc.expectedMounts().get(CONTAINER.profiles)).toBe(HOMES.profiles);
 });
 
+describe("a restart resumes the conversation; only a rolled day starts a fresh one", () => {
+  /** A lifecycle whose host inject dir lists `pending`. */
+  function withInject(pending: string[]) {
+    const fs: CompanionFs = {
+      exists: () => false,
+      read: () => undefined,
+      mode: () => undefined,
+      list: (dir) => (dir === companionInjectDir(CFG) ? pending : undefined),
+    };
+    return new CompanionLifecycle(CFG, async () => OK, HOST_ENV, noDirs, fs);
+  }
+  const continues = (argv: string[]): boolean =>
+    argv[argv.indexOf("--session-dir") + 2] === "--continue";
+
+  // A clean quit stops the container and its pi; the transcript stays on the
+  // pihome volume, and pi reopens it only when asked to. MUTATION: drop
+  // `--continue` from piArgv — red.
+  it("a same-day restart asks pi to continue the newest conversation", () => {
+    expect(continues(withInject([]).piArgv())).toBe(true);
+    // Another wake waiting (a setup request, a delivered day-open) is no new day.
+    expect(continues(withInject(["2026-12-02T10-00-00-setup.md", ".done"]).piArgv())).toBe(true);
+    expect(continues(withInject([]).spawnArgv())).toBe(true);
+  });
+
+  // The rollover kills yesterday's session and queues the day-open; the pi
+  // that drains it must be a NEW conversation — and stays so on a retry
+  // after a failed spawn, because the day-open is still waiting. MUTATION:
+  // pass `--continue` unconditionally — red.
+  it("a day-open still waiting means the day rolled: pi starts a fresh conversation", () => {
+    const pending = [dayOpenFileName("2026-12-02"), ".done"];
+    expect(dayOpenFileName("2026-12-02").endsWith(DAY_OPEN_SUFFIX)).toBe(true);
+    const lc = withInject(pending);
+    expect(lc.piArgv()).not.toContain("--continue");
+    expect(lc.spawnArgv()).not.toContain("--continue");
+  });
+
+  it("an inject dir that cannot be listed is no new day — the conversation resumes", () => {
+    expect(
+      continues(
+        new CompanionLifecycle(CFG, async () => OK, HOST_ENV, noDirs, {
+          exists: () => false,
+          read: () => undefined,
+          mode: () => undefined,
+        }).piArgv(),
+      ),
+    ).toBe(true);
+  });
+});
+
 describe("releaseContextPaths — the release image's context, from its own ignore file", () => {
   it("is the Dockerfile, its ignore file, then every admitted path", () => {
     const text = "# comment\n*\n!package.json\n!src\n!/scripts\n**/node_modules\n";
@@ -1839,5 +2049,224 @@ describe("releaseContextPaths — the release image's context, from its own igno
   it("admits tsconfig.json from the real release ignore file", () => {
     const real = readFileSync(resolve(root, "docker", "Dockerfile.dockerignore"), "utf8");
     expect(releaseContextPaths(real)).toContain("tsconfig.json");
+  });
+});
+
+describe("the build preflight — only a qcr checkout can build the image", () => {
+  const IGNORE = readFileSync(resolve(root, "docker", "Dockerfile.dockerignore"), "utf8");
+
+  it("passes this checkout", () => {
+    expect(imageBuildProblem(root, realCompanionFs)).toBeNull();
+  });
+
+  // The default build context is the app's package root, and the published
+  // npm package ships docker/ but not every path the Dockerfile copies (the
+  // lockfile, the root tsconfig.json, packages/). `qcr companion rebuild`
+  // asks this preflight BEFORE it removes the working container (src/cli.ts
+  // rebuildCompanion), so a source that cannot build must be refused here.
+  // MUTATION: check only docker/Dockerfile — red.
+  it("refuses the published npm package, naming what it lacks, before anything is removed", async () => {
+    const files = (
+      JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as { files: string[] }
+    ).files.filter((f) => !f.startsWith("!"));
+    const ships = (rel: string): boolean =>
+      rel === "package.json" ||
+      files.some((f) => {
+        const base = f.replace(/\/+$/, "");
+        return rel === base || rel.startsWith(`${base}/`);
+      });
+    const ctx = "/pkg/node_modules/@quickchatai/quickreview";
+    const npmPackage = {
+      exists: (p: string) => p.startsWith(`${ctx}/`) && ships(relative(ctx, p)),
+      read: (p: string) => (p === `${ctx}/docker/Dockerfile.dockerignore` ? IGNORE : undefined),
+      mode: () => undefined,
+    };
+    const problem = imageBuildProblem(ctx, npmPackage);
+    expect(problem).not.toBeNull();
+    for (const missing of ["package-lock.json", "tsconfig.json", "packages"])
+      expect(problem).toContain(missing);
+    expect(problem).not.toContain("src,"); // shipped paths are not named
+
+    const { runner, calls } = fakeDocker([]);
+    const lc = new CompanionLifecycle(
+      { ...CFG, build_context: ctx },
+      runner,
+      HOST_ENV,
+      noDirs,
+      npmPackage,
+    );
+    expect(() => lc.checkBuildable()).toThrow(/lacks .*tsconfig\.json/);
+    await expect(lc.buildImage()).rejects.toThrow(/lacks/);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a context whose release ignore file is missing", () => {
+    const fs = {
+      exists: (p: string) => p === "/ctx/docker/Dockerfile",
+      read: () => undefined,
+      mode: () => undefined,
+    };
+    expect(imageBuildProblem("/ctx", fs)).toMatch(/Dockerfile\.dockerignore/);
+  });
+});
+
+describe("assembleReleaseContext — the same context the release ignore file gives BuildKit", () => {
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+
+  // The legacy builder gets no ignore file, so the assembly IS the filter: a
+  // nested path the release ignore file excludes (an agent instruction file,
+  // a package's stale build output, its packed assets) must not ride in.
+  // MUTATION: filter only node_modules/.git — red (scripts/CLAUDE.md and
+  // packages/pi-plugin/dist are staged).
+  it("admits the ignore file's paths and applies its exclusions below them", () => {
+    const ctx = mkdtempSync(join(tmpdir(), "qcr-ctx-src-"));
+    made.push(ctx);
+    const put = (rel: string, text = "x\n"): void => {
+      mkdirSync(dirname(join(ctx, rel)), { recursive: true });
+      writeFileSync(join(ctx, rel), text);
+    };
+    put("docker/Dockerfile", "FROM scratch\n");
+    put(
+      "docker/Dockerfile.dockerignore",
+      readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8"),
+    );
+    put("docker/entrypoint.sh");
+    put("docker/scan/Dockerfile"); // under docker/, never admitted
+    put("scripts/verify-dist.mjs");
+    put("scripts/CLAUDE.md");
+    put("src/cli.ts");
+    put("src/tui/CLAUDE.md");
+    put("packages/pi-plugin/package.json");
+    put("packages/pi-plugin/src/gate.ts");
+    put("packages/pi-plugin/dist/gate.js");
+    put("packages/pi-plugin/assets/seed.md");
+    put("packages/pi-plugin/skills/x/SKILL.md");
+    put("packages/pi-plugin/node_modules/dep/index.js");
+    put("README.md");
+    const out = assembleReleaseContext(ctx);
+    made.push(out);
+    const staged = (rel: string): boolean => existsSync(join(out, rel));
+    for (const rel of [
+      "docker/Dockerfile",
+      "docker/Dockerfile.dockerignore",
+      "docker/entrypoint.sh",
+      "scripts/verify-dist.mjs",
+      "src/cli.ts",
+      "packages/pi-plugin/package.json",
+      "packages/pi-plugin/src/gate.ts",
+    ])
+      expect(staged(rel), rel).toBe(true);
+    for (const rel of [
+      "docker/scan/Dockerfile",
+      "scripts/CLAUDE.md",
+      "src/tui/CLAUDE.md",
+      "packages/pi-plugin/dist",
+      "packages/pi-plugin/assets",
+      "packages/pi-plugin/skills",
+      "packages/pi-plugin/node_modules",
+      "README.md",
+    ])
+      expect(staged(rel), rel).toBe(false);
+  });
+});
+
+// A daemon run from a checkout keeps its state, the sessions' pi home (the
+// reviewer's login), its wake drop-boxes and the rest under that checkout, and
+// the companion's workspace is the checkout by default, read-write. Each of the
+// daemon's dirs that is a directory there is covered by an empty tmpfs; the
+// companion's own channels inside one are bound back over the cover.
+describe("the daemon's dirs under the workspace", () => {
+  const base = mkdtempSync(join(tmpdir(), "companion-covers-"));
+  afterAll(() => rmSync(base, { recursive: true, force: true }));
+  /** The host's files, read-only, telling a directory from a link. */
+  const FS: CompanionFs = { ...READ_ONLY_FS, isDir: realCompanionFs.isDir! };
+
+  /** A checkout a daemon ran from: `dirs` made, `wt` a link (a dev's big disk). */
+  function checkout(name: string, dirs: string[]): string {
+    const ws = join(base, name);
+    for (const d of dirs) mkdirSync(join(ws, d), { recursive: true });
+    mkdirSync(join(base, `${name}-elsewhere`), { recursive: true });
+    symlinkSync(join(base, `${name}-elsewhere`), join(ws, "wt"));
+    return ws;
+  }
+
+  function over(
+    ws: string,
+    answers: Parameters<typeof fakeDocker>[0] = [],
+    ensureDirs: (paths: string[]) => void = noDirs,
+  ) {
+    const { runner, calls } = fakeDocker(answers);
+    const lc = new CompanionLifecycle({ ...CFG, repo_dir: ws }, runner, HOST_ENV, ensureDirs, FS);
+    lc.daemonCloneDir = "widget-app";
+    return { lc, calls };
+  }
+
+  const tmpfsOf = (argv: string[]): string[] => argv.filter((_, i) => argv[i - 1] === "--mount");
+  const volumesOf = (argv: string[]): string[] => argv.filter((_, i) => argv[i - 1] === "--volume");
+
+  // MUTATION: render a cover as `--volume :<dest>` in runArgv (drop the tmpfs
+  // branch) — docker would read an empty source as a volume name, and this fails.
+  it("covers each one that is a directory with an empty tmpfs, and binds the companion's channels back", () => {
+    const ws = checkout("ws1", ["state", "pihome", "inject/pr-7", "verdict", "widget-app/.git"]);
+    const argv = over(ws).lc.runArgv();
+    // in the daemon's own order (daemonDirNames); docker makes a
+    // tmpfs root's, 0755: only root can write it
+    expect(tmpfsOf(argv)).toEqual(
+      ["state", "verdict", "pihome", "inject", "widget-app"].map(
+        (n) => `type=tmpfs,dst=${CONTAINER.workspace}/${n}`,
+      ),
+    );
+    // its inject dir (the TUI's day-open and inbox items) and the rubric
+    // proposal store (its `land` skill writes, the TUI's feedback tab reads)
+    expect(volumesOf(argv)).toEqual(
+      expect.arrayContaining([
+        `${ws}/inject/${CFG.session}:${CONTAINER.workspace}/inject/${CFG.session}:rw`,
+        `${ws}/state/rubric:${CONTAINER.workspace}/state/rubric:rw`,
+      ]),
+    );
+    // the checkout itself is still the workspace, read-write
+    expect(volumesOf(argv)).toContain(`${ws}:${CONTAINER.workspace}:rw`);
+  });
+
+  // Docker makes a missing mount point on the host, root-owned (verified), and
+  // a package install's `<root>/<name>` must stay a link: placeDaemonState
+  // refuses a directory there. A tmpfs over a link lands on the link's target
+  // inside the container and leaves the link in view (verified), so a link is
+  // no cover either.
+  it("covers nothing that is absent or a link, and binds back no channel of an uncovered dir", () => {
+    const ws = checkout("ws2", ["pihome"]);
+    const argv = over(ws).lc.runArgv();
+    expect(tmpfsOf(argv)).toEqual([`type=tmpfs,dst=${CONTAINER.workspace}/pihome`]);
+    expect(volumesOf(argv).filter((v) => v.includes(`${CONTAINER.workspace}/`))).toEqual([]);
+    // a workspace no daemon ran in (the default lifecycle's) gets no cover at all
+    expect(tmpfsOf(lifecycle([]).lc.runArgv())).toEqual([]);
+  });
+
+  it("makes the channels it binds back as the user before a cold run, never leaving them to docker", async () => {
+    const ws = checkout("ws3", ["state", "inject"]);
+    const made: string[] = [];
+    const { lc, calls } = over(ws, [inspect("absent"), okFor("image"), okFor("run")], (p) =>
+      made.push(...p),
+    );
+    expect(await lc.ensureUp()).toBe("created");
+    const run = calls.find((c) => c[0] === "run")!;
+    expect(made).toEqual(
+      expect.arrayContaining([`${ws}/inject/${CFG.session}`, `${ws}/state/rubric`]),
+    );
+    expect(volumesOf(run)).toContain(`${ws}/state/rubric:${CONTAINER.workspace}/state/rubric:rw`);
+  });
+
+  // Bind mounts freeze at creation: a daemon dir made after the container was is
+  // in view until a recreate, so it counts as drift and the next start recreates.
+  it("treats a daemon dir that appeared after the container was made as mount drift", () => {
+    const ws = checkout("ws4", ["state"]);
+    const { lc } = over(ws);
+    const created = new Map(lc.expectedMounts());
+    expect(lc.mountDrift(created)).toEqual([]);
+    mkdirSync(join(ws, "pihome"));
+    expect(lc.mountDrift(created)).toEqual([`missing ${CONTAINER.workspace}/pihome`]);
   });
 });

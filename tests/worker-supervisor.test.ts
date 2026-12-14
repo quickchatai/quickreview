@@ -527,18 +527,22 @@ describe("the fences", () => {
     const row = r.submit();
     await r.sup.launch(row.id);
     await until(() => r.observed.some((o) => o.kind === "accepted"));
+    // The worker itself was served its spec.
+    expect(JSON.parse(r.out(row.id, "spec.json"))).toMatchObject({ command_id: row.id });
     const cap = r.caps.get(row.id)!;
-    const client = await IpcClient.connect({
-      socketPath: join(r.runDir, "q.sock"),
-      role: "worker",
-      commandId: row.id,
-      capability: cap,
-      generation: 1,
-    });
-    await expect(client.request("worker.spec")).resolves.toMatchObject({ command_id: row.id });
+    // Another process holding the worker's capability is not the worker.
+    await expect(
+      IpcClient.connect({
+        socketPath: join(r.runDir, "q.sock"),
+        role: "worker",
+        commandId: row.id,
+        capability: cap,
+        generation: 1,
+      }),
+    ).rejects.toMatchObject({ code: "forbidden" });
     const old = await IpcClient.connect({
       socketPath: join(r.runDir, "q.sock"),
-      role: "worker",
+      role: "shim",
       commandId: row.id,
       capability: cap,
       generation: 0,
@@ -553,7 +557,6 @@ describe("the fences", () => {
       generation: 1,
     });
     await expect(shim.request("worker.spec")).rejects.toMatchObject({ code: "forbidden" });
-    client.close();
     old.close();
     shim.close();
     r.sup.kill(row.id);
@@ -846,6 +849,36 @@ describe("[selfimprove] settlement and recovery keep their promises", () => {
       outcome: "failed",
     });
     expect(told[0]!.reason).toBeTruthy();
+  });
+});
+
+describe("[selfimprove] a lost answer's posts", () => {
+  // MUTATION: report `posted: 0` for a lost answer in tellLostAnswer again —
+  // the reply the daemon landed for the command reads as none, and this fails.
+  it("recovery tells the settled hook the posts the daemon landed for the command, not zero", async () => {
+    const r = await rig();
+    const row = r.sup.submit({ pr: 62, kind: "answer", round_no: null, payload: "hello" });
+    const other = r.sup.submit({ pr: 63, kind: "answer", round_no: null, payload: "hi" });
+    for (const c of [row, other])
+      r.store.claimSessionCommand(c.id, "tok", new Date().toISOString());
+    // The post ops' own audit (src/postops.ts): one reply landed for this
+    // command, one review was recorded in dry-run, one was refused, and another
+    // command posted on another PR.
+    const audit = (pr: number, command_id: string, op: string, outcome: string): void =>
+      r.store.logEvent("ipc_post", pr, { op, command_id, lease: "none", outcome });
+    audit(62, row.id, "post.reply", "posted");
+    audit(62, row.id, "post.review", "dryrun");
+    audit(62, row.id, "post.review", "blocked:head-moved");
+    audit(63, other.id, "post.reply", "posted");
+    const told: Array<{ command_id: string; posted: number | null }> = [];
+    const next = new WorkerSupervisor({
+      ...(r.sup["deps"] as ConstructorParameters<typeof WorkerSupervisor>[0]),
+      settled: (s) => told.push(s),
+    });
+    r.use(next);
+    await next.recover();
+    expect(told.find((t) => t.command_id === row.id)).toMatchObject({ posted: 1 });
+    expect(told.find((t) => t.command_id === other.id)).toMatchObject({ posted: 1 });
   });
 });
 

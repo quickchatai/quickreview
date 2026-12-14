@@ -273,6 +273,19 @@ describe("the home's runs", () => {
       known([]),
     );
   });
+
+  // MUTATION: return [] from allRuns (src/reviewdetach.ts) on any readdir
+  // error — an unreadable registry is a known nothing, and this fails.
+  it("a runs directory that can't be read is unknown, never a known nothing", async () => {
+    const home = registry();
+    // in the way of the runs directory: reading it fails, and not as absent
+    writeFileSync(join(home, "runs"), "not a directory");
+    const costs = await registryCosts(home, { now: () => NOW })();
+    expect(costs.kind).toBe("unknown");
+    expect(costs.kind === "unknown" ? costs.why : "").toMatch(
+      /^can't read the review runs in .*ENOTDIR/,
+    );
+  });
 });
 
 // ---- auto-review's half: the daemon's status ------------------------------
@@ -331,6 +344,39 @@ describe("auto-review's recorded costs", () => {
 
   it("unreadable text is unknown", () => {
     expect(snapshotSpend("{not json", NOW).kind).toBe("unknown");
+  });
+
+  // The daemon counts its day and month in the operations zone and names it
+  // (`spend_timezone`): the snapshot's day is read in that zone, and the
+  // home's own runs are summed on the same calendar.
+  // MUTATION: ignore spend_timezone in snapshotSpend (read the UTC day) — a
+  // snapshot written at 23:59 Tokyo on the 27th reads as today's at 00:30 on
+  // the 28th, and this fails.
+  it("a snapshot that names its zone is read on that zone's calendar, the home's runs too", async () => {
+    const at = Date.parse("2026-10-27T15:30:00Z"); // Oct 28 00:30 in Tokyo
+    const s = snap({
+      written_at: "2026-10-27T14:59:30.000Z", // Oct 27 23:59 in Tokyo: yesterday there
+      today_spend_usd: 4,
+      month_spend_usd: 6,
+      today_unknown_spend_rounds: 1,
+      month_unknown_spend_rounds: 2,
+      spend_timezone: "Asia/Tokyo",
+    });
+    expect(snapshotSpend(s, at)).toEqual(
+      known({ today: 0, month: 6, todayUnknown: 0, monthUnknown: 2, timeZone: "Asia/Tokyo" }),
+    );
+    // The home's run at 15:10 UTC is Oct 28 00:10 in Tokyo: today on the
+    // daemon's calendar, though the UTC day is still the 27th.
+    const port = spendPort(
+      {
+        home: async () => known([{ at: Date.parse("2026-10-27T15:10:00Z"), usd: 1 }]),
+        auto: async (n) => snapshotSpend(s, n),
+      },
+      () => at,
+    );
+    expect(await port.totals()).toEqual(
+      known({ today: 1, month: 7, todayUnknown: 0, monthUnknown: 2 }),
+    );
   });
 });
 
@@ -399,5 +445,19 @@ describe("auto-review's costs on this machine's stack", () => {
   it("Docker that does not answer is unknown", async () => {
     const r = await composeAutoSpend({ root: "/app", runner: docker({ psFails: true }) })(NOW);
     expect(r.kind).toBe("unknown");
+  });
+
+  // The Docker-wrapper home runs in a container with no docker CLI: the
+  // host's daemon may have run for months, and its history is out of reach,
+  // not absent.
+  // MUTATION: drop the inContainer branch in daemonSnapshot — this fails.
+  it("no docker CLI inside a container is unknown, never nothing", async () => {
+    const r = await composeAutoSpend({
+      root: "/app",
+      runner: docker({ missing: true }),
+      inContainer: true,
+    })(NOW);
+    expect(r.kind).toBe("unknown");
+    expect(r.kind === "unknown" ? r.why : "").toMatch(/container/);
   });
 });

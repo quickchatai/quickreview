@@ -31,7 +31,10 @@ import {
   scanSdkCases,
   sdkCaseRunner,
 } from "../src/engine/caserunner-sdk.js";
-import { SCAN_CASE_AUTH_BUDGET_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import {
+  SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
+} from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { MODEL_CHOICE_FILE } from "@quickchatai/pi-quickreview/src/modelchoice.js";
 import type { ModelRoute } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -57,6 +60,9 @@ import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 useOfflineGuard({ loopback: true });
 
 const ROOT = resolve(import.meta.dirname, "..");
+/** What the clone route's scan container adds beside the mounted login
+ * (src/scanbox.ts `loginEnvArgv`): the login is the companion's. */
+const COMPANION = { [SCAN_COMPANION_LOGIN_ENV]: "1" };
 const PI_BIN = join(ROOT, "node_modules", ".bin", "pi");
 
 const AGENT = (model: string): string =>
@@ -440,8 +446,12 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     expect(scanAuthSource({ QCR_SCAN_AUTH_SRC: "/mnt/pi", PI_CODING_AGENT_DIR: "/x" })).toBe(
       "/mnt/pi",
     );
-    expect(scanAuthSource({ PI_CODING_AGENT_DIR: "/x" })).toBe("/x");
+    // The home fallback is piAgentDir's, the one rule. MUTATION: spell `".pi", "agent"` in src/engine/caserunner-sdk.ts — this fails.
     expect(scanAuthSource({ HOME: "/h" })).toBe("/h/.pi/agent");
+    expect(readFileSync(join(__dirname, "..", "src/engine/caserunner-sdk.ts"), "utf8")).not.toMatch(
+      /"\.pi",\s*"agent"/,
+    );
+    expect(scanAuthSource({ PI_CODING_AGENT_DIR: "/x" })).toBe("/x");
   });
 
   it("re-reads the login for every case and never writes it back", async () => {
@@ -451,8 +461,9 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     writeFileSync(authFile, login(Date.now() + 3 * 3_600_000));
     chmodSync(authFile, 0o400);
     const expired: string[] = [];
-    const { cases, made } = driver({ PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src }, (r) =>
-      expired.push(r),
+    const { cases, made } = driver(
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src, ...COMPANION },
+      (r) => expired.push(r),
     );
     const signal = new AbortController().signal;
     const first = await cases.run(spec, signal);
@@ -476,17 +487,33 @@ describe("the driver's host: a login per case, refused and read-only", () => {
   it("a missing login stops the run with the fix", async () => {
     const expired: string[] = [];
     const { cases, made } = driver(
-      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: join(dir, "none") },
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: join(dir, "none"), ...COMPANION },
       (r) => expired.push(r),
     );
     const out = await cases.run(spec, new AbortController().signal);
-    expect(out).toMatchObject({ ok: false, reason: expect.stringMatching(/no pi login/) });
+    expect(out).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/no pi login.*qcr scan login/),
+    });
     expect(expired).toHaveLength(1);
     expect(made).toHaveLength(0);
+    // The release wrapper's mounted login: stopped the same, its own way in.
+    // MUTATION: key the no-route refusal on the companion marker (`sandboxed`)
+    // instead of the mount in scanSdkCases — the wrapper's case is not
+    // stopped and this fails.
+    const wrapped: string[] = [];
+    const wrap = driver({ PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: join(dir, "none") }, (r) =>
+      wrapped.push(r),
+    );
+    const w = await wrap.cases.run(spec, new AbortController().signal);
+    expect(w).toMatchObject({ ok: false, reason: expect.stringMatching(/Run `qcr login`/) });
+    expect((w as { reason: string }).reason).not.toMatch(/companion|qcr scan login/);
+    expect(wrapped).toHaveLength(1);
+    expect(wrap.made).toHaveLength(0);
   });
 
   // MUTATION: refuse a case with no login file outside the sandbox too (drop
-  // `sandboxed &&` from the no-route refusal in scanSdkCases) — the first
+  // `mounted &&` from the no-route refusal in scanSdkCases) — the first
   // case is refused with "no model credential" and this fails.
   // MUTATION: drop `authEnv` from the host scanSdkCases builds — pi looks in
   // the test process's env, finds no key, and this fails.
@@ -738,7 +765,7 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     };
     const expired: string[] = [];
     const { cases, made } = driver(
-      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src, ...COMPANION },
       (r) => expired.push(r),
       () => onAnthropic,
     );
@@ -752,6 +779,51 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     ]);
     expect((out as { reason: string }).reason).toBe(expired[0]);
     expect(made).toHaveLength(0);
+    // Over the release wrapper's mounted login the run stops just the same,
+    // in words that name no companion and send nobody to `qcr scan login`.
+    const wrapped: string[] = [];
+    const wrap = driver(
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      (r) => wrapped.push(r),
+      () => onAnthropic,
+    );
+    expect(await wrap.cases.run(spec, new AbortController().signal)).toMatchObject({
+      ok: false,
+      cost_usd: 0,
+    });
+    expect(wrapped).toHaveLength(1);
+    expect(wrapped[0]).toMatch(/Anthropic/);
+    expect(wrapped[0]).not.toMatch(/companion|qcr scan login/);
+    expect(wrap.made).toHaveLength(0);
+  });
+
+  // A lens may pin a provider of its own. When that provider's login was left
+  // out as too short, the pin is refused as such, never moved to another
+  // provider that serves the same id.
+  // MUTATION: hand a case's host the route without the case's skipped logins
+  // (drop `skipped` from the `route` in scanSdkCases' hostOptions) — the
+  // lens pinned to anthropic/m runs on faux/m, and this fails.
+  it("with a route, a lens pinned to a provider whose login is too short is refused, not moved", async () => {
+    const src = join(dir, "src-agent");
+    mkdirSync(src);
+    // The faux key lasts; the anthropic login ends inside the case.
+    writeFileSync(join(src, "auth.json"), login(Date.now() + 60_000));
+    const expired: string[] = [];
+    const { cases, made } = driver(
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      (r) => expired.push(r),
+      () => FAUX_ROUTE,
+    );
+    // The lens pins the short login's provider, at an id the faux provider serves.
+    writeFileSync(join(agentsDir, "pass-survey.md"), AGENT("anthropic/m"));
+    const out = await cases.run(spec, new AbortController().signal);
+    expect(out, JSON.stringify(out)).toMatchObject({ ok: false, cost_usd: 0 });
+    expect((out as { reason: string }).reason).toMatch(
+      /the anthropic login expires at .*nothing here renews it/,
+    );
+    // The route's own credential is good: the scan is not stopped.
+    expect(expired).toEqual([]);
+    expect(made).toHaveLength(1);
   });
 
   // MUTATION: drop the `scanLoginGone` refusal in scanSdkCases — every case
@@ -766,7 +838,7 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     );
     const boxed: string[] = [];
     const box = driver(
-      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src, ...COMPANION },
       (r) => boxed.push(r),
       () => FAUX_ROUTE,
     );
@@ -777,6 +849,19 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     expect(boxed).toEqual([scanLoginGone(FAUX_ROUTE, { src, sandboxed: true })]);
     expect(boxed[0]).toMatch(/the Faux credential the companion's pi held .*run `qcr scan login`/);
     expect(box.made).toHaveLength(0);
+    // The release wrapper's mounted login is signed in with `qcr login`.
+    // MUTATION: take `sandboxed` for the words from QCR_SCAN_AUTH_SRC alone in
+    // scanSdkCases — the wrapper's run is sent to `qcr scan login` and this fails.
+    const wrapped: string[] = [];
+    const wrap = driver(
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      (r) => wrapped.push(r),
+      () => FAUX_ROUTE,
+    );
+    expect(await wrap.cases.run(spec, new AbortController().signal)).toMatchObject({ ok: false });
+    expect(wrapped).toEqual([scanLoginGone(FAUX_ROUTE, { src, sandboxed: false })]);
+    expect(wrapped[0]).toMatch(/run `qcr login`, then start/);
+    expect(wrap.made).toHaveLength(0);
     // On the host the login is the person's own pi's.
     const hosted: string[] = [];
     const host = driver(
@@ -916,11 +1001,21 @@ describe("the scan's route", () => {
     expect(none.result).toEqual({ ok: false, refusal: { code: "no-credential" } });
     expect(none.refusal).toMatch(/pi has no model credential .*Run `qcr login`/);
     const boxed = await scanRoute({
-      env: { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      env: { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src, ...COMPANION },
       tmpDir: join(dir, "route-tmp"),
       configureModels: providers() as never,
     });
     expect(boxed.refusal).toMatch(/no pi login in the companion's pi home .*run `qcr scan login`/);
+    // The release wrapper's container: a mounted login, not the companion's.
+    // MUTATION: take `sandboxed` from QCR_SCAN_AUTH_SRC alone in scanRoute —
+    // the wrapper's preview says `qcr scan login` and this fails.
+    const wrapped = await scanRoute({
+      env: { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      tmpDir: join(dir, "route-tmp"),
+      configureModels: providers() as never,
+    });
+    expect(wrapped.refusal).toMatch(/Run `qcr login`/);
+    expect(wrapped.refusal).not.toMatch(/companion|qcr scan login/);
   });
 
   // The read waits out a login that is being rewritten before it gives up.

@@ -29,23 +29,38 @@
 //   QCR_DEBUG_LENS_DIR   where the lens ledger and the lens JSONLs are kept
 //   QCR_DEBUG_STUB_FILE  the reviewer stub the lens passes carry, when the cwd
 //                     (the production tree) holds none of its own
+//   QCR_DEBUG_LIVE_ROUND  the round's number. The main session's events then go to
+//                     the round's LiveEvent log, `<QCR_SANDBOX_ROOT>/state/live/
+//                     pr-<QCR_PR>/r<k>/main.jsonl`, the one a worker's round keeps,
+//                     and the pane's entry projects it into the round-progress
+//                     snapshot the daemon reads before a post (src/requiredpasses.ts)
 //   QCR_IPC_CAP_FD    the fd of the round's capability. pi's own bash tool starts each
 //                     command with nothing but stdio, so the extension registers a bash
 //                     tool in its place that hands the fd on: the post shims read the
 //                     capability from it for every post
+//
+// Both routes set
+//
+//   QCR_DEBUG_BASH_ALLOWLIST     the model's bash gets its env from an allowlist over
+//                     this pi's own (extensions/pane-bash.ts), in place of pi's own
+//                     bash, which hands a command this pi's whole env. `=1` on the
+//                     one-shot route (src/engine/debugpi.ts): a round's, as an engine
+//                     round's main session has it. `=bot` in the daemon's pane (the
+//                     takeover's env, src/takeoverpi.ts, which src/debugroundpi.ts
+//                     builds on): the reviewer's, the bot main session's. Either pi
+//                     is started on the model env of the install's secrets dir, which
+//                     its credential lookup reads: a provider key there reaches no
+//                     command (and bash-guard refuses /proc/<pid>/environ)
 //
 // Not loaded by the tmux bot or by `qcr open`. VERIFY-ON-PIN: registerCommand,
 // sendUserMessage, registerTool replacing the built-in bash, and the session_shutdown
 // event, as in extensions/inject-bridge.ts.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-  createBashToolDefinition,
-  type ExtensionAPI,
-  type ExtensionFactory,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { DispatcherOutcome } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
+import { openRoundSink } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
+import type { LiveSink } from "@quickchatai/pi-quickreview/src/live/writer.js";
 import { capabilityFdOf } from "@quickchatai/pi-quickreview/src/engine/capfd.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import {
@@ -53,19 +68,23 @@ import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
-import { inheritingBashOperations } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
+import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { launchWave, type WaveRow } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import {
   planLaunch,
   type LaunchUnit,
 } from "@quickchatai/pi-quickreview/src/engine/lens/launch-plan.js";
 import type { LensRunConfig } from "@quickchatai/pi-quickreview/src/engine/lens/runlens.js";
+import type { Permits } from "@quickchatai/pi-quickreview/src/engine/lens/permits.js";
+import { connectFromEnv, hasIpcEnv } from "../src/ipc/client.js";
+import { brokerPermits, type PermitRequester } from "../src/ipc/permits.js";
 import {
   interactiveHostFor,
   interactiveLensBoard,
   lensWarnTo,
   type InteractiveLens,
 } from "@quickchatai/pi-quickreview/extensions/lens.js";
+import { DEBUG_BASH_ALLOWLIST_ENV, bashAllowOf, paneBashEnv, paneBashTool } from "./pane-bash.js";
 
 /** The command that starts the round. */
 export const DEBUG_ROUND_COMMAND = "qcr-round";
@@ -77,13 +96,17 @@ export const DEBUG_STATUS_ENV = "QCR_DEBUG_STATUS_FILE";
 export const DEBUG_PACK_ENV = "QCR_DEBUG_PACK_FILE";
 export const DEBUG_LENS_DIR_ENV = "QCR_DEBUG_LENS_DIR";
 export const DEBUG_STUB_ENV = "QCR_DEBUG_STUB_FILE";
+export const DEBUG_LIVE_ROUND_ENV = "QCR_DEBUG_LIVE_ROUND";
+/** Names the allowlist the model's bash draws its env from (`bashAllow`). */
+export { DEBUG_BASH_ALLOWLIST_ENV };
 
 export { capabilityFdOf };
 
-/** What the model's bash may draw from the env on a round (the same allowlist
- * as packages/pi-plugin/src/engine/roundsdk.ts BASH_ENV_ALLOW; tests/debug-pi.test.ts pins them equal.
- * An extension may not import the SDK host, so the list is spelled here). */
-export const DEBUG_BASH_ENV_ALLOW = ["GIT_*", "QCR_*"] as const;
+/** What a lens pass's bash may draw from the env on a round, and the one-shot main
+ * session's: a round's (packages/pi-plugin/src/engine/bashenv.ts BASH_ENV_ALLOW,
+ * the list the SDK host's rounds read; an extension may not import the SDK host,
+ * so it is read from the leaf). */
+export const DEBUG_BASH_ENV_ALLOW = BASH_ENV_ALLOW;
 
 /** The reviewer stub's name in the round's cwd (src/hostroute.ts names it; the
  * context-files fences list the files that spell it). */
@@ -101,10 +124,18 @@ export interface DebugRoundOptions {
   /** The capability fd the model's commands inherit (a round that posts through the
    * daemon). Omitted: pi's own bash tool, which hands a command nothing but stdio. */
   capFd?: number;
+  /** The allowlist the model's bash draws its env from over this pi's own
+   * (`debugBashEnv`), never the whole of it: a provider key in this pi's env, which
+   * its credential lookup reads, reaches no command. Omitted: the env pi's own bash
+   * hands a command, this pi's whole env. */
+  bashAllow?: readonly string[];
   /** The cwd the replacement bash tool runs commands in, and the sandbox root the
    * planned wave falls back to when `env` names none. Default: the process's own
    * (".", resolved when a command starts); no wave fallback. */
   cwd?: string;
+  /** The round's LiveEvent log: every event of the main session is fed to it, and it
+   * is closed with the session. Omitted: the round keeps none. */
+  live?: LiveSink;
   now?: () => Date;
 }
 
@@ -139,60 +170,101 @@ export function patchStatus(file: string, patch: Partial<DebugStatus>): void {
   }
 }
 
+/** The env of one of the model's bash commands under `bashAllow`: what pi would
+ * hand it (this pi's env and its session names), filtered by `allow` (a round's
+ * when not named, as an engine round's main session gets it, pisdk.ts). */
+export function debugBashEnv(
+  piEnv: Readonly<Record<string, string | undefined>>,
+  allow: readonly string[] = DEBUG_BASH_ENV_ALLOW,
+): Record<string, string> {
+  return paneBashEnv(piEnv, allow);
+}
+
 /** The factory: the lens tools, the command and the shutdown that ends the wave. */
 export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
   return (pi: ExtensionAPI): void => {
     // the factory registers synchronously; its type allows a promise
     void o.lens.factory(pi);
-    if (o.capFd !== undefined && typeof pi.registerTool === "function")
-      pi.registerTool(
-        createBashToolDefinition(o.cwd ?? ".", {
-          operations: inheritingBashOperations([o.capFd]),
-        }) as unknown as ToolDefinition,
-      );
+    // pi's own bash in its place, when the round asks for more than it gives.
+    if (
+      (o.capFd !== undefined || o.bashAllow !== undefined) &&
+      typeof pi.registerTool === "function"
+    )
+      pi.registerTool(paneBashTool({ cwd: o.cwd ?? ".", allow: o.bashAllow, capFd: o.capFd }));
     const now = o.now ?? ((): Date => new Date());
     const status: DebugStatus = { version: 1, state: "waiting", wave: [], wave_settled: 0 };
     const write = (): void => patchStatus(o.statusFile, status);
     const stop = new AbortController();
     write();
+    const live = o.live;
+    if (live !== undefined) {
+      // The events a worker's session feeds its round's log (src/engine/botsdk.ts),
+      // which the round-progress projection reads.
+      const feed = (event: unknown): void => live.feed(event);
+      pi.on("agent_start", feed);
+      pi.on("agent_end", feed);
+      pi.on("agent_settled", feed);
+      pi.on("turn_start", feed);
+      pi.on("turn_end", feed);
+      pi.on("message_start", feed);
+      pi.on("message_update", feed);
+      pi.on("message_end", feed);
+      pi.on("tool_execution_start", feed);
+      pi.on("tool_execution_update", feed);
+      pi.on("tool_execution_end", feed);
+    }
     pi.on("session_shutdown", () => {
       // The pi is going: whatever the wave still runs goes with it.
       stop.abort();
+      live?.close();
     });
     pi.registerCommand(DEBUG_ROUND_COMMAND, {
       description:
         "Start this debug round: launch the planned lens wave, then send the round order",
       handler: async (_args, ctx) => {
-        if (status.state === "started") {
+        if (status.state === "started" && status.order_sent_at !== undefined) {
           ctx.ui.notify("The round has already started.", "info");
           return;
         }
-        status.state = "started";
-        status.started_at = now().toISOString();
-        o.lens.wave.clear();
-        let rows: WaveRow[] = [];
-        if (o.tasksDir !== null) {
-          const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
-          if (plan.ok) {
-            const units: LaunchUnit[] = plan.units;
-            rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
-            status.wave = units.map((u) => u.agent);
-          } else status.wave_error = plan.error.slice(0, 300);
+        if (status.state !== "started") {
+          status.state = "started";
+          status.started_at = now().toISOString();
+          o.lens.wave.clear();
+          let rows: WaveRow[] = [];
+          if (o.tasksDir !== null) {
+            const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
+            if (plan.ok) {
+              const units: LaunchUnit[] = plan.units;
+              rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
+              status.wave = units.map((u) => u.agent);
+            } else status.wave_error = plan.error.slice(0, 300);
+          }
+          for (const row of rows)
+            void row.done.then(() => {
+              status.wave_settled += 1;
+              write();
+            });
+          ctx.ui.notify(
+            rows.length > 0
+              ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
+              : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
+            status.wave_error ? "warning" : "info",
+          );
         }
-        for (const row of rows)
-          void row.done.then(() => {
-            status.wave_settled += 1;
-            write();
-          });
+        // The wave is out once; a refused order is the one step a second
+        // /qcr-round repeats (the status keeps no order_sent_at until pi took it).
+        try {
+          pi.sendUserMessage(o.order);
+        } catch (err) {
+          write();
+          ctx.ui.notify(
+            `The round order was not sent (${String(err)}); run /${DEBUG_ROUND_COMMAND} again to retry it.`,
+            "error",
+          );
+          return;
+        }
         status.order_sent_at = now().toISOString();
         write();
-        ctx.ui.notify(
-          rows.length > 0
-            ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
-            : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
-          status.wave_error ? "warning" : "info",
-        );
-        pi.sendUserMessage(o.order);
       },
     });
   };
@@ -224,16 +296,68 @@ export function lensAdjust(o: {
   });
 }
 
+/** A bot debug round's main-session LiveEvent log, the one a worker's round keeps
+ * (`openRoundSink` under `pr-<n>`, round `k`), when the env names the round
+ * (`QCR_DEBUG_LIVE_ROUND`), the PR (`QCR_PR`) and the root (`QCR_SANDBOX_ROOT`).
+ * Undefined on any other debug round (the one-shot route keeps its own). */
+export function debugLiveSink(
+  env: Readonly<Record<string, string | undefined>>,
+): LiveSink | undefined {
+  const round = env[DEBUG_LIVE_ROUND_ENV];
+  const pr = env["QCR_PR"];
+  const root = env["QCR_SANDBOX_ROOT"];
+  if (round === undefined || !/^\d+$/.test(round) || pr === undefined || !/^[1-9]\d*$/.test(pr))
+    return undefined;
+  if (root === undefined || root === "") return undefined;
+  const key = `pr-${pr}`;
+  try {
+    return openRoundSink(
+      { root, key, round: Number(round) },
+      { pr: Number(pr), session: key },
+      env,
+      (m) => console.error(`debug-round: ${m}`),
+    );
+  } catch (err) {
+    console.error(`debug-round: the round's live log was not opened: ${String(err)}`);
+    return undefined;
+  }
+}
+
 /** The debug round a pi loaded by path runs: the order, stub, pack, status file,
  * lens dir and capability fd all come from `env`, the cwd from `cwd`, the home
  * from `homeDir`. The env
  * shim is extensions/cli/debug-round.ts. */
+/** The lens passes' permit port on the bot's debug round: the daemon's broker,
+ * so a debug round counts against the one global ceiling and waits for the same
+ * grant stagger as a worker's lenses. The connection is made on the first
+ * pass, as the command's worker (the pane's pi is the round's host, so the
+ * capability's worker hello is its own). A round with no IPC env (the one-shot
+ * route) has no daemon and keeps its local semaphore; a connection the daemon
+ * refuses fails the pass that asked, loudly, rather than running it uncounted. */
+export function debugPermitPort(
+  env: Readonly<Record<string, string | undefined>>,
+  warn: (line: string) => void,
+  connect: (env: Readonly<Record<string, string | undefined>>) => Promise<PermitRequester> = (e) =>
+    connectFromEnv("worker", e),
+): Permits | undefined {
+  if (!hasIpcEnv(env)) return undefined;
+  let port: Promise<Permits> | undefined;
+  return {
+    async acquire(lensId, weight, signal) {
+      port ??= connect(env).then((client) => brokerPermits(client, warn));
+      return (await port).acquire(lensId, weight, signal);
+    },
+  };
+}
+
 export function activateDebugRound(
   pi: ExtensionAPI,
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
   /** The user's home (the lens host's tool fence keeps its `.pi` out). */
   homeDir?: string,
+  /** How the daemon's permit broker is reached (tests hand a fake). */
+  connectIpc?: (env: Readonly<Record<string, string | undefined>>) => Promise<PermitRequester>,
 ): void {
   const orderFile = env[DEBUG_ORDER_ENV];
   if (orderFile === undefined || typeof pi.registerCommand !== "function") {
@@ -268,16 +392,24 @@ export function activateDebugRound(
       patchStatus(statusFile, { dispatcher: host.dispatcher });
       return host;
     },
-    (config) =>
-      lensWarnTo((line) => console.error(line))(lensAdjust({ cwd, lensDir, stub, pack })(config)),
+    (config) => {
+      const warn = (line: string): void => console.error(line);
+      const permitPort = debugPermitPort(env, warn, connectIpc);
+      const adjusted = lensWarnTo(warn)(lensAdjust({ cwd, lensDir, stub, pack })(config));
+      return permitPort === undefined ? adjusted : { ...adjusted, permitPort };
+    },
   );
+  const live = debugLiveSink(env);
+  const bashAllow = bashAllowOf(env);
   void createDebugRound({
     lens,
     order: readFileSync(orderFile, "utf8"),
     tasksDir: env[DEBUG_TASKS_ENV] ?? null,
     env,
     statusFile,
+    ...(live !== undefined ? { live } : {}),
     ...(capFd !== null ? { capFd } : {}),
+    ...(bashAllow !== undefined ? { bashAllow } : {}),
     cwd,
   })(pi);
 }

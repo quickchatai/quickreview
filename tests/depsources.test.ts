@@ -2047,6 +2047,38 @@ describe("selfscan2: bounded scanning and archive work", () => {
     LINEAR_HANG_GUARD_MS,
   );
 
+  /**
+   * MUTATION: spread-copy the name's ranges per spec in addYarnBlock, or
+   * `includes` over an array in addLink — this fails: the ratio is ~factor².
+   */
+  it(
+    "lockfile parsing is linear: one name linked from many workspaces, or listed many times in one yarn header",
+    () => {
+      const links = (n: number) =>
+        JSON.stringify({
+          lockfileVersion: 3,
+          packages: Object.fromEntries(
+            Array.from({ length: n }, (_, i) => [`ws/${i}/node_modules/shared`, { link: true }]),
+          ),
+        });
+      const sl = measureScaling(
+        (t: string) => void parsePackageLock(t),
+        links(2_000),
+        links(20_000),
+      );
+      expect(sl.ratio, JSON.stringify(sl)).toBeLessThan(LINEAR_RATIO_CEILING_10X);
+      const header = (n: number) =>
+        `${Array.from({ length: n }, (_, i) => `"dup@^1.${i}.0"`).join(", ")}:\n  version "1.0.0"\n`;
+      const sy = measureScaling(
+        (t: string) => void parseYarnLock(t),
+        header(2_000),
+        header(20_000),
+      );
+      expect(sy.ratio, JSON.stringify(sy)).toBeLessThan(LINEAR_RATIO_CEILING_10X);
+    },
+    LINEAR_HANG_GUARD_MS,
+  );
+
   it("zip: entries that replay one compressed range are refused before the inflate work multiplies", () => {
     const payload = Buffer.from("x = 1  # " + "0123456789abcdef".repeat(200) + "\n");
     const names = ["a.py", "b.py", "c.py", "d.py"];

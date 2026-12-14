@@ -413,6 +413,7 @@ function followUp(
   files: PrFileEntry[],
   delta: PrFileEntry[],
   sec: PlanSecurityInputs = {},
+  sweepOwed = false,
 ) {
   const whole = files.map((f) => ({ ...f, additions: 200 }));
   const dfiles = delta.map(deltaFile);
@@ -431,7 +432,7 @@ function followUp(
     ecosystem: DJANGO_ECOSYSTEM,
     styleGuide: [],
     ciLinters: [],
-    sweepOwed: () => false,
+    sweepOwed: () => sweepOwed,
   });
 }
 
@@ -532,6 +533,16 @@ describe("a follow-up round's security facts", () => {
     if (elsewhere.kind !== "delta") return;
     expect(familyRows(elsewhere.decision.plan)).toEqual([]);
     expect(elsewhere.decision.plan.post_plan).toBeUndefined();
+
+    // The owed sweep runs the family rows of the whole PR's plan, so the
+    // chain's compose rides the delta plan to read their leads.
+    // MUTATION: drop the sweep's compose carry in planFollowUp — this fails.
+    const swept = followUp(fixture, [VIEWS, PLAIN], [PLAIN], sec, true);
+    expect(swept.kind).toBe("delta");
+    if (swept.kind !== "delta") return;
+    expect(familyRows(swept.decision.plan)).toEqual([]);
+    expect(swept.decision.sweepPlan?.some((r) => r.lens === "pass-sec-authn-coverage")).toBe(true);
+    expect(swept.decision.plan.post_plan?.map((r) => r.strategy)).toEqual(["compose"]);
 
     const touched = followUp(fixture, [VIEWS, PLAIN], [VIEWS], sec);
     expect(touched.kind).toBe("delta");

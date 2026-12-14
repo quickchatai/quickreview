@@ -2,7 +2,7 @@
 // failure and an honest health classification — the TUI never silently shows
 // old truth.
 import type { StatusSnapshot } from "../state.js";
-import type { TuiConfig } from "../config.js";
+import { tuiPollIntervalS, type TuiConfig } from "../config.js";
 import { resolveLayout } from "./layout.js";
 import { statusArgv, type SshRunner } from "./remote.js";
 
@@ -125,7 +125,7 @@ export class Poller {
 
   nextDelayMs(): number {
     const backoff = Math.min(Math.max(this.state.consecutiveFailures, 1), 5);
-    return this.cfg.poll_interval_s * 1000 * backoff;
+    return tuiPollIntervalS(this.cfg) * 1000 * backoff;
   }
 
   start(): void {

@@ -48,3 +48,53 @@ export function tomlValueAt(document: unknown, section: string, key: string): un
     ? (table as Record<string, unknown>)[key]
     : undefined;
 }
+
+/** For each line of a TOML text, whether it begins inside a multi-line
+ * value: a multi-line string (`"""…"""` or `'''…'''`), or an array or inline
+ * table opened on an earlier line and not yet closed. Such a line is value
+ * content: a `[` that leads it opens no table. A line that starts with `[`
+ * outside any value is a table header, and its brackets open nothing.
+ * Comments and one-line strings are skipped, so a quote or a bracket inside
+ * either opens nothing. */
+export function linesInMultilineValue(lines: readonly string[]): boolean[] {
+  const out: boolean[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  for (const line of lines) {
+    out.push(quote !== null || depth > 0);
+    if (quote === null && depth === 0 && /^\s*\[/.test(line)) continue;
+    let i = 0;
+    while (i < line.length) {
+      if (quote !== null) {
+        if (quote === '"""' && line[i] === "\\") i += 2;
+        else if (line.startsWith(quote, i)) {
+          // Up to two more quote characters still close it (`""""`).
+          i += 3;
+          for (let extra = 0; extra < 2 && line[i] === quote[0]; extra++) i++;
+          quote = null;
+        } else i++;
+        continue;
+      }
+      const ch = line[i]!;
+      if (ch === "#") break;
+      if (ch === '"' || ch === "'") {
+        if (line.startsWith(ch.repeat(3), i)) {
+          quote = ch.repeat(3);
+          i += 3;
+          continue;
+        }
+        for (i++; i < line.length && line[i] !== ch; i++) if (ch === '"' && line[i] === "\\") i++;
+      } else if (ch === "[" || ch === "{") depth++;
+      else if ((ch === "]" || ch === "}") && depth > 0) depth--;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** Matches `dry_run` as a whole word — assignments, inline tables, whatever
+ * shape a patch smuggles it in. The one definition the wizard's edit guard
+ * (steps/configfill.ts) and the TUI's proposal guard (tui/proposals.ts) share.
+ * A comment merely mentioning dry_run also trips it; that false positive is
+ * safe, the false negative is not. */
+export const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;

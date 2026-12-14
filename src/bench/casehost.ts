@@ -13,11 +13,19 @@
 // included, the pipe closes and the host takes its own process group down
 // (`exitWithParent`). Without that, a plain `bench.sh review --concurrency N`
 // whose parent was killed would leave its hosts and their lens children running.
+//
+// A host's timed commands (git, exec.ts `run`) lead process groups of their
+// own, which the kill of the host's group does not reach. The host reports each
+// one in a file the pool names (`COMMAND_GROUPS_ENV`), and whoever ends the
+// host stops the ones still running too.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { safeId, type BenchCase } from "./aacr.js";
+import { COMMAND_GROUPS_ENV } from "./exec.js";
 import {
   clearAttemptFiles,
   recordHostFailure,
@@ -89,6 +97,8 @@ export function caseHostArgv(
 export function exitWithParent(
   stdin: Readable & { isTTY?: boolean } = process.stdin,
   orphaned: () => void = () => {
+    const groups = process.env[COMMAND_GROUPS_ENV];
+    if (groups) for (const g of runningCommandGroups(groups)) killGroup(g, "SIGKILL");
     killGroup(process.pid, "SIGKILL");
     process.exit(1);
   },
@@ -99,8 +109,30 @@ export function exitWithParent(
   stdin.resume();
 }
 
-/** Every host process alive, so the parent can take them down with it. */
-const live = new Set<number>();
+/** Every host process alive, with the file its timed commands' groups are
+ * reported in, so the parent can take them down with it. */
+const live = new Map<number, string | undefined>();
+
+/** The process groups reported started and not yet ended in a host's report
+ * file (exec.ts `COMMAND_GROUPS_ENV`). None when the file cannot be read. */
+export function runningCommandGroups(file: string): number[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const running = new Set<number>();
+  for (const line of text.split("\n")) {
+    const m = /^([+-])(\d+)$/.exec(line.trim());
+    if (!m) continue;
+    const pgid = Number(m[2]);
+    if (pgid <= 1) continue;
+    if (m[1] === "+") running.add(pgid);
+    else running.delete(pgid);
+  }
+  return [...running];
+}
 
 function killGroup(pid: number, signal: NodeJS.Signals): void {
   try {
@@ -117,7 +149,10 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 
 /** Stops every case host still running (the parent is ending). */
 export function killCaseHosts(signal: NodeJS.Signals = "SIGKILL"): void {
-  for (const pid of live) killGroup(pid, signal);
+  for (const [pid, groups] of live) {
+    killGroup(pid, signal);
+    if (groups) for (const g of runningCommandGroups(groups)) killGroup(g, signal);
+  }
 }
 
 export interface CaseHostOptions {
@@ -136,20 +171,29 @@ export interface CaseHostOptions {
  * stderr are the parent's own, so its log lines read as the parent's. */
 export function runCaseHost(argv: readonly string[], o: CaseHostOptions): Promise<HostEnd> {
   return new Promise((resolve) => {
+    // The host's report of its timed commands' process groups, created empty;
+    // a host started without one reports nothing.
+    let groups: string | undefined = join(tmpdir(), `qcr-case-host-${randomUUID()}.groups`);
+    try {
+      writeFileSync(groups, "", { mode: 0o600 });
+    } catch {
+      groups = undefined;
+    }
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(o.node ?? process.execPath, [...(o.execArgv ?? []), o.entry, ...argv], {
-        env: o.env ?? process.env,
+        env: { ...(o.env ?? process.env), ...(groups ? { [COMMAND_GROUPS_ENV]: groups } : {}) },
         // stdin is the pipe a host watches to learn its parent has died.
         stdio: ["pipe", "inherit", "inherit"],
         detached: true,
       });
     } catch (e) {
+      if (groups) rmSync(groups, { force: true });
       resolve({ code: null, signal: null, timedOut: false, spawnError: String(e) });
       return;
     }
     const pid = child.pid;
-    if (pid !== undefined) live.add(pid);
+    if (pid !== undefined) live.set(pid, groups);
     let timedOut = false;
     let hard: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
@@ -169,6 +213,11 @@ export function runCaseHost(argv: readonly string[], o: CaseHostOptions): Promis
         live.delete(pid);
         // Whatever the host left running in its group goes with it.
         killGroup(pid, "SIGKILL");
+      }
+      // And every timed command it started and did not see end.
+      if (groups) {
+        for (const g of runningCommandGroups(groups)) killGroup(g, "SIGKILL");
+        rmSync(groups, { force: true });
       }
       resolve(e);
     };
@@ -247,6 +296,12 @@ export async function reviewCaseHosted(
   );
 }
 
+/** The model time one judged case may take: its `rounds` run one after
+ * another, each with up to `timeoutMs`. */
+export function judgeCaseBudgetMs(rounds: number, timeoutMs: number): number {
+  return Math.max(1, rounds) * timeoutMs;
+}
+
 /** How a judged case ended in its host. */
 export type HostedJudge = "judged" | "unjudged" | "auth-stop";
 
@@ -261,7 +316,7 @@ export async function judgeCaseHosted(
   pool: HostPool,
   o: { root: string; rounds: number; timeoutMs: number },
 ): Promise<HostedJudge> {
-  const wall = Math.max(1, o.rounds) * o.timeoutMs + HOST_SLACK_MS;
+  const wall = judgeCaseBudgetMs(o.rounds, o.timeoutMs) + HOST_SLACK_MS;
   const end = await runCaseHost(caseHostArgv(pool.argv, c.instance_id), {
     ...pool,
     timeoutMs: wall,

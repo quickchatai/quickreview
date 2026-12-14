@@ -27,6 +27,10 @@ import {
   type SelectionRow,
 } from "../src/memory/selection.js";
 import { roundContextQuery } from "../src/memory/context.js";
+import {
+  renderPastReviews,
+  type RoundLessonDelivery,
+} from "@quickchatai/pi-quickreview/src/memoryport.js";
 import { s9aPlanFinds, s9aRowQuery, S9A_MAX_FINDS_PER_ROUND } from "./helpers/s9a-per-row-plan.js";
 import {
   caseCorpus,
@@ -177,7 +181,15 @@ describe("filterLessonHits — the typed header decides eligibility", () => {
   });
 });
 
-describe("rankLessons — pinned > path hit > lens hit > evidence > recency > URI, never the score", () => {
+describe("lesson candidates carry no pinned tier (pinned files are out of the experiences area)", () => {
+  it("has no pinned key to rank on", () => {
+    const { eligible } = filterLessonHits([hit("a.md", lesson("look-for"), 0.5)], ctx);
+    expect(eligible).toHaveLength(1);
+    expect("pinned" in eligible[0]!).toBe(false);
+  });
+});
+
+describe("rankLessons — path hit > lens hit > evidence > recency > URI, never the score", () => {
   it("orders by the keys, and the engine's score never decides", () => {
     const hits = [
       hit(
@@ -271,14 +283,71 @@ describe("cases", () => {
       pr: number;
       path: string;
       lens: string;
-      replies: number;
+      /** null: no `replies` tag, as src/cases.ts writes an unknown count. */
+      replies: number | null;
       posted: string;
       retired: boolean;
     }> = {},
   ) =>
     `${over.retired ? "#retired " : ""}#case kind=case case=${over.pr ?? 9}-r1-abc pr=${over.pr ?? 9} round=1 rounds=1 lens=${over.lens ?? "pass-baseline"} ` +
     `finding_kind=scope severity=P2 path=${(over.path ?? "backend/api/views.py").replace(/ /g, "%20")} lines=10 fate=refuted_conceded ` +
-    `posted=${over.posted ?? "2026-09-01T10:00:00Z"} replies=${over.replies ?? 1}\nA finding the reviewer posted…`;
+    `posted=${over.posted ?? "2026-09-01T10:00:00Z"}${over.replies === null ? "" : ` replies=${over.replies ?? 1}`}\nA finding the reviewer posted…`;
+
+  // src/cases.ts drops the `replies` tag when the record says a human replied
+  // and none of the replies is quoted: the count is unknown, never 0.
+  // MUTATION: read an absent `replies` tag as 0 in parseCaseHeader — this fails.
+  it("an absent replies tag is an unknown count: never 0, ranked above a case that drew none", () => {
+    expect(parseCaseHeader(caseText({ replies: null }))).toMatchObject({ replies: null });
+    expect(parseCaseHeader(caseText({ replies: 0 }))).toMatchObject({ replies: 0 });
+    const hits = [
+      hit("case-1-r1-a.md", caseText({ pr: 1, replies: 0 }), 0.5, CASES),
+      hit("case-2-r1-b.md", caseText({ pr: 2, replies: null }), 0.5, CASES),
+      hit("case-3-r1-c.md", caseText({ pr: 3, replies: 1 }), 0.5, CASES),
+    ];
+    const { eligible } = filterCaseHits(hits, {
+      root: ROOT,
+      pr: 42,
+      files: ["backend/api/views.py"],
+      lenses: ["pass-baseline"],
+      retired: new Set(),
+      suppressed: new Set(),
+    });
+    // A drawn reply of unknown count ranks above a known none, and below any
+    // known count: the record proves one reply, never how many.
+    expect(rankCases(eligible).map((c) => c.uri.slice(CASES.length + 1))).toEqual([
+      "case-3-r1-c.md",
+      "case-2-r1-b.md",
+      "case-1-r1-a.md",
+    ]);
+  });
+
+  // MUTATION: render `${c.replies} replies` for an unknown count in
+  // renderDeliveredCase — the case says "null replies", and this fails.
+  it("an unknown reply count is said as unknown in the delivered case, never as 0", () => {
+    const delivery: RoundLessonDelivery = {
+      pr: 42,
+      round_no: 1,
+      head_sha: "a".repeat(40),
+      repo: "o/r",
+      rows: [],
+      validator: null,
+      addable: [],
+      cases: [
+        {
+          uri: `${CASES}/case-2-r1-b.md`,
+          pr: 2,
+          path: "backend/api/views.py",
+          lens: ["pass-baseline"],
+          fate: "fixed",
+          replies: null,
+          text: caseText({ pr: 2, replies: null }),
+        },
+      ],
+    };
+    const text = renderPastReviews(delivery);
+    expect(text).toContain("replies unknown");
+    expect(text).not.toMatch(/\b0 replies\b|null repl/);
+  });
 
   it("decodes an unambiguous Unicode whitespace escape without consuming adjacent hex filename characters", () => {
     const text = caseText().replace("path=backend/api/views.py", "path=a%u2003b%20abc.ts");

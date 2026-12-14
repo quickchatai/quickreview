@@ -25,7 +25,7 @@ import {
 } from "../src/improvements.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import type { ExecFn, ExecOpts } from "../src/tmux.js";
-import { GIT_FETCH_TIMEOUT_MS, GIT_NETWORK_CONFIG } from "../src/worktrees.js";
+import { GIT_FETCH_TIMEOUT_MS, GIT_NETWORK_CONFIG, GIT_PUSH_TIMEOUT_MS } from "../src/worktrees.js";
 
 const cfg: Config = parseConfig(
   readFileSync(join(process.cwd(), "tests/fixtures/config.toml"), "utf8"),
@@ -194,6 +194,32 @@ describe("gitRunner", () => {
     expect(seen[0]!.opts.env?.GIT_TERMINAL_PROMPT).toBe("0");
     expect(seen[1]!.args).toEqual(["for-each-ref", "refs/heads/x"]);
     expect(seen[1]!.opts.timeoutMs).toBeUndefined();
+  });
+
+  // The push runs inside the one-filing-at-a-time chain: a push that never
+  // settles would hold every later filing behind it. It is a network git
+  // command like the fetch, with its own deadline.
+  // MUTATION: leave `push` out of networkGitExec's bounded verbs — the push
+  // reaches exec with no timeout.
+  it("bounds the branch push too", async () => {
+    const seen: { args: string[]; opts: ExecOpts }[] = [];
+    const exec: ExecFn = async (_cmd, args, opts = {}) => {
+      seen.push({ args, opts });
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    await gitRunner(exec)(["push", "origin", "abc:refs/heads/bot/improve-x"], "/repo");
+    expect(seen[0]!.args).toEqual([
+      ...GIT_NETWORK_CONFIG,
+      "push",
+      "origin",
+      "abc:refs/heads/bot/improve-x",
+    ]);
+    expect(seen[0]!.opts).toMatchObject({
+      cwd: "/repo",
+      timeoutMs: GIT_PUSH_TIMEOUT_MS,
+      ownProcessGroup: true,
+    });
+    expect(seen[0]!.opts.env?.GIT_TERMINAL_PROMPT).toBe("0");
   });
 });
 

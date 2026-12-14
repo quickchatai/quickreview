@@ -3,11 +3,13 @@
 // packages/pi-plugin/src/reviewconfig.ts, the core's half; this module adds every other
 // surface's, the install homes and the live config's loader, and re-exports
 // the review half so its importers need not know where a knob lives.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  homeProfileLookup,
   locateConfig,
   locateSecrets,
   missingConfigMessage,
@@ -15,8 +17,14 @@ import {
 } from "./install.js";
 import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { repoCloneDirName } from "./clonedir.js";
+import { DEFAULT_LOGIN_MARGIN_MIN } from "./loginrefresh/types.js";
 import { MissingConfigError } from "./missingconfig.js";
 import { configErrorAt } from "@quickchatai/pi-quickreview/src/configerror.js";
+import {
+  applyProfileOverlays,
+  type ProfileLookup,
+} from "@quickchatai/pi-quickreview/src/profiles.js";
+import { parseHHMM } from "./hhmm.js";
 import { readConfigToml } from "@quickchatai/pi-quickreview/src/shippedconfig.js";
 import { appShippedConfigText } from "./shippeddefaults.js";
 import { DEFAULT_LENS_GRANT_STAGGER_MS, DEFAULT_LENS_PERMITS } from "./ipc/permits.js";
@@ -25,6 +33,7 @@ import {
   foldLegacyOwnerSlackId,
   MEMORY_DELIVERY_MODES,
   modelsTable,
+  parseDryRun,
   parseEngine,
   parseEscalation,
   parseGithubSection,
@@ -143,9 +152,10 @@ export interface CompanionConfig {
   tracker_docs_dir: string;
   /** Host path of the REVIEWED repo → /reviewed-repo, READ-ONLY. The
    * companion reads the code a review is about; it can never write to it, and
-   * rule 8's boundary is otherwise unchanged (no GitHub write, no gate, no
-   * deploy.sh, no VM credential). A missing checkout simply drops the mount —
-   * under-equipped, never broken. */
+   * rule 8's boundary is otherwise unchanged (no GitHub write, no gate; it
+   * reaches the VM over the host's ssh agent, mounted read-only, and runs
+   * deploy.sh only in the modes companion-guard allows). A missing checkout
+   * simply drops the mount — under-equipped, never broken. */
   reviewed_repo_dir: string;
   /** Host dir the TUI copies finished-round evidence into → /evidence,
    * READ-ONLY. The companion reads transcripts, ledgers, prompts and
@@ -153,7 +163,10 @@ export interface CompanionConfig {
    * the TUI holds the VM access and does all the fetching. Read-only because
    * this is a RECORD: the companion reads history, it never rewrites it.
    * Empty ⇒ `<sandbox root>/evidence` (gitignored); the default lives outside
-   * the repo because the store grows without bound and is kept indefinitely. */
+   * the repo because the store grows without bound and is kept indefinitely,
+   * and resolves to one store per reviewed repository under it
+   * (`repoEvidenceDir`). A store holds one repository's rounds
+   * (`EvidenceStore`'s owner file). */
   evidence_dir: string;
   /** Host dir the TUI writes ambient snapshots into → /feed. */
   feed_dir: string;
@@ -437,7 +450,8 @@ export interface OpenVikingConfig {
    * `QCR_OPENVIKING_QUEUE_CONCURRENCY` for the plain image), never from here. */
   queue_concurrency: number;
   /** Health-poll cadence; the heartbeat reports the CACHED sample, so
-   * status.json writing never waits on the network. */
+   * status.json writing never waits on the network. Zero, negative or not a
+   * number is the default; the rest is clamped to `HEALTH_INTERVAL_BOUNDS_S`. */
   health_interval_s: number;
   /** The supervisor's `/health` + `/ready` probe and the local embedder's
    * `/health` probe. `/ready` runs an embedding, so it queues behind a case
@@ -692,6 +706,10 @@ export interface MemoryConfig {
 export const CONTEXT_TIMEOUT_BOUNDS_MS = { min: 100, max: 15_000 } as const;
 export const SEARCH_TIMEOUT_BOUNDS_MS = { min: 100, max: 15_000 } as const;
 export const HEALTH_TIMEOUT_BOUNDS_MS = { min: 100, max: 20_000 } as const;
+/** `[openviking] health_interval_s`, in seconds: at least a second between
+ * probes, and at most a day — inside the timer's 24.8-day ceiling, past which
+ * a timeout fires at once. */
+export const HEALTH_INTERVAL_BOUNDS_S = { min: 1, max: 86_400 } as const;
 export const CASE_EMBED_TAIL_MAX_MS = 30_000;
 
 /** `v` as an integer inside `bounds`, or `fallback` when it is not a finite
@@ -829,6 +847,21 @@ export const OPENVIKING_DEFAULTS: OpenVikingConfig = {
  * the local embedder's, or a local model-file pin that does not name that
  * model are all config errors here.
  */
+/** Is `name` one plain file name inside a directory: not blank, not padded
+ * with whitespace, no path separator, not `.` or `..`? The rule for a key
+ * file named under the secrets dir (`[openviking] *_key_file`), which the
+ * config load and the onboarding memory step both apply. */
+export function isBareFileName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    name.trim() !== "" &&
+    name === name.trim() &&
+    !/[/\\]/.test(name) &&
+    name !== "." &&
+    name !== ".."
+  );
+}
+
 export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig {
   const merged = { ...OPENVIKING_DEFAULTS, ...(raw as Partial<OpenVikingConfig>) };
   if (!(OPENVIKING_ENDPOINTS as readonly string[]).includes(merged.endpoint)) {
@@ -847,6 +880,14 @@ export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig 
     HEALTH_TIMEOUT_BOUNDS_MS,
     OPENVIKING_DEFAULTS.health_timeout_ms,
   );
+  // The health loop's cadence (the server's and the local embedder's): a
+  // positive number of seconds, else the default — a zero would probe
+  // back-to-back.
+  const interval = merged.health_interval_s;
+  merged.health_interval_s =
+    typeof interval !== "number" || !Number.isFinite(interval) || interval <= 0
+      ? OPENVIKING_DEFAULTS.health_interval_s
+      : Math.max(HEALTH_INTERVAL_BOUNDS_S.min, Math.min(HEALTH_INTERVAL_BOUNDS_S.max, interval));
   // The liveness restart's thresholds: whole, non-negative numbers, else the
   // default — never a NaN that would restart on every probe or never.
   for (const key of ["liveness_failures", "liveness_span_s", "liveness_startup_grace_s"] as const) {
@@ -901,14 +942,14 @@ export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig 
         `the only local model the image pins; set embedding_model/embedding_dimension to it, or opt into a hosted provider`,
     );
   }
-  if (
-    typeof merged.embedding_key_file !== "string" ||
-    merged.embedding_key_file.trim() === "" ||
-    merged.embedding_key_file.includes("/")
-  ) {
-    throw new Error(
-      "config.toml: [openviking] embedding_key_file must be a bare file name inside the secrets dir",
-    );
+  // Every key file is read as named, joined onto the secrets dir, by the
+  // daemon and by the memory sidecar alike: one plain file name there, or the
+  // config does not load (the onboarding memory step refuses the same names).
+  for (const key of ["reviewer_key_file", "root_key_file", "embedding_key_file"] as const) {
+    if (!isBareFileName(merged[key]))
+      throw new Error(
+        `config.toml: [openviking] ${key} must be a bare file name inside the secrets dir (got ${JSON.stringify(merged[key])})`,
+      );
   }
   checkLocalEmbedderPin(merged);
   return resolveOpenVikingPaths(merged);
@@ -988,6 +1029,10 @@ export interface OpsConfig {
 /** `[eod] pinned_watchdog_window_min`'s default, and the watchdog's own. */
 export const EOD_PINNED_WATCHDOG_WINDOW_MIN = 90;
 
+/** `[daemon] round_deadline_min` where a reader must assume one: the shipped
+ * config's value. */
+export const DEFAULT_ROUND_DEADLINE_MIN = 75;
+
 /** Neutral default — a config that never names a zone runs on UTC days. */
 export const OPS_DEFAULTS: OpsConfig = { timezone: "UTC" };
 
@@ -1008,6 +1053,21 @@ export function assertIanaTimeZone(tz: string, where: string): string {
 function checkSectionTimeZone<T extends { timezone: string }>(section: T, where: string): T {
   assertIanaTimeZone(String(section.timezone), where);
   return section;
+}
+
+/** An `[eod]` wall time: a "HH:MM" string the timers' own parser takes. */
+function checkEodClock(value: unknown, key: "time" | "heartbeat_time"): void {
+  if (typeof value === "string") {
+    try {
+      parseHHMM(value);
+      return;
+    } catch {
+      // refused below, naming the key
+    }
+  }
+  throw new Error(
+    `config.toml [eod]: ${key} must be a 24-hour "HH:MM" wall time, e.g. "18:00" (got ${typeof value === "bigint" ? String(value) : JSON.stringify(value)})`,
+  );
 }
 
 /**
@@ -1262,7 +1322,7 @@ export interface LoginRefreshConfig {
 
 export const LOGIN_REFRESH_DEFAULTS: LoginRefreshConfig = Object.freeze({
   enabled: false,
-  margin_min: 90,
+  margin_min: DEFAULT_LOGIN_MARGIN_MIN,
 });
 
 /** Parse `[login_refresh]`; with the refresher enabled, a margin that does not
@@ -1399,12 +1459,12 @@ export function parseLevers(raw: Record<string, any>): LeversConfig {
   return cfg;
 }
 
-/** The values `[archive] mode` takes (docs/archiving.md §12). */
+/** The values `[archive] mode` takes. */
 export const ARCHIVE_MODES = ["off", "plan", "on"] as const;
 export type ArchiveMode = (typeof ARCHIVE_MODES)[number];
 
 /**
- * `[archive]` (docs/archiving.md): closed-PR history out of every
+ * `[archive]`: closed-PR history out of every
  * live path into a compressed archive under `<root>/archive/`, nothing of
  * analysis value deleted. Read by `src/archive/` (the archiver's policy) and
  * `qcr archive status`.
@@ -1690,6 +1750,36 @@ export const DEFAULT_ROUND_FINALIZE_GRACE_MIN = 5;
 export const DEFAULT_ROUND_POSTED_TAIL_GRACE_MIN = 15;
 /** `[daemon] follow_up_sweep_extra_min`'s default. */
 export const DEFAULT_FOLLOW_UP_SWEEP_EXTRA_MIN = 20;
+/** `[daemon] poll_interval_s` when it is unset or unusable: the shipped value. */
+export const DEFAULT_POLL_INTERVAL_S = 300;
+/** `[daemon] poll_interval_s`, in seconds: at least a second between
+ * reconcile ticks, and at most a day — inside the timer's 24.8-day ceiling,
+ * past which an interval fires at once. */
+export const POLL_INTERVAL_BOUNDS_S = { min: 1, max: 86_400 } as const;
+/** The reconcile poll's cadence as the daemon runs it, read where it is
+ * consumed. `setInterval` reads a delay of 0, a negative, NaN or one past its
+ * ceiling as one millisecond, so a `poll_interval_s = 0` ran a pass about
+ * every millisecond and logged every tick that found one running. Zero,
+ * negative, missing or not a finite number is the default; the rest is
+ * clamped to `POLL_INTERVAL_BOUNDS_S`. The parser keeps whatever a config
+ * sets, so no config that parsed before is refused now. */
+export function pollIntervalS(daemon: Pick<Config["daemon"], "poll_interval_s">): number {
+  const v: unknown = daemon.poll_interval_s;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_POLL_INTERVAL_S;
+  return Math.max(POLL_INTERVAL_BOUNDS_S.min, Math.min(POLL_INTERVAL_BOUNDS_S.max, v));
+}
+
+/** `[tui] poll_interval_s` when it is unset or unusable: the shipped value. */
+export const DEFAULT_TUI_POLL_INTERVAL_S = 3;
+/** The TUI's fetch cadence in seconds, by the daemon's rule (`pollIntervalS`):
+ * zero, negative, missing or not a finite number is the default (a NaN would
+ * arm a timer at one millisecond), the rest clamped to `POLL_INTERVAL_BOUNDS_S`. */
+export function tuiPollIntervalS(tui: Pick<TuiConfig, "poll_interval_s">): number {
+  const v: unknown = tui.poll_interval_s;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_TUI_POLL_INTERVAL_S;
+  return Math.max(POLL_INTERVAL_BOUNDS_S.min, Math.min(POLL_INTERVAL_BOUNDS_S.max, v));
+}
+
 /** The round stage bounds in minutes, each with its code default: the one
  * resolution status publication and the stage supervisor both use. */
 export function resolveRoundStageBounds(daemon: Config["daemon"]): {
@@ -1722,6 +1812,7 @@ export const DEFAULT_SESSION_COMPACTION_MAX_S = 600;
 /** The idle-PR answer worker: ten minutes of wall clock, two dollars. */
 export const DEFAULT_ANSWER_TIMEOUT_S = 600;
 export const DEFAULT_ANSWER_CAP_USD = 2;
+
 export const DEFAULT_ROUND_STAGE_SUPERVISOR_STALE_S = 180;
 
 /** The app's root: the checkout (or image tree) this module runs from. The
@@ -1734,18 +1825,39 @@ export function expandHome(p: string): string {
   return p.startsWith("~/") || p === "~" ? resolve(homedir(), p.slice(2)) : p;
 }
 
-/** Host paths for every companion mount: a set path gets its `~` expanded (a relative one stays relative); "" means derive from root. */
+/** One repository's evidence store under the shipped default's root:
+ * `<root>/repos/<name>-<hash>`, readable by its name, unique by the hash of
+ * the lower-cased `owner/name` (GitHub names are case-insensitive). The
+ * default root is shared by every install and checkout on the host, and a
+ * round is stored as `pr-<n>/round-<k>` — so one repository's manifest
+ * would otherwise mark another's round of the same numbers as copied. */
+export function repoEvidenceDir(root: string, repo: string): string {
+  const id = repo.trim().toLowerCase();
+  const name = id.replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "repo";
+  const hash = createHash("sha256").update(id).digest("hex").slice(0, 12);
+  return join(root, "repos", `${name}-${hash}`);
+}
+
+/** Host paths for every companion mount: a set path gets its `~` expanded (a relative one stays relative); "" means derive from root.
+ * The shipped default evidence dir is per repository (`repoEvidenceDir`)
+ * when `repo` is named; a dir the operator chose is kept as written. */
 export function resolveCompanionPaths(
   c: CompanionConfig,
   root: string = sandboxRoot(),
+  repo?: string,
 ): CompanionConfig {
+  const evidenceDir = !c.evidence_dir
+    ? resolve(root, "evidence")
+    : c.evidence_dir === COMPANION_DEFAULTS.evidence_dir && repo !== undefined && repo.trim() !== ""
+      ? repoEvidenceDir(expandHome(c.evidence_dir), repo)
+      : expandHome(c.evidence_dir);
   return {
     ...c,
     repo_dir: c.repo_dir ? expandHome(c.repo_dir) : root,
     tracker_dir: c.tracker_dir ? expandHome(c.tracker_dir) : "",
     tracker_docs_dir: c.tracker_docs_dir ? expandHome(c.tracker_docs_dir) : "",
     reviewed_repo_dir: expandHome(c.reviewed_repo_dir),
-    evidence_dir: c.evidence_dir ? expandHome(c.evidence_dir) : resolve(root, "evidence"),
+    evidence_dir: evidenceDir,
     feed_dir: c.feed_dir ? expandHome(c.feed_dir) : resolve(root, "state", "companion", "feed"),
     alerts_dir: c.alerts_dir
       ? expandHome(c.alerts_dir)
@@ -1806,17 +1918,27 @@ export const IMPROVEMENT_DENY_PREFIXES_DEFAULT: readonly string[] = [
  * `parseCoreConfig` reads it: a key the file leaves out takes the shipped
  * value, a key it sets is checked as written. `shipped` is the defaults'
  * text: by default the app package root's (src/shippeddefaults.ts), which an
- * image without the core's asset root still carries. */
-export function parseConfig(toml: string, shipped: string = appShippedConfigText()): Config {
+ * image without the core's asset root still carries. `warn` takes the
+ * deprecation notes (stderr by default); a caller judging a text under a
+ * painted frame (the TUI) passes its own sink. */
+export function parseConfig(
+  toml: string,
+  shipped: string = appShippedConfigText(),
+  warn: (line: string) => void = (line) => console.warn(line),
+): Config {
   const raw = readConfigToml(toml, shipped) as Record<string, any>;
-  for (const line of configDeprecations(raw)) console.warn(`[quickreviewd] ${line}`);
+  for (const line of configDeprecations(raw)) warn(`[quickreviewd] ${line}`);
   const github = parseGithubSection(raw);
   const preset = presetOf(raw);
   const engine = parseEngine((raw.engine ?? {}) as Record<string, unknown>);
-  const companion = resolveCompanionPaths({
-    ...COMPANION_DEFAULTS,
-    ...((raw.companion ?? {}) as Partial<CompanionConfig>),
-  });
+  const companion = resolveCompanionPaths(
+    {
+      ...COMPANION_DEFAULTS,
+      ...((raw.companion ?? {}) as Partial<CompanionConfig>),
+    },
+    undefined,
+    github.repo,
+  );
   // [ops] is optional so older configs keep parsing; [eod] and
   // [slack.policy] timezones default from it below, own-section value wins.
   const ops: OpsConfig = {
@@ -1846,7 +1968,7 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
     );
   }
   const cfg: Config = {
-    dry_run: Boolean(req(raw, "dry_run")),
+    dry_run: parseDryRun(raw),
     ops,
     ingress,
     github,
@@ -1913,7 +2035,10 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
     archive: parseArchive((raw.archive ?? {}) as Record<string, unknown>),
     login_refresh: parseLoginRefresh(
       (raw.login_refresh ?? {}) as Record<string, unknown>,
-      Number((req(raw, "daemon") as { round_deadline_min?: number }).round_deadline_min ?? 75),
+      Number(
+        (req(raw, "daemon") as { round_deadline_min?: number }).round_deadline_min ??
+          DEFAULT_ROUND_DEADLINE_MIN,
+      ),
     ),
     home: parseHomeSection(raw.home),
   };
@@ -2002,6 +2127,20 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
   if (!(typeof compactionMax === "number" && Number.isFinite(compactionMax) && compactionMax > 0)) {
     throw new Error("config.toml: require session_compaction_max_s > 0");
   }
+  // Every round worker's wall clock is this deadline in whole milliseconds
+  // (src/workerworld.ts), and a worker refuses a spec whose wall clock is not a
+  // positive one (src/ipc/workerspec.ts): a deadline that rounds to none would
+  // launch no round at all.
+  const roundDeadline: unknown = cfg.daemon.round_deadline_min;
+  const roundDeadlineMs =
+    typeof roundDeadline === "number" ? Math.round(roundDeadline * 60_000) : Number.NaN;
+  if (!(Number.isSafeInteger(roundDeadlineMs) && roundDeadlineMs > 0)) {
+    throw new Error("config.toml: require a finite number [daemon] round_deadline_min > 0");
+  }
+  // The EOD sweep and the heartbeat arm on these wall times when the daemon
+  // starts (wire.ts, src/eod.ts): a value their timers refuse is refused here,
+  // so `qcr config check` refuses what the start would.
+  for (const key of ["time", "heartbeat_time"] as const) checkEodClock(cfg.eod[key], key);
   // Shape checks are pure, so they fire on every parse (tests included);
   // the token-file check is I/O and lives in validateSlackConfig.
   checkSlackShape(cfg.slack, cfg.owner);
@@ -2157,10 +2296,11 @@ export function loadConfig(path?: string): Config {
       missingConfigMessage(locateConfig(), strandedCheckoutConfig({ root: sandboxRoot() })),
     );
   }
-  const text = readFileSync(p, "utf8");
   let cfg: Config;
   try {
-    cfg = parseConfig(text);
+    // A file that is there and cannot be read refuses the config as one that
+    // does not parse does.
+    cfg = parseConfig(readFileSync(p, "utf8"));
     validateSlackConfig(cfg);
   } catch (err) {
     // One line naming the file and the key, never a stack (src/qcrbin.ts).
@@ -2168,4 +2308,53 @@ export function loadConfig(path?: string): Config {
   }
   if (!path) cached = cfg;
   return cfg;
+}
+
+/**
+ * A profile loader run at an entry's boot over the profile the config at
+ * `file` names (packages/pi-plugin/src/profiles.ts). A profile that refuses —
+ * named and found nowhere, malformed, or a second one-family review beside
+ * config.toml's — refuses the config that named it: the refusal is a
+ * `ConfigError` naming `file`, which every entry prints as one line
+ * (src/configrefusal.ts), as `qcr config check` reports it.
+ */
+export function refusingProfile<T>(load: () => T, file: string = liveConfigPath()): T {
+  try {
+    return load();
+  } catch (err) {
+    throw configErrorAt(file, err);
+  }
+}
+
+/**
+ * The reviewed repository a daemon boots on: `[github] repo` as `owner/name`,
+ * one non-blank segment each side of the one slash. The parser accepts the
+ * key empty, because the shipped example leaves it to fill in; an entry that
+ * reviews the repository (the daemon's assembly, wire.ts buildParts) refuses
+ * anything else here, as a config refusal naming `file` that the entry prints
+ * as one line (src/configrefusal.ts), as it refuses any other unusable config.
+ */
+export function requireReviewedRepo(cfg: Config, file?: string): void {
+  if (/^[^/\s]+\/[^/\s]+$/.test(cfg.github.repo)) return;
+  throw configErrorAt(
+    file ?? liveConfigPath(),
+    new Error(
+      `config.toml: [github] repo must name the reviewed repository as owner/name (got ${JSON.stringify(cfg.github.repo)})`,
+    ),
+  );
+}
+
+/** `cfg` with its profile's overlays applied (`applyProfileOverlays`), as an
+ * entry booting on the live config resolves it: the daemon (wire.ts
+ * buildParts) and the regression replay (cli.ts). Refuses as
+ * `refusingProfile` does. */
+export function withProfileOverlays(
+  root: string,
+  cfg: Config,
+  opts: { lookup?: ProfileLookup; file?: string } = {},
+): Config {
+  return refusingProfile(
+    () => applyProfileOverlays(root, cfg, opts.lookup ?? homeProfileLookup()),
+    opts.file,
+  );
 }

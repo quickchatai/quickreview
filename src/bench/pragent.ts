@@ -48,24 +48,25 @@
 
 import { bridgeApiBase } from "./values.js";
 import { integerOrNull as lineOf } from "./values.js";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { publishText, readJsonObject } from "./publication.js";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
 import {
-  aacrScoreTable,
   checkMergeBase,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
-import { authFingerprint, AuthExpiring, benchAuthMode, syncBenchAuth } from "./auth.js";
+import { authFingerprint, bridgeEndpoint, syncBenchAuth } from "./auth.js";
 import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
 import type { OcrShapedComment } from "./opencode.js";
-import { datasetLine, kTokens, reportPreamble, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, kTokens, reportPreamble } from "./report.js";
 import { prepareTree } from "./runner.js";
 
 /** The harness's CLI-runner budget (reviewers/codex.py: 30 min + 60 s), per
@@ -368,12 +369,42 @@ export interface PragentFingerprint {
   timeout_min: number;
 }
 
+/** What one case was reviewed from, beyond the run's fingerprint. */
+export interface PragentInputs {
+  base_commit: string;
+  head_commit: string;
+  /** sha256 of the PR title and body handed to PR-Agent; null when none was. */
+  pr_text_sha256: string | null;
+}
+
+/** A case's inputs: its commits and, with the PR-text switch on, the
+ * prefetched title and body PR-Agent is handed (pragentDriverArgv's files). */
+export function pragentInputs(
+  c: BenchCase,
+  meta: Pick<PrefetchMeta, "title" | "body">,
+  prText: boolean,
+): PragentInputs {
+  const handed = prText && (meta.title !== null || meta.body !== null);
+  return {
+    base_commit: c.base_commit,
+    head_commit: c.head_commit,
+    pr_text_sha256: handed
+      ? createHash("sha256")
+          .update(JSON.stringify([meta.title, meta.body]))
+          .digest("hex")
+      : null,
+  };
+}
+
 export interface PragentCaseSummary {
   instance_id: string;
   arm: "pragent";
   status: PragentStatus;
   error?: string;
   fingerprint: PragentFingerprint;
+  /** What the case was reviewed from; `--resume` skips an ok case only while
+   * the case, as selected now, has the same. */
+  inputs?: PragentInputs;
   /** The model the bridge served — what compare.py / cost.ts price the tokens as. */
   model: string;
   commands: Record<PragentCommand, { status: CommandStatus; exit: number | null; seconds: number }>;
@@ -537,6 +568,7 @@ export async function reviewCasePragent(
   const startedAt = new Date().toISOString();
   const started = Date.now();
   const summary = emptySummary(c, o.fingerprint);
+  summary.inputs = pragentInputs(c, meta, o.prText);
   const caps: Record<PragentCommand, PragentCapture | null> = {
     describe: null,
     review: null,
@@ -751,6 +783,30 @@ export interface PragentReviewRun {
   runImpl?: typeof run;
 }
 
+/** Does an ok case's review stand for the case as selected now — the same
+ * commits, the same PR text handed over? A summary that records no inputs,
+ * or PR text that cannot be read now, proves nothing. */
+function reviewedSameInputs(
+  prior: PragentCaseSummary,
+  c: BenchCase,
+  r: Pick<PragentReviewRun, "prText" | "readMeta">,
+): boolean {
+  const had = prior.inputs;
+  if (!had) return false;
+  let meta: Pick<PrefetchMeta, "title" | "body">;
+  try {
+    meta = r.prText ? r.readMeta(c) : { title: null, body: null };
+  } catch {
+    return false;
+  }
+  const now = pragentInputs(c, meta, r.prText);
+  return (
+    had.base_commit === now.base_commit &&
+    had.head_commit === now.head_commit &&
+    had.pr_text_sha256 === now.pr_text_sha256
+  );
+}
+
 /** Every case, ONE AT A TIME (as the harness runs its CLI reviewers; the login
  * is shared). Returns the process exit code. */
 export async function runPragentReview(r: PragentReviewRun): Promise<number> {
@@ -791,10 +847,8 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     effort: r.effort,
     verbosity: r.verbosity,
     pr_text: r.prText,
-    endpoint:
-      benchAuthMode() === "api-key"
-        ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-        : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+    ...authFingerprint(),
+    endpoint: bridgeEndpoint(),
     command:
       "git branch <base_ref> <base>; (in the tree at <head>) python pragent_driver.py --command describe|review|improve → python -m pr_agent.cli --pr_url <base_ref> describe|review|improve (local git provider; /describe's published body is the description /review and /improve read)",
     commands: [...PRAGENT_COMMANDS],
@@ -805,42 +859,32 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   publishText(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: PragentCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readPragentSummary(r.outDir, c);
-    if (r.resume && prior && prior.status === "ok") {
-      r.log(`pragent: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
-    }
-    try {
-      // The bridge reads this refresh-disabled copy on every call.
+  const { summaries, stopped } = await runArmCases<PragentCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "pragent",
+    log: r.log,
+    readPrior: (c) => readPragentSummary(r.outDir, c),
+    reuse: (c, prior) => {
+      if (reviewedSameInputs(prior, c, r)) return true;
+      r.log(
+        `pragent: ${c.instance_id} was reviewed from another base/head commit or PR text (or records none) — reviewed again`,
+      );
+      return false;
+    },
+    // The bridge reads this refresh-disabled copy on every call.
+    syncAuth: () =>
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
         root: r.root,
         needMs: PRAGENT_COMMANDS.length * pragentProcessTimeoutMs(r.timeoutMin) + 5 * 60_000,
-      });
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`pragent: STOPPED — ${err.message}`);
-      break;
-    }
-    // This case's result is about to be rewritten.
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedPragentCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCasePragent(c, meta, {
+      }),
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedPragentCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCasePragent(c, meta, {
         root: r.root,
         store: r.store,
         outDir: r.outDir,
@@ -856,8 +900,7 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
         ...(r.fetchImpl ? { fetchImpl: r.fetchImpl } : {}),
         ...(r.runImpl ? { runImpl: r.runImpl } : {}),
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   publishText(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;
@@ -900,7 +943,7 @@ export function renderPragentReport(set: CaseSet, outDir: string, cases: BenchCa
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

@@ -331,6 +331,8 @@ describe("granting the lease", () => {
     // the capability exists for the launch file, and is not in the spec
     expect(r.capabilities.get(lease.command_id)).toMatch(/^[0-9a-f]{32}$/);
     expect(JSON.stringify(spec)).not.toContain(r.capabilities.get(lease.command_id)!);
+    // MUTATION: mint the takeover's capability without `worker: false` — this fails
+    expect(r.capabilities.claimWorker(lease.command_id)).toBe(false); // the pane has no worker
     expect(r.launchFiles.outstanding()).toBe(1);
     // the status runtime
     expect(runtimeOfPr(7, { workers: () => [], lease: (pr) => r.mgr.leaseOf(pr) })).toBe(
@@ -674,6 +676,46 @@ describe("the lease expires after 30 minutes idle", () => {
     expect(await reborn.recover()).toEqual({ released: [7], stuck: [] });
     expect(r.host.alivePis()).toBe(0);
     expect(r.store.hostLease(7)).toBeUndefined();
+  });
+
+  // A sweep decides on the leases it listed before it awaited anything. A lease
+  // ended, freed and granted anew meanwhile is not the one it decided on.
+  // MUTATION: in sweep(), finish `store.hostLease(row.pr) ?? row` whether or not
+  // ending the observed token succeeded (src/takeover.ts) — the new takeover's
+  // pi is killed, its lease freed, and this fails.
+  it("a late sweep never ends a takeover granted after it listed the leases", async () => {
+    const r = rig();
+    let hold = true;
+    let open!: () => void;
+    const gate = new Promise<void>((res) => (open = res));
+    const mgr = r.manager({
+      tmux: new Tmux({
+        exec: async (cmd, args) => {
+          if (hold && args[0] === "list-sessions") {
+            hold = false;
+            await gate;
+          }
+          return r.host.exec(cmd, args);
+        },
+      }),
+    });
+    expect((await mgr.grant(7)).ok).toBe(true);
+    expect((await mgr.grant(8)).ok).toBe(true);
+    const old = r.store.hostLease(8)!;
+    r.store.endHostLease(8, old.token, new Date(r.host.clock).toISOString(), "released");
+
+    const late = mgr.sweep(); // lists both, then waits on PR 7's tmux look
+    await new Promise((res) => setTimeout(res, 20));
+    // meanwhile another sweep frees PR 8, and the operator takes it over again
+    expect((await mgr.sweep()).released).toEqual([8]);
+    expect((await mgr.grant(8)).ok).toBe(true);
+    const fresh = r.store.hostLease(8)!;
+    const pid = r.host.sessions.get("takeover-pr-8")!.pid;
+
+    open();
+    expect((await late).released).toEqual([]);
+    expect(r.store.hostLease(8)).toMatchObject({ token: fresh.token, state: "held" });
+    expect(r.host.procs.get(pid)!.alive).toBe(true);
   });
 });
 

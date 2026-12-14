@@ -21,6 +21,9 @@
 // GitHub's answer comes back as it is: the status and the body as text, capped
 // (a job log keeps its tail). Nothing here writes, and nothing goes near the
 // MutationGate: there is no mutation to gate.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { sandboxRoot } from "./config.js";
 import type { RawReadAnswer, RawReadOptions } from "./github.js";
 import type { OpHandler, RequestContext } from "./ipc/server.js";
 import { GH_READ_OP, IpcError } from "./ipc/protocol.js";
@@ -31,28 +34,21 @@ export { GH_READ_OP };
 export const GH_READ_MAX_BYTES = 4 * 1024 * 1024;
 export const GH_READ_LOG_TAIL_BYTES = 512 * 1024;
 
+/** One query's text: scripts/gh-queries/<name>.graphql, the single source the
+ * scripts also read on a host without the daemon. */
+function queryText(name: string): string {
+  return readFileSync(join(sandboxRoot(), "scripts", "gh-queries", `${name}.graphql`), "utf8");
+}
+
 /** The GraphQL reads the helpers make, by name: the query text and the
- * variables it declares beside `$owner`/`$name` (which are the repo's). Each
- * text is the script's own, byte for byte where the script still carries it for
- * a host without the daemon (tests/gh-read.test.ts holds the two equal). */
+ * variables it declares beside `$owner`/`$name` (which are the repo's). */
 export const GH_READ_QUERIES = {
   "pr-threads": {
-    text: `query($owner:String!,$name:String!,$number:Int!,$after:String){
-  repository(owner:$owner,name:$name){ pullRequest(number:$number){
-    reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
-      nodes{id isResolved isOutdated path line
-        comments(first:100){totalCount nodes{databaseId author{login} body}}}}}}}`,
+    text: queryText("pr-threads"),
     cursors: ["after"],
   },
   "pr-context": {
-    text: `query($owner:String!,$name:String!,$number:Int!,$filesCursor:String,$threadsCursor:String){
-      repository(owner:$owner,name:$name){pullRequest(number:$number){
-        title state headRefOid baseRefName author{login}
-        files(first:100,after:$filesCursor){nodes{path additions deletions} pageInfo{hasNextPage endCursor}}
-        reviews(last:10){nodes{author{login} state submittedAt}}
-        reviewThreads(first:100,after:$threadsCursor){nodes{id isResolved isOutdated path line
-          comments(last:2){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}
-      }}}`,
+    text: queryText("pr-context"),
     cursors: ["filesCursor", "threadsCursor"],
   },
 } as const satisfies Record<string, { text: string; cursors: readonly string[] }>;
@@ -194,6 +190,47 @@ export async function serveGhRead(reader: GhReader, read: GhRead): Promise<GhRea
   });
 }
 
+/** Each PR's reads in flight and its last minute of reads, against the two
+ * bounds above. A PR is held only while it has a read in flight or one in
+ * the last minute: every admission sweeps out the minutes that have passed,
+ * so a daemon that has served every PR of a busy repo keeps nothing for the
+ * ones that went quiet. */
+export class GhReadBudget {
+  private readonly inFlight = new Map<number, number>();
+  private readonly recent = new Map<number, number[]>();
+
+  /** Admit one read for `pr` at `t`, or refuse it (rate_limited). */
+  admit(pr: number, t: number): void {
+    for (const [held, stamps] of this.recent) {
+      const live = stamps.filter((at) => t - at < 60_000);
+      if (live.length > 0) this.recent.set(held, live);
+      else this.recent.delete(held);
+    }
+    const window = this.recent.get(pr) ?? [];
+    const flying = this.inFlight.get(pr) ?? 0;
+    if (flying >= GH_READ_MAX_IN_FLIGHT || window.length >= GH_READ_PER_MINUTE)
+      throw new IpcError(
+        "rate_limited",
+        `github.read: pr ${pr} has ${flying} reads in flight and ${window.length} in the last minute (at most ${GH_READ_MAX_IN_FLIGHT} and ${GH_READ_PER_MINUTE}) — wait and try again`,
+      );
+    window.push(t);
+    this.recent.set(pr, window);
+    this.inFlight.set(pr, flying + 1);
+  }
+
+  /** One admitted read of `pr` finished, however it ended. */
+  release(pr: number): void {
+    const left = (this.inFlight.get(pr) ?? 1) - 1;
+    if (left > 0) this.inFlight.set(pr, left);
+    else this.inFlight.delete(pr);
+  }
+
+  /** The PRs it holds anything for, ascending. */
+  tracked(): number[] {
+    return [...new Set([...this.inFlight.keys(), ...this.recent.keys()])].sort((a, b) => a - b);
+  }
+}
+
 /** The op the worker socket serves. Every caller a worker, a post shim or a
  * pane's script holds a live command; a read needs nothing more (an answer
  * worker without may_post has no bash, and a takeover may read). */
@@ -201,10 +238,10 @@ export function ghReadOps(deps: {
   reader: GhReader;
   log?: (line: string) => void;
   now?: () => number;
+  budget?: GhReadBudget;
 }): Record<string, OpHandler> {
   const now = deps.now ?? Date.now;
-  const inFlight = new Map<number, number>();
-  const recent = new Map<number, number[]>();
+  const budget = deps.budget ?? new GhReadBudget();
   return {
     [GH_READ_OP]: {
       roles: ["shim", "worker"],
@@ -213,17 +250,7 @@ export function ghReadOps(deps: {
         // A read that names a PR names the command's own (wrong_pr otherwise).
         const named = readPr(read);
         if (named !== null) ctx.requirePr(named);
-        const t = now();
-        const window = (recent.get(ctx.pr) ?? []).filter((at) => t - at < 60_000);
-        const flying = inFlight.get(ctx.pr) ?? 0;
-        if (flying >= GH_READ_MAX_IN_FLIGHT || window.length >= GH_READ_PER_MINUTE)
-          throw new IpcError(
-            "rate_limited",
-            `github.read: pr ${ctx.pr} has ${flying} reads in flight and ${window.length} in the last minute (at most ${GH_READ_MAX_IN_FLIGHT} and ${GH_READ_PER_MINUTE}) — wait and try again`,
-          );
-        window.push(t);
-        recent.set(ctx.pr, window);
-        inFlight.set(ctx.pr, flying + 1);
+        budget.admit(ctx.pr, now());
         try {
           return await serveGhRead(deps.reader, read);
         } catch (e) {
@@ -232,9 +259,7 @@ export function ghReadOps(deps: {
           );
           throw new IpcError("internal", `github.read: the request failed (${String(e)})`);
         } finally {
-          const left = (inFlight.get(ctx.pr) ?? 1) - 1;
-          if (left > 0) inFlight.set(ctx.pr, left);
-          else inFlight.delete(ctx.pr);
+          budget.release(ctx.pr);
         }
       },
     },

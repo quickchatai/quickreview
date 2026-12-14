@@ -16,6 +16,9 @@
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { zoneDateString } from "./eod.js";
 import { snapshotHeartbeat } from "./heartbeat.js";
+import { opsMode } from "./opsmode.js";
+import { percentile } from "./percentile.js";
+import { CAP_HIT_EVENT } from "./pingpong.js";
 import {
   cancelCauseLabel,
   tableExists,
@@ -179,14 +182,6 @@ export const COUNT_BUCKETS: Bucket[] = [
  * bucket stays empty until a round can be known to have posted none. */
 export const DEPTH_BUCKETS: Bucket[] = [{ label: "0", max: 0 }, ...COUNT_BUCKETS];
 
-/** Nearest-rank percentile (p in 0..1) over an unsorted numeric sample. */
-export function percentile(values: number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.max(1, Math.ceil(p * sorted.length));
-  return sorted[Math.min(rank, sorted.length) - 1] ?? null;
-}
-
 export function median(values: number[]): number | null {
   return percentile(values, 0.5);
 }
@@ -232,13 +227,19 @@ export interface ParsedEvent extends EventRow {
 
 const METRIC_EVENT_KINDS = ["pr_transition", "verdict_applied", "head_push", "pr_closed"] as const;
 
-function readEvents(store: StateStore): ParsedEvent[] {
+/** The metric events, parsed: every PR's, or `pr`'s alone — selected in the
+ * query, on the `events_kind_pr` index's own columns, so a one-PR read never
+ * materializes or parses another PR's rows. One statement for both, so the
+ * kinds it reads are read at one site (tests/fences-archive-events.test.ts). */
+function readEvents(store: StateStore, pr?: number): ParsedEvent[] {
+  const only = pr ?? null;
   const rows = store.db
     .prepare(
       `SELECT id, ts, kind, pr, payload FROM events
-        WHERE kind IN (${METRIC_EVENT_KINDS.map(() => "?").join(",")}) ORDER BY id`,
+        WHERE kind IN (${METRIC_EVENT_KINDS.map(() => "?").join(",")}) AND (? IS NULL OR pr = ?)
+        ORDER BY id`,
     )
-    .all(...METRIC_EVENT_KINDS) as EventRow[];
+    .all(...METRIC_EVENT_KINDS, only, only) as EventRow[];
   return rows.map((r) => {
     let data: Record<string, unknown> = {};
     if (r.payload) {
@@ -567,12 +568,22 @@ export function computeWindow(input: WindowInput): MetricsWindow {
 
   // ---- ping-pong depth ----
   const threads = input.threads.filter((t) => within(t.updated_at, since));
+  // A thread's `cap_hits` is its lifetime count, and its `updated_at` moves on
+  // every hit, so a windowed sum over recent threads would carry their older
+  // hits in. A window counts the hits that happened in it — one event each
+  // (`CAP_HIT_EVENT`), never archived inside d30. All time is every thread's
+  // own count, which no archiving thins.
+  const capHits =
+    since === null
+      ? input.threads.reduce((n, t) => n + (t.cap_hits ?? 0), 0)
+      : (input.allEvents ?? []).filter((e) => e.kind === CAP_HIT_EVENT && within(e.ts, since))
+          .length;
   const pingpong = {
     ...dist(
       threads.filter((t) => t.exchanges > 0).map((t) => t.exchanges),
       COUNT_BUCKETS,
     ),
-    cap_hits: threads.reduce((n, t) => n + (t.cap_hits ?? 0), 0),
+    cap_hits: capHits,
   };
 
   // ---- aggregate event traffic (every kind, busiest first) ----
@@ -867,7 +878,7 @@ export function computeTimeline(store: StateStore, pr: number): TimelinePayload 
   const rounds = store.roundsFor(pr);
   const row = store.getPr(pr);
   const meta = store.backfillPrMeta(pr);
-  const events = readEvents(store).filter((e) => e.pr === pr);
+  const events = readEvents(store, pr);
 
   const items: TimelinePayload["items"] = [];
   const push = (ts: string, kind: string, label: string, detail?: string | null): void => {
@@ -899,7 +910,9 @@ export function computeTimeline(store: StateStore, pr: number): TimelinePayload 
         );
         break;
       case "pr_closed":
-        push(e.ts, "close", e.data.merged ? "merged" : "closed", null);
+        // A merge is its own kind: a reader that keys on the kind (the TUI's
+        // glyph) must never file a merge under "closed without merging".
+        push(e.ts, e.data.merged ? "merge" : "close", e.data.merged ? "merged" : "closed", null);
         break;
       default:
         break;
@@ -1024,7 +1037,7 @@ export function renderMetrics(payload: MetricsPayload): string {
   const ops = payload.ops;
   lines.push(
     // Without a snapshot the mode is unknown — never guess "LIVE".
-    `daemon: ${ops.heartbeat === null || ops.dry_run === null ? "mode unknown" : ops.dry_run ? "DRY-RUN" : "LIVE"} · heartbeat ${ops.heartbeat ?? "—"} · ` +
+    `daemon: ${{ unknown: "mode unknown", "dry-run": "DRY-RUN", live: "LIVE" }[opsMode(ops)]} · heartbeat ${ops.heartbeat ?? "—"} · ` +
       `rounds ${ops.running_rounds}/${ops.max_concurrent_rounds ?? "?"} · ` +
       `build ${ops.build ? `${ops.build.sha}${ops.build.at ? ` (${ops.build.at}${ops.build.mode ? `, ${ops.build.mode}` : ""})` : ""}` : "unknown"}`,
   );

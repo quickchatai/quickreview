@@ -118,6 +118,26 @@ export function pinnedIdFor(id: string): string {
   return `${PINNED_AREA}/${nameOfId(id)}`;
 }
 
+/**
+ * The text entry `id` carries once pinned — what the pinned head then
+ * delivers for it: `from=<area>` in its header, recording the area it is
+ * pinned from NOW (where an unpin returns it): a `from=` already there is
+ * replaced, and an entry at the root (no area to name) carries none, so an
+ * unpin never moves it somewhere it did not live; and `#pinned` at its front
+ * unless the header already has it, trimmed, with one trailing newline. The
+ * store's pin writes exactly these bytes (src/openviking/store.ts), and
+ * setup's pin proposals price them (src/setup/tuning.ts).
+ */
+export function pinnedText(id: string, text: string): string {
+  const area = areaOfId(id);
+  const tagged =
+    area === ""
+      ? withoutHeaderTag(text, FROM_TAG)
+      : withHeaderTagValues(text, { [FROM_TAG]: area });
+  if (tagged === "") return "";
+  return `${parseHashTags(tagged).includes(PINNED_TAG) ? tagged : `#${PINNED_TAG} ${tagged}`}\n`;
+}
+
 /** One or two lowercase segments — an area this layout can spell. */
 const AREA_RE = /^[a-z][a-z0-9_-]*(?:\/[a-z][a-z0-9_-]*)?$/;
 
@@ -240,6 +260,29 @@ export function withHeaderTags(text: string, tags: Readonly<Record<string, strin
   const head = tokens.slice(0, end).join("");
   const tail = tokens.slice(end).join("");
   return tail.trim() === "" ? `${head} ${add}` : `${head} ${add}${tail}`;
+}
+
+/**
+ * `text` with its header's `k=v` tags set to these values: a key the header
+ * already carries has its token's value replaced where the token stands; a
+ * key it lacks is added as `withHeaderTags` adds it. No token moves or goes,
+ * so the leading `#tag` run `parseHashTags` reads stays the one the text had
+ * (taking out a `kind=` that opens the header would make a `#bug` behind it
+ * the header's first tag). Returns the trimmed text.
+ */
+export function withHeaderTagValues(text: string, tags: Readonly<Record<string, string>>): string {
+  const tokens = text.trim().split(/(\s+)/);
+  const { end } = headerRun(tokens);
+  const missing: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tags)) {
+    if (!EVENT_TAG_RE.test(`${k}=${v}`)) continue;
+    let at = -1;
+    for (let i = 0; i < end && at < 0; i += 2)
+      if (tokens[i]!.startsWith(`${k}=`) && EVENT_TAG_RE.test(tokens[i]!)) at = i;
+    if (at >= 0) tokens[at] = `${k}=${v}`;
+    else missing[k] = v;
+  }
+  return withHeaderTags(tokens.join(""), missing);
 }
 
 /** `text` without the header's `key=…` token. Only the header is touched, and

@@ -49,6 +49,11 @@ export const SCREEN_FILE = "screen.txt";
  * means it is closed, suspended or wedged. */
 export const STALE_AFTER_MS = 30_000;
 
+/** How far ahead of this clock a stamp may sit and still be read as a fresh
+ * write. Further ahead means the clock stepped back since the write, so the
+ * stamp says nothing about the file's age. */
+export const CLOCK_SKEW_MS = 2_000;
+
 /** The tools this extension registers. Exported so the test can assert the
  * surface is exactly these, all reads. */
 export const TOOL_NAMES = ["tui_screen", "tui_deploy", "tui_board"] as const;
@@ -100,6 +105,12 @@ export function freshness(writtenAt: string | undefined, now: Date, mtimeMs?: nu
   if (!Number.isFinite(t)) return "Age unknown — treat as possibly stale.";
   const ageMs = now.getTime() - t;
   const stamp = new Date(t).toISOString();
+  if (ageMs < -CLOCK_SKEW_MS) {
+    return (
+      `Age unknown — written ${stamp}, ${Math.round(-ageMs / 1000)}s ahead of this clock ` +
+      `(the clock stepped back since the write). Treat as possibly stale.`
+    );
+  }
   const ageS = Math.max(0, Math.round(ageMs / 1000));
   if (ageMs > STALE_AFTER_MS) {
     return (
@@ -186,9 +197,12 @@ function deployedLines(value: unknown): Array<string | undefined> {
     ];
   }
   if (typeof value !== "object" || value === null) return [fmt("VM is running", null)];
-  const marker = value as { sha?: unknown; at?: unknown; mode?: unknown };
+  const marker = value as { sha?: unknown; version?: unknown; at?: unknown; mode?: unknown };
   return [
     fmt("VM is running", marker.sha),
+    typeof marker.version === "string" && marker.version !== ""
+      ? `VM release version (last successful updater run): ${marker.version}`
+      : "VM release version (last successful updater run): unrecorded — the updater's status names no successful run",
     fmt("deployed at", marker.at),
     fmt("deploy mode", marker.mode),
   ];
@@ -202,13 +216,41 @@ function containerLine(status: unknown): string | undefined {
   return fmt("container", status);
 }
 
+/** When the deploy tab fetched the facts it published — the view's own stamp
+ * is only when the TUI last republished them. */
+function fetchedLine(value: unknown, now: Date): string {
+  const t = typeof value === "string" ? Date.parse(value) : Number.NaN;
+  if (!Number.isFinite(t))
+    return "deploy facts fetched by the TUI: UNKNOWN (the view carries no fetch stamp)";
+  const ageS = Math.max(0, Math.round((now.getTime() - t) / 1000));
+  return `deploy facts fetched by the TUI at ${new Date(t).toISOString()} (${ageS}s ago)`;
+}
+
+/** The deploy tab's run: one still running is in flight; one that ended and
+ * whose log is still open is the last run, with its exit. */
+function runLine(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null) return fmt("run in flight", null);
+  const run = value as { kind?: unknown; running?: unknown; code?: unknown };
+  const kind = typeof run.kind === "string" ? run.kind : "UNKNOWN";
+  if (run.running === true) return `run in flight: ${kind}`;
+  const exit =
+    typeof run.code === "number"
+      ? `exit code ${run.code}`
+      : run.code === null
+        ? "no exit code (killed by a signal, or cancelled before it ran)"
+        : "exit code UNKNOWN";
+  return `last run (finished): ${kind}, ${exit}`;
+}
+
 // ---- the three answers ------------------------------------------------------
 
 export function screenAnswer(dir: string, now: Date): string {
-  const meta = loadView(dir);
   const raw = readFeedFile(dir, SCREEN_FILE);
   if (!raw.ok) return raw.error ?? "no screen";
-  const head = freshness(meta.view?.written_at, now, raw.mtimeMs);
+  // screen.txt's own write time: view.json is a separate file, replaced on its
+  // own, so its stamp does not date this frame.
+  const head = freshness(undefined, now, raw.mtimeMs);
   const body = raw.body ?? "";
   if (body.trim() === "") {
     return `${head}\nThe TUI painted no composed frame (a tab that renders as plain text, or it is suspended).`;
@@ -222,10 +264,14 @@ export function deployAnswer(dir: string, now: Date): string {
   const head = freshness(view.written_at, now, mtimeMs);
   const d = view.deploy ?? {};
   if (d.loaded !== true) {
+    if (d.loading === true) {
+      return `${head}\nThe deploy tab is loading its state right now, so the deployed commit is not known yet.`;
+    }
     return `${head}\nThe deploy tab has not loaded its state yet (nobody has opened it this run), so the deployed commit is unknown.`;
   }
   const commits = Array.isArray(d.pending_commits) ? (d.pending_commits as string[]) : [];
   const lines = [
+    fetchedLine(d.fetched_at, now),
     ...deployedLines(d.deployed),
     // A key the producer did not write at all is read as unread, never as
     // absent: once the tab has loaded, every one of these is a fact the TUI
@@ -239,10 +285,17 @@ export function deployAnswer(dir: string, now: Date): string {
     containerLine(d.container_status ?? null),
     // Whether the VM runs this machine's config home and profiles.
     fmt("config home vs the VM", d.config_home ?? null),
-    fmt("run in flight", d.run),
+    runLine(d.run),
   ].filter((l): l is string => l !== undefined);
+  const total = d.pending_commit_count;
+  const excerpt =
+    typeof total === "number" && total > commits.length
+      ? `; the ${commits.length} newest of ${total}`
+      : "";
   const tail =
-    commits.length > 0 ? `\n\nPending commits (newest first):\n${commits.join("\n")}` : "";
+    commits.length > 0
+      ? `\n\nPending commits (newest first${excerpt}):\n${commits.join("\n")}`
+      : "";
   return `${head}\n${lines.join("\n")}${tail}`;
 }
 
@@ -266,7 +319,8 @@ export function memoryLine(value: unknown): string {
     incident?: { kind?: unknown; since?: unknown } | null;
     credentials?: Record<string, { result?: unknown; status?: unknown; code?: unknown } | null>;
     last_error?: { op?: unknown; code?: unknown; message?: unknown } | null;
-    serving?: { ok?: unknown; since?: unknown; reason?: unknown } | null;
+    serving?: unknown;
+    serving_phrase?: unknown;
     curation?: {
       state?: unknown;
       day?: unknown;
@@ -296,10 +350,14 @@ export function memoryLine(value: unknown): string {
       ? `; last error ${txt(m.last_error.op)}: ${txt(m.last_error.code)} ${txt(m.last_error.message, "").slice(0, 120)}`
       : "";
   // Memory that authenticates but cannot search says so.
+  // The TUI publishes the phrase src/memory/health.ts servingPhrase composes;
+  // a view without it (an older TUI build) cannot say, and says so.
   const serving =
-    m.serving && (m.serving.ok === false || typeof m.serving.since === "string")
-      ? `; NOT serving search${typeof m.serving.since === "string" ? ` since ${m.serving.since}` : ""}${typeof m.serving.reason === "string" ? ` — ${m.serving.reason.slice(0, 160)}` : ""}`
-      : "";
+    typeof m.serving_phrase === "string"
+      ? m.serving_phrase
+      : m.serving
+        ? "; serving search UNKNOWN (this TUI build publishes no serving phrase)"
+        : "";
   // The day's EOD curation — loud when it did not reach memory,
   // UNKNOWN when the daemon could not read its ledger; the lessons' balance.
   const c = m.curation;
@@ -381,12 +439,19 @@ export function daemonLoadLine(value: unknown): string {
       : "";
   if (e.state === "stalled")
     return `daemon event loop: STALLED since ${typeof e.since === "string" ? e.since : "?"} — ${e.stall && typeof e.stall.detail === "string" ? e.stall.detail.slice(0, 400) : figures}${longest}`;
+  // An "ok" is only as good as its figures: a block missing any of them is
+  // reported UNKNOWN, as the daemon's own validation does, never ok.
+  const complete = [e.p50_ms, e.p99_ms, e.max_ms, e.covered_s].every(
+    (v) => typeof v === "number" && Number.isFinite(v),
+  );
+  if (e.state === "ok" && !complete)
+    return `daemon event loop: UNKNOWN (the block says ok but its figures are incomplete)${longest}; ${cpu}`;
   if (e.state === "ok") return `daemon event loop: ok — ${figures}${longest}; ${cpu}`;
   return `daemon event loop: UNKNOWN (not measured yet)${longest}; ${cpu}`;
 }
 
 /**
- * The archiver as one line (docs/archiving.md §11): the line the TUI
+ * The archiver as one line: the line the TUI
  * rendered from status.json, with what needs a person first. Absent (an older
  * TUI) or `null` (the TUI has no snapshot) is an explicit UNKNOWN — a dropped
  * line would read as "nothing to report".
@@ -433,7 +498,8 @@ export function boardAnswer(dir: string, now: Date): string {
     fmt("tab on screen", (view.screen ?? {}).tab),
     fmt("daemon health", b.health),
     fmt("dry run", b.dry_run),
-    fmt("open PRs", b.total),
+    fmt("tracked PRs (not closed)", b.total),
+    fmt("open PRs offered for review (not tracked)", b.offered ?? null),
     fmt("by state", b.by_state),
     fmt("rounds running", b.running_rounds),
     fmt("max concurrent rounds", b.max_concurrent_rounds),
@@ -444,12 +510,15 @@ export function boardAnswer(dir: string, now: Date): string {
     daemonLoadLine(view.daemon),
     archiveLine(view.archive),
     fmt("selected PR", view.selected),
+    view.selected?.["offered"] === true
+      ? "selected PR is offered for review: open on GitHub, not tracked by the daemon, never reviewed (R on the board starts a review)"
+      : undefined,
     fmt("pi pane", view.pane),
     fmt("notice line", view.notice),
   ].filter((l): l is string => l !== undefined);
   return (
     `${head}\n${lines.join("\n")}\n\n` +
-    `This is a projection, not the whole board — /feed/snapshot.json has every PR row.`
+    `This is a projection, not the whole board — ${join(dir, "snapshot.json")} has every PR row.`
   );
 }
 

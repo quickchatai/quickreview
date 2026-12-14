@@ -22,15 +22,7 @@
 // Builds land in `<state home>/replay/agents/<side>/`, the old side's config
 // home in `<state home>/replay/home/old/`; both are rebuilt on every preview
 // and start, so a replay always reads the profiles as they are.
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { parseConfig, type Config } from "../config.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
@@ -56,13 +48,15 @@ import {
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
+  loadProfileThreatModel,
   type ProfileLookup,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { latestBaseline, readBaselines, type ProfileBaseline } from "./baselines.js";
 import type { Refusal, StateFs } from "./engine.js";
-import { checkProfile, unlinkWritePath } from "./profile.js";
+import { isAgentName } from "@quickchatai/pi-quickreview/src/scan/caseread.js";
+import { checkProfile, copyTree, unlinkWritePath } from "./profile.js";
 import type { SideName } from "./replay.js";
-import { profileStatus } from "./tuning.js";
+import { profileStatus, recoverProfileWrite } from "./tuning.js";
 
 /** Where each side's agents are built, relative to the state home. */
 export const REPLAY_AGENTS_DIR = "replay/agents";
@@ -88,6 +82,10 @@ export interface ReplaySide {
   cfg: Config;
   ecosystem: Ecosystem;
   heuristics: HeuristicsExtension;
+  /** The profile's threat model (`loadProfileThreatModel`), or null when it
+   * keeps none: what a round of this side plans by when the repository keeps
+   * no threat model of its own. */
+  threatModel: string | null;
   agentsDir: string;
   /** The built agent file, or null when this build has no such agent. */
   agentText(agent: string): string | null;
@@ -134,6 +132,13 @@ export function replaySides(
   }
 
   const home = { root: deps.root, env: deps.env };
+  // A profile write awaiting recovery may have left a profile half written:
+  // no side is resolved until it is retried, whichever profiles are named.
+  const pending = recoverProfileWrite(
+    { state: deps.state, profiles: home, memory: null, clock: deps.clock },
+    false,
+  );
+  if (!pending.ok) return pending;
   let newProfile = (req.new_profile ?? "").trim();
   if (newProfile === "") {
     const status = profileStatus({
@@ -268,13 +273,14 @@ function restoreBaseline(
     assertPathSegment("profile", b.profile);
     rmSync(out, { recursive: true, force: true });
     mkdirSync(out, { recursive: true });
-    // The copy keeps links, and a copied link still points into the LIVE
-    // tree (a profile directory linked into the operator's dotfiles), so
-    // every link on the path of a restoring write is cut first — the same
-    // hazard, and the same guard, as `checkStaged`.
+    // The copy keeps links: one that led inside profiles/ leads to the same
+    // place in the copy (`copyTree`), one that leads out of it (a profile
+    // directory linked into the operator's dotfiles) still points into the
+    // LIVE tree, so every link on the path of a restoring write is cut first
+    // — the same hazard, and the same guard, as `checkStaged`.
     const real = join(configHome(deps.env), PROFILES_DIR);
     const root = join(out, PROFILES_DIR);
-    if (existsSync(real)) cpSync(realpathSync(real), root, { recursive: true });
+    if (existsSync(real)) copyTree(realpathSync(real), root, [real]);
     const dir = join(root, b.profile);
     for (const w of unwind) {
       if (!w.existed) {
@@ -351,6 +357,7 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
   const cfg = applyProfileOverlays(deps.root, base, lookup);
   const ecosystemName = loadProfileEcosystem(deps.root, src.profile, lookup);
   const heuristics = loadProfileHeuristics(deps.root, src.profile, lookup);
+  const threatModel = loadProfileThreatModel(deps.root, src.profile, lookup);
   const outDir = join(deps.stateRoot, REPLAY_AGENTS_DIR, name);
   buildAgents(join(deps.root, "agents"), outDir, {
     root: deps.root,
@@ -378,9 +385,10 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
     cfg,
     ecosystem: ecosystemFor(ecosystemName),
     heuristics,
+    threatModel,
     agentsDir: outDir,
     agentText: (agent) => {
-      if (!/^[a-z][a-z0-9-]*$/.test(agent)) return null;
+      if (!isAgentName(agent)) return null;
       try {
         return readFileSync(join(outDir, `${agent}.md`), "utf8");
       } catch (err) {

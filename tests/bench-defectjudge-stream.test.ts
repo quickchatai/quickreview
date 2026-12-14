@@ -40,7 +40,7 @@ describe("a judge round whose pi output stream failed", () => {
       defectSetVersion: "1",
       resume: false,
       log: () => {},
-      pi: { root: "/x", cwd: dir, model: "m", env: {}, timeoutMs: 1000 },
+      pi: { root: "/x", cwd: dir, model: "m", env: {}, timeoutMs: 1000, runtime: {} as never },
     });
     expect(j!.error).toContain("ENOSPC");
     expect(JSON.parse(readFileSync(roundFile(dir, "o__r@1", 1), "utf8")).error).toContain(

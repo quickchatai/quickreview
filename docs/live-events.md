@@ -83,7 +83,22 @@ status` carries both, and the plugin reads the same projection through
   port's `subscribe(listener, {updates: true})` is how the writer hears the
   update events the ordinary stream leaves out.
 - `createLensRunner` takes `live: (id, agent) => LiveSink` and logs each pass to
-  `lens-<id>.jsonl`.
+  `lens-<id>.jsonl`. The bot's round worker (`src/botworker.ts`) gives its
+  runner one (`lensLiveSinks`, `packages/pi-plugin/src/engine/livewire.ts`), so
+  the board's transcript viewer finds a log for every pass the main log names.
+  A one-shot does the same: `review()` asks its runtime for the run with the
+  round's live log and the main session's identity
+  (`ReviewOptions.runtime({ runDir, live })`), and the review runtime
+  (`packages/pi-plugin/src/engine/reviewsdk.ts`) gives its runner the sinks,
+  so `qcr review` and the plugin's `/qcr-review` write a `lens-<id>.jsonl` per
+  pass beside `main.jsonl`. A debug round (`--debug-pi`) writes neither.
+- The bot's debug round (`src/debuground.ts`) writes the main log a worker's
+  round keeps: its extension (`extensions/debug-round.ts`, `debugLiveSink`)
+  feeds the interactive pi's events to it when the pane names the round
+  (`QCR_DEBUG_LIVE_ROUND`), and the pane's entry (`src/debugroundpi.ts`),
+  which runs as the run uid while the pi may run as the tool uid, projects it
+  into `state/round-progress/pr-<n>.json`, the snapshot a post is checked
+  against. It writes no `lens-<id>.jsonl`.
 - `qcr review status` projects the latest round to show which lenses run, what
   each is doing and what the parent is doing, before the stage record exists.
 - `qcr live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]` prints the

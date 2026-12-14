@@ -53,7 +53,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { isInside } from "./pathinside.js";
 import type { CoreConfig } from "./reviewconfig.js";
 import { buildBenchAgents } from "./engine/roundagents.js";
-import { benchSettings } from "./pibuiltins.js";
+import { benchSettings, DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "./pibuiltins.js";
 import { copyPiAuth, ENGINE_AUTH_WORDS, type AuthCopyWords } from "./engine/auth.js";
 import type { ProfileLookup } from "./profiles.js";
 import { HOST_CONTEXT_STUB, reviewerStubSource } from "./reviewerstub.js";
@@ -92,7 +92,7 @@ const CONTEXT_CANDIDATES = [
 /** pi's idle timeout for a model stream: the production project setting
  * (`.pi/settings.json`), which the host route's cwd no longer carries.
  * tests/host-isolation.test.ts pins it to that file. */
-export const HOST_HTTP_IDLE_TIMEOUT_MS = 120_000;
+export const HOST_HTTP_IDLE_TIMEOUT_MS = DEFAULT_HTTP_IDLE_TIMEOUT_MS;
 
 /** The private agent dir's settings.json: what the SDK host reads from it (the
  * durable retry, the idle timeout) and the trust default. No `extensions`
@@ -155,15 +155,21 @@ export function ancestorContextFiles(dir: string): string[] {
   return hits;
 }
 
-/** The working tree `dir` stands in: its nearest ancestor with a `.git`. */
-function checkoutOf(dir: string): string {
+/** The git working tree `dir` sits in: its nearest ancestor (itself included)
+ * with a `.git`, or null when it sits in none. */
+export function enclosingCheckout(dir: string): string | null {
   let d = real(dir);
   for (;;) {
     if (existsSync(join(d, ".git"))) return d;
     const parent = dirname(d);
-    if (parent === d) return real(dir);
+    if (parent === d) return null;
     d = parent;
   }
+}
+
+/** The working tree `dir` stands in: its nearest ancestor with a `.git`. */
+function checkoutOf(dir: string): string {
+  return enclosingCheckout(dir) ?? real(dir);
 }
 
 /**

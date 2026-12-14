@@ -4,7 +4,7 @@
 // authoritative reconcile, the push backstop and the sweep that releases a
 // lost nudge's claim.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SingleFlight } from "../src/singleflight.js";
+import { SingleFlight, type FlightPass } from "../src/singleflight.js";
 
 const OVERDUE_MS = 900_000;
 
@@ -126,5 +126,98 @@ describe("SingleFlight — the bound", () => {
     await ra;
     await expect(rb).resolves.toBe("b");
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("SingleFlight — a bound that is no bound", () => {
+  // `[daemon] poll_interval_s = 0` makes the reconcile bound 0: every pass
+  // would be overdue the moment it started, and each tick would start one more
+  // GitHub read beside it. A bound that is not a positive, finite number
+  // abandons nothing: a tick is skipped, a waiter waits for the pass to settle.
+  // MUTATION: drop the bound check from SingleFlight.live (back to
+  // `age < overdueMs()`) — this fails.
+  for (const bound of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    it(`overdueMs ${bound}: a running pass is never abandoned, and a waiter waits for it`, async () => {
+      const overdue: number[] = [];
+      const sf = new SingleFlight({
+        overdueMs: () => bound,
+        now: () => Date.now(),
+        onOverdue: (age) => overdue.push(age),
+      });
+      const hung = gatedPass();
+      const rh = sf.run(hung.pass);
+      expect(sf.running()).toBe(true);
+      await vi.advanceTimersByTimeAsync(OVERDUE_MS);
+      expect(sf.running()).toBe(true);
+      const waiter = gatedPass();
+      const rw = sf.run(waiter.pass);
+      await vi.advanceTimersByTimeAsync(OVERDUE_MS);
+      expect(waiter.started()).toBe(false);
+      expect(overdue).toEqual([]);
+      // the wait sets no timer of its own: nothing polls a pass with no bound
+      expect(vi.getTimerCount()).toBe(0);
+      hung.release();
+      await expect(rh).resolves.toBe("done");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(waiter.started()).toBe(true);
+      waiter.release();
+      await expect(rw).resolves.toBe("done");
+      expect(sf.running()).toBe(false);
+    });
+  }
+
+  // A bound past what one timer can hold (2^31 - 1 ms) is waited in steps,
+  // not read by node as 1 ms (a waiter would then poll every millisecond).
+  it("a bound longer than one timer can hold is still waited out whole", async () => {
+    const long = 2 ** 32;
+    const sf = new SingleFlight({
+      overdueMs: () => long,
+      now: () => Date.now(),
+      onOverdue: () => {},
+    });
+    const hung = gatedPass();
+    void sf.run(hung.pass);
+    const waiter = gatedPass();
+    const rw = sf.run(waiter.pass);
+    await vi.advanceTimersByTimeAsync(long - 1);
+    expect(waiter.started()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(waiter.started()).toBe(true);
+    waiter.release();
+    await expect(rw).resolves.toBe("done");
+    hung.release();
+  });
+});
+
+describe("SingleFlight — a pass knows when it is no longer the pass", () => {
+  // An abandoned pass runs on beside its replacement; when it settles, what it
+  // observed is older than what the replacement may already have kept. It is
+  // told, so its caller keeps none of it.
+  // MUTATION: have `current()` answer true for every pass — this fails.
+  it("an abandoned pass is not current; its replacement is", async () => {
+    const { sf } = flight();
+    let first: FlightPass | undefined;
+    let second: FlightPass | undefined;
+    const hung = gatedPass();
+    const rh = sf.run((pass) => {
+      first = pass;
+      return hung.pass();
+    });
+    expect(first!.current()).toBe(true);
+    await vi.advanceTimersByTimeAsync(OVERDUE_MS);
+    expect(sf.running()).toBe(false); // abandoned
+    expect(first!.current()).toBe(false);
+    const next = gatedPass();
+    const rn = sf.run((pass) => {
+      second = pass;
+      return next.pass();
+    });
+    expect(second!.current()).toBe(true);
+    hung.release();
+    await expect(rh).resolves.toBe("done");
+    expect(first!.current()).toBe(false);
+    expect(second!.current()).toBe(true);
+    next.release();
+    await expect(rn).resolves.toBe("done");
   });
 });

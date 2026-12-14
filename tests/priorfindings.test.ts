@@ -100,6 +100,17 @@ describe("collectPriorFindings — what is still open", () => {
     expect(task).toContain("why human");
     expect(task).toContain("evidence human");
   });
+  // A plain posted entry with no `posted_as` went out as a question
+  // (reviewrender readPosted). MUTATION: require a `posted_as` in
+  // isPostedRow again — the finding drops off the list, and this fails.
+  it("lists a posted finding the record gave no tag, as the question it was posted as", () => {
+    const r1 = deliveredRound(7);
+    ingest(7, r1, [blocker("untagged", 10, { posted_as: null, severity: "P3" })]);
+    const list = collectPriorFindings({ store, findingsDir: findingsDir() }, 7, r1 + 1);
+    expect(list.findings.map((f) => [f.finding_key, f.posted_as, f.blocking])).toEqual([
+      ["untagged", "question", false],
+    ]);
+  });
   it("carries the original rationale and evidence into a blank-slate task", () => {
     const r1 = deliveredRound(7);
     ingest(7, r1, [blocker("context", 10)]);
@@ -193,6 +204,25 @@ describe("collectPriorFindings — what is still open", () => {
         [`${r1}:f2`, "conceded"],
       ]),
     );
+  });
+
+  // A LEFT anchor numbers the base's lines: a concession one line from a
+  // right-side finding by number is somewhere else in the file.
+  // MUTATION: drop the side check from `sameSite` (finding-chain.ts) — this fails.
+  it("a concession on the other side of the diff does not drop a finding", () => {
+    const r1 = deliveredRound(7);
+    ingest(7, r1, [blocker("f1", 10)]);
+    const r2 = deliveredRound(7);
+    ingest(7, r2, [
+      blocker("c1", 11, {
+        disposition: "conceded",
+        raised_in_round: r1,
+        posted_as: null,
+        side: "LEFT",
+      }),
+    ]);
+    const list = collectPriorFindings({ store, findingsDir: findingsDir() }, 7, r2 + 1);
+    expect(list.findings.map((f) => f.ref)).toEqual([`${r1}:f1`]);
   });
 
   it("drops a finding a later settled:<thread> kill names", () => {

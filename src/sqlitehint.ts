@@ -18,6 +18,7 @@ export const SQLITE_FREE_VERBS = [
   "version",
   "update",
   "plugin",
+  "github-token",
 ] as const;
 
 /** Is `err` the SQLite driver failing to load (the package missing, or its
@@ -37,16 +38,21 @@ function driverError(err: unknown): unknown {
   return null;
 }
 
+/** Node's own words for a native file it could not load: dlopen's refusal
+ * (missing file, wrong format, wrong architecture, missing symbol) and a file
+ * built for another Node. */
+const NATIVE_LOAD_FAILURE =
+  /ERR_DLOPEN_FAILED|cannot open shared object file|invalid ELF header|wrong ELF class|wrong architecture|image not found|not a valid Win32 application|did not self-register|undefined symbol|compiled against a different Node\.js version|NODE_MODULE_VERSION/i;
+
+/** Is `err` itself the driver failing to load? Its file's name is evidence
+ * only beside a failure to load it: a message that merely names the driver
+ * (a copy that failed, a path in some other text) is not. */
 function driverFailure(err: unknown): boolean {
   const code = err instanceof Error ? String((err as { code?: unknown }).code ?? "") : "";
   const msg = err instanceof Error ? `${err.message} ${code}` : String(err);
   const missing = /cannot find (module|package)|ERR_MODULE_NOT_FOUND/i.test(msg);
-  if (/better[-_]sqlite3/i.test(msg) && missing) return true;
-  return (
-    /Could not locate the bindings file/i.test(msg) ||
-    /better_sqlite3\.node/i.test(msg) ||
-    (/NODE_MODULE_VERSION/.test(msg) && /sqlite/i.test(msg))
-  );
+  if (/better[-_]sqlite3/i.test(msg) && (missing || NATIVE_LOAD_FAILURE.test(msg))) return true;
+  return /Could not locate the bindings file/i.test(msg);
 }
 
 /** "`qcr`, `qcr review`, … and `qcr update`": every command that works without the driver. */

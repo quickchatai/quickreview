@@ -133,6 +133,8 @@ function harness(
     unreadable?: number;
     daemonRunning?: boolean;
     pollAttempts?: number;
+    /** The running daemon's status.json `dry_run`; null: status.json unreadable. */
+    runningDryRun?: boolean | null;
   } = {},
 ): Harness {
   const calls: string[][] = [];
@@ -168,6 +170,12 @@ function harness(
             `${(typeof rec.recorded_at === "string" ? rec.recorded_at : `2026-08-30T11:5${i}:00.000Z`).replace(/[:.]/g, "-")}-000${i}-rec.json`,
         );
         return { code: 0, stdout: `${names.join("\n")}\n`, stderr: "" };
+      }
+      if (args.includes("cat") && args.at(-1)!.endsWith("/status.json")) {
+        const dryRun = o.runningDryRun === undefined ? true : o.runningDryRun;
+        return dryRun === null
+          ? { code: 1, stdout: "", stderr: "cat: status.json: No such file or directory" }
+          : { code: 0, stdout: JSON.stringify({ dry_run: dryRun }), stderr: "" };
       }
       if (args.includes("cat")) {
         const path = args[args.length - 1]!;
@@ -313,6 +321,29 @@ describe("asking for the PR", () => {
     expect(h.calls.some((c) => c.includes("why"))).toBe(false);
   });
 
+  // MUTATION: take the posture from config.toml alone (drop runningDryRun in postingPosture) — this fails.
+  it("promises nothing posts only when the running daemon is in dry-run too", async () => {
+    const live = (await harness({ runningDryRun: false }).engine.runStep(PROOF_STEP_ID)).checks[0]!
+      .detail;
+    expect(live).toMatch(/LIVE \(the running daemon started with dry_run = false/);
+    expect(live).not.toContain("Nothing will be posted");
+    const unread = (await harness({ runningDryRun: null }).engine.runStep(PROOF_STEP_ID)).checks[0]!
+      .detail;
+    expect(unread).toMatch(/so posting is unknown/);
+    expect(unread).not.toContain("Nothing will be posted");
+  });
+
+  // MUTATION: drop the trigger = "all" branch of the offer's later-reviews line — this fails.
+  it('on trigger = "all" the offer does not say later reviews need the label', async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(readFileSync(join(root, "config.toml"), "utf8"), "github", "trigger", "all")!,
+    );
+    const ask = (await harness().engine.runStep(PROOF_STEP_ID)).checks[0]!.detail;
+    expect(ask).not.toMatch(/never reviews anything on its own initiative/);
+    expect(ask).toMatch(/every open PR that is not a draft and not a bot's/);
+  });
+
   it("refuses to watch when the daemon is not running, and names the bring-up step", async () => {
     const h = harness({ daemonRunning: false });
     const result = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
@@ -360,7 +391,7 @@ describe("following the round to completion", () => {
     const result = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
     const detail = result.checks.find((c) => c.name === "nothing-posted")!.detail;
     expect(detail).toMatch(/2 would-be GitHub calls for #17 were recorded/);
-    expect(detail).toMatch(/none was executed/);
+    expect(detail).toMatch(/reports no executed call/);
   });
 });
 
@@ -410,6 +441,29 @@ describe("the two paths that actually happen", () => {
     // The live config the install locator found — never a checkout-relative one.
     expect(result.failures.join(" ")).toContain(`grep -n '^dry_run' ${join(root, "config.toml")}`);
     expect(h.engine.choices()[PROOF_CHOICE_KEY]).toBeUndefined();
+  });
+
+  // MUTATION: drop the live branch in finish() (a live posture with no recorded review) — this fails.
+  it("on a LIVE installation the operator said yes to, no dry-run record is the review posted, not a failure", async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      readFileSync(join(root, "config.toml"), "utf8").replace(
+        /^dry_run = true/m,
+        "dry_run = false",
+      ),
+    );
+    const h = harness({ runningDryRun: false, dryrunListCode: 2 });
+    const result = await h.engine.runStep(PROOF_STEP_ID, { pr: 17, confirm_live: "yes" });
+    expect(result.ok, result.failures.join("; ")).toBe(true);
+    expect(result.checks.find((c) => c.name === "posted")?.detail).toMatch(
+      /posted the review to GitHub/,
+    );
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toMatchObject({
+      pr: 17,
+      round_no: 1,
+      review_shown: false,
+      posted_live: true,
+    });
   });
 
   it("a review recorded BEFORE the finished round started is not shown as that round's output", async () => {
@@ -583,6 +637,22 @@ describe("verify and resumability", () => {
     const all = await stale.engine.verifyAll();
     expect(all.results[0]!.ok).toBe(false);
     expect(all.results[0]!.failures.join(" ")).toMatch(/no longer shows #17 round 9/);
+  });
+
+  it("a round of the same number with another verdict does not verify the recorded proof", async () => {
+    seedChoices({
+      [PROOF_CHOICE_KEY]: {
+        pr: 17,
+        round_no: 1,
+        verdict: "REQUEST_CHANGES",
+        completed_at: "2026-08-30T11:59:00Z",
+        review_shown: true,
+      },
+    });
+    const other = harness({ whyRounds: [[{ round_no: 1, status: "done", verdict: "APPROVE" }]] });
+    const all = await other.engine.verifyAll();
+    expect(all.results[0]!.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/verdict APPROVE/);
   });
 
   it("does not ask twice: a re-run follows the PR it already recorded", async () => {

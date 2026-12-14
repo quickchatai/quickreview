@@ -345,22 +345,19 @@ describe("S4: every PR-session wake goes through wakes.ts", () => {
   });
 
   /**
-   * The assertion above greps for a CALL SHAPE, and the one
-   * module that actually reaches a `pr-<n>` session from outside the daemon
-   * does not use it: `src/tui/msg.ts` writes the inject FILE itself, over ssh,
-   * with `docker exec … mv … inject/<session>/<name>.md`. The regex above
-   * cannot see that.
+   * The assertion above greps for a CALL SHAPE, and a module that reaches a
+   * session from outside the daemon need not use it: it can write the inject
+   * FILE itself, over ssh, with `docker exec … mv … inject/<session>/<name>.md`
+   * (the quick-message box once did). The regex above cannot see that.
    *
    * This is the fence for the OTHER spelling: constructing an inject path.
    * It names the file rather than the call, so a future module that reaches a
    * PR session by writing the drop-box directly fails here even if it never
    * calls `.inject(pr, …)`.
    *
-   * The allowlist is the point. `msg.ts` is a sanctioned operator-initiated
-   * exception ("the board is read-only over ssh with exactly two
-   * exceptions", the quick-message box being the first), and an exception the
-   * suite cannot see is indistinguishable from an oversight, so it is written
-   * down here with what makes it legal.
+   * The allowlist is the point: an exception the suite cannot see is
+   * indistinguishable from an oversight, so each one is written down here
+   * with what makes it legal.
    */
   it(
     "only the sanctioned writers construct a session's inject drop-box path",
@@ -382,14 +379,6 @@ describe("S4: every PR-session wake goes through wakes.ts", () => {
         {
           file: "src/companioninbox.ts",
           why: "the companion inbox (inject/companion-inbox/): a directory of alert items the companion's TUI pulls and acks, never a session's drop-box and never delivered to a pi session (the overseer it replaced is retired)",
-        },
-        {
-          file: "src/tui/msg.ts",
-          why:
-            "RATIFIED operator exception: the quick-message box (`m`) addresses a session the operator is NOT focused on. " +
-            "Human-initiated, never automatic, carries no verdict, and reaches the same bridge the daemon uses. It " +
-            "deliberately does not go through wakeOrHold — an operator asking a question mid-round is the operator's call. " +
-            "This is the writer the `.inject(pr, …)` grep above structurally CANNOT see (MC-10), which is why this fence exists.",
         },
         {
           file: "src/tui/companion.ts",
@@ -429,7 +418,7 @@ describe("S4: every PR-session wake goes through wakes.ts", () => {
       // Comments are stripped first: several modules DESCRIBE the drop-box
       // without writing to it, and a fence that fires on prose gets muted.
       // BOTH spellings are detected — the path-segment form `…/inject/<x>` that
-      // msg.ts and companion.ts use, and the `join(root, "inject", …)` form
+      // companion.ts uses, and the `join(root, "inject", …)` form
       // sessions.ts uses. A fence that caught only the first spelling would
       // pass a rogue writer using the second: a detector tuned to today's call
       // sites is the same false all-clear as grepping for a name instead of a

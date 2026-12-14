@@ -116,7 +116,12 @@ function mkGithub(name: string) {
   };
 }
 
-type Posted = { path: string; line: number; body: string };
+type Posted = {
+  path: string;
+  line: number;
+  body: string;
+  user?: { login: string; type: string };
+};
 
 /** GitHub's API: the PR, its comments (`seed` are there already), and the
  * reviews posted to it. */
@@ -129,7 +134,12 @@ function stubApi(gh: ReturnType<typeof mkGithub>, seed: Posted[] = []) {
     if (method === "POST" && url.endsWith("/pulls/7/reviews")) {
       const b = JSON.parse(String(init!.body));
       posts.push({ body: b });
-      onPr.push(...b.comments);
+      onPr.push(
+        ...b.comments.map((c: Posted) => ({
+          ...c,
+          user: { login: "quickreview[bot]", type: "Bot" },
+        })),
+      );
       return new Response(JSON.stringify({ id: 1, html_url: "https://example.test/r/1" }), {
         status: 200,
       });
@@ -294,6 +304,7 @@ describe("a post sends what the bot has not already posted", () => {
         path: "src/a.ts",
         line: 9,
         body: `**b is wrong**\n\nb should not be 2.\n\n${findingMarker(5, "zz")}`,
+        user: { login: "quickreview[bot]", type: "Bot" },
       },
     ]);
     const repo = cwdRepo("post-cwd");
@@ -313,7 +324,12 @@ describe("a post sends what the bot has not already posted", () => {
   it("when the bot already posted every finding, posts nothing, not even a review body", async () => {
     const gh = mkGithub("post-none");
     const api = stubApi(gh, [
-      { path: "src/a.ts", line: 9, body: `**b is wrong**\n\n${findingMarker(5, "zz")}` },
+      {
+        path: "src/a.ts",
+        line: 9,
+        body: `**b is wrong**\n\n${findingMarker(5, "zz")}`,
+        user: { login: "quickreview[bot]", type: "Bot" },
+      },
     ]);
     const repo = cwdRepo("post-none-cwd");
     const pi = scriptedPi("post-none", [[finding("f1", 2, "P1", "b is wrong")]]);

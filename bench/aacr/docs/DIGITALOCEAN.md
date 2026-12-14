@@ -117,8 +117,10 @@ timed-out ones.
 `googleModels()` in `src/bench/auth.ts` adds it to pi's BUILT-IN `google`
 provider — the native Gemini API with pi's own request handling, no pi upgrade.
 Its thinking levels are low, medium and high (the Gemini Pro line's), so every
-tier runs as asked. Prices: $2.00 input, $10.00 output (thinking included),
-$0.10 cached input per 1M tokens until 2026-11-30, double from 2026-12-01.
+tier runs as asked. Prices: $4.00 input, $20.00 output (thinking included),
+$0.20 cached input per 1M tokens from 2026-12-01, the list rates `googleModels()`
+and `openmodels/models.py` carry; the introductory rates to 2026-11-30 were half
+that.
 
 Store the key once, in your own terminal, from the repository root:
 

@@ -228,6 +228,32 @@ describe("qcr review: destinations and the per-repo default", () => {
     expect(h2.lines.filter((l) => l.startsWith("{"))).toHaveLength(1);
   });
 
+  // JSON as the only destination is the agent's stdout, whatever chose it
+  // (`--to json`, a saved default): the price preview and the memory notice
+  // never go before the object, as under `--json`. With the terminal among
+  // the destinations they still do.
+  // MUTATION: give the review's progress `deps.out` whenever `--json` was not
+  // passed — this fails.
+  it("JSON as the only destination keeps stdout to the one object, however it was chosen", async () => {
+    const repo = mkRepo("json-only");
+    rich(repo);
+    const pi = happyPi("json-only");
+    const flagged = harness({ repo, piBin: pi.bin, confirm: null });
+    expect(await runReviewCli(["--to", "json", "--full"], false, flagged.deps)).toBe(0);
+    expect(flagged.lines).toHaveLength(1);
+    expect(jsonLine(flagged.lines).ok).toBe(true);
+
+    saveDefaultDestinations(repo, ["json"]);
+    const saved = harness({ repo, piBin: pi.bin, confirm: null });
+    expect(await runReviewCli(["--full"], false, saved.deps)).toBe(0);
+    expect(saved.lines).toHaveLength(1);
+    expect(jsonLine(saved.lines).ok).toBe(true);
+
+    const both = harness({ repo, piBin: pi.bin, confirm: null });
+    expect(await runReviewCli(["--to", "terminal,json", "--full"], false, both.deps)).toBe(0);
+    expect(both.text()).toMatch(/^Review /m);
+  });
+
   it("declining the question starts nothing", async () => {
     const repo = mkRepo("ask-decline");
     rich(repo);

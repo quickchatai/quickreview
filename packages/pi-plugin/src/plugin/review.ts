@@ -438,6 +438,8 @@ async function reviewJob(
       runDir = req.runDir;
       return deps.runtime(config, {
         hostPi: true,
+        // The round's live log: each lens pass logs beside the main one.
+        ...(req.live !== undefined ? { live: req.live } : {}),
         // The login this pi lent the run, and the route it resolved.
         ...runHost,
         warn: log,

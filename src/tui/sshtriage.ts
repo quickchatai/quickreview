@@ -12,8 +12,10 @@
 // probe is local-ish, bounded and non-interactive (BatchMode), so a triage can
 // never hang the TUI and never prompts for a passphrase behind the alt screen.
 import {
+  newAgentFollowUp,
   sshIdentityLines,
   sshAgentUnavailable,
+  SSH_AGENT_EMPTY_LINE,
   sshConfigRows,
   SSH_HOST_KEY_FAILURE,
   SSH_DNS_FAILURE,
@@ -21,7 +23,7 @@ import {
   SSH_ROUTE_FAILURE,
 } from "../ssh-observation.js";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import type { TuiConfig } from "../config.js";
 import { masterCheckArgv } from "./connect.js";
@@ -56,6 +58,9 @@ export interface ConnectionDiagnosis {
   cause: string;
   /** The exact command to paste into their own shell ("" = nothing to run). */
   remedy: string;
+  /** What to do once the remedy has run, when this TUI cannot see its effect.
+   * Prose to read, never part of the command to paste. */
+  then?: string;
   /** Raw evidence (ssh stderr, agent output) — never a guess. */
   detail?: string;
 }
@@ -63,8 +68,10 @@ export interface ConnectionDiagnosis {
 export interface AgentProbe {
   /** An agent answered at all (SSH_AUTH_SOCK set and the socket live). */
   reachable: boolean;
-  /** One line per identity, exactly as `ssh-add -l` printed them. */
-  identities: string[];
+  /** One line per identity, exactly as `ssh-add -l` printed them; null when
+   * the agent answered and did not list them (it refused, or the listing
+   * failed): what it holds is then unknown, never "nothing". */
+  identities: string[] | null;
 }
 
 /** Everything `classifyConnection` is allowed to know. Collected by probes. */
@@ -76,9 +83,12 @@ export interface ConnectionProbes {
   controlPath?: string;
   /** That path exists on disk (a socket is there, live or not). */
   controlSocketExists: boolean;
-  /** Identity files ssh would offer for this host (`ssh -G`), expanded. */
+  /** Identity files ssh would offer for this host, as `ssh -G` spells them:
+   * a `~/` stays unexpanded, because they are printed for the operator's
+   * shell, whose home this process may not share (a containerised TUI). */
   identityFiles: string[];
-  /** The key we name in the remedy — the first identity that exists on disk. */
+  /** The key we name in the remedy — the first identity that exists on disk
+   * (probed at its local path), spelled as in `identityFiles`. */
   identity?: string;
   /** Fingerprint of `<identity>.pub`, when readable. */
   identityFingerprint?: string;
@@ -162,9 +172,13 @@ function firstLine(text: string): string {
 
 /** Does the agent hold the key ssh would offer for this host? */
 export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown" {
-  if (!p.agent.reachable || p.agent.identities.length === 0) return "no";
+  if (!p.agent.reachable) return "no";
+  const listed = p.agent.identities;
+  // An agent that would not list its keys may hold this one or not.
+  if (listed === null) return "unknown";
+  if (listed.length === 0) return "no";
   if (p.identityFingerprint)
-    return p.agent.identities.some((l) => l.includes(p.identityFingerprint!)) ? "yes" : "no";
+    return listed.some((l) => l.includes(p.identityFingerprint!)) ? "yes" : "no";
   // No fingerprint to match on (no readable `.pub`): ssh-add prints the key's
   // path as the comment for most keys, so a name match is still evidence.
   // Anything else is UNKNOWN, never "yes" — reading an agent holding somebody
@@ -172,19 +186,37 @@ export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown
   // the operator a remedy that cannot work.
   if (p.identity) {
     const base = p.identity.split("/").pop() ?? p.identity;
-    if (p.agent.identities.some((l) => l.includes(base))) return "yes";
+    if (listed.some((l) => l.includes(base))) return "yes";
   }
   return "unknown";
 }
 
 /** The `ssh-add` line for this host's key, or the generic one when ssh named
- * no identity file at all. An unreachable agent needs starting first. */
+ * no identity file at all. An unreachable agent needs starting first, and
+ * sshAddFollowUp says what comes after. */
 export function sshAddRemedy(p: ConnectionProbes): string {
   const named = p.identity ?? p.identityFiles[0];
-  // A resolved path is quoted so a space in it stays one argument; the generic
-  // fallback is left bare so the shell expands its `~`.
-  const add = `ssh-add ${named === undefined ? "~/.ssh/id_ed25519" : shellQuote(named)}`;
+  const add = `ssh-add ${shellPath(named ?? "~/.ssh/id_ed25519")}`;
   return p.agent.reachable ? add : `eval "$(ssh-agent -s)" && ${add}`;
+}
+
+/** A path for the operator's shell: quoted so a space stays one argument,
+ * with a leading `~/` left bare so that shell expands it against its home. */
+function shellPath(path: string): string {
+  return path.startsWith("~/") ? `~/${shellQuote(path.slice(2))}` : shellQuote(path);
+}
+
+/** After an sshAddRemedy that starts an agent: that agent lives in the
+ * operator's shell, whose SSH_AUTH_SOCK this TUI never had, so the TUI is
+ * started again from there. None when the agent is reachable already. */
+export function sshAddFollowUp(p: ConnectionProbes): string | undefined {
+  return p.agent.reachable ? undefined : `${newAgentFollowUp("qcr tui")}.`;
+}
+
+/** The key case's remedy, and what follows it. */
+function sshAddFix(p: ConnectionProbes): Pick<ConnectionDiagnosis, "remedy" | "then"> {
+  const then = sshAddFollowUp(p);
+  return { remedy: sshAddRemedy(p), ...(then !== undefined ? { then } : {}) };
 }
 
 /**
@@ -234,11 +266,24 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
       ...(evidence ? { detail: evidence } : {}),
     };
   }
+  if (keyIsRelevant && holdsKey === "yes") {
+    // The agent offered the very key ssh names (its fingerprint is listed), so
+    // an `ssh-add` of it again cannot change the answer: the host does not
+    // take that key, or gave up before reaching it. Say that, and give the
+    // verbose run that shows which keys were offered and refused.
+    const key = p.identity ?? p.identityFiles[0] ?? "the key";
+    return {
+      kind: "unknown",
+      cause: `ssh to ${p.host} was refused although the agent already holds ${key} — loading it again cannot help: ${p.host} does not take that key for this user, or gave up before reaching it`,
+      remedy: `ssh -v ${p.host} true`,
+      ...(evidence ? { detail: evidence } : {}),
+    };
+  }
   if (keyIsRelevant) {
     return {
       kind: "no-agent-key",
       cause: agentCause(p, holdsKey, `ssh to ${p.host} was refused for lack of a usable key`),
-      remedy: sshAddRemedy(p),
+      ...sshAddFix(p),
       ...(evidence ? { detail: evidence } : {}),
     };
   }
@@ -273,7 +318,7 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
     return {
       kind: "no-agent-key",
       cause: agentCause(p, holdsKey, `ssh to ${p.host} failed and no usable key is loaded`),
-      remedy: sshAddRemedy(p),
+      ...sshAddFix(p),
       ...(evidence ? { detail: evidence } : {}),
     };
   }
@@ -287,9 +332,11 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
 
 function agentCause(p: ConnectionProbes, holdsKey: "yes" | "no" | "unknown", lead: string): string {
   const key = p.identity ?? p.identityFiles[0];
-  const n = p.agent.identities.length;
   if (!p.agent.reachable)
     return `${lead}: no ssh agent is reachable (SSH_AUTH_SOCK is unset or the agent is not running)`;
+  if (p.agent.identities === null)
+    return `${lead}: the ssh agent answered but would not list its identities, so the TUI cannot tell whether ${key ?? "the right key"} is loaded`;
+  const n = p.agent.identities.length;
   if (n === 0)
     return `${lead}: the agent holds no identities${key ? ` — ${key} is not loaded` : ""}`;
   if (holdsKey === "no")
@@ -372,14 +419,28 @@ export function expandHome(path: string, home: string): string {
   return path.startsWith("~/") ? `${home}/${path.slice(2)}` : path;
 }
 
+/** Does the directory hold a unix socket? (An unreadable directory: no.) */
+export function dirHoldsSocket(dir: string): boolean {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some((e) => e.isSocket());
+  } catch {
+    return false;
+  }
+}
+
 /** True when SOMETHING is multiplexing at that path. An unexpandable token
- * (`%C`) leaves a path we cannot stat, so fall back to its directory rather
- * than reporting "no control socket", which is a different claim. */
-export function controlSocketPresent(path: string, exists: (p: string) => boolean): boolean {
+ * (`%C`) leaves a path we cannot stat, so fall back to its directory — which
+ * must exist AND hold a socket: a bare directory is not a control socket, so
+ * a wedged master is never diagnosed from it. */
+export function controlSocketPresent(
+  path: string,
+  exists: (p: string) => boolean,
+  hasSocketIn: (dir: string) => boolean = dirHoldsSocket,
+): boolean {
   if (path === "") return false;
   if (!/%[a-zA-Z]/.test(path)) return exists(path);
   const dir = path.slice(0, path.lastIndexOf("/"));
-  return dir !== "" && exists(dir);
+  return dir !== "" && exists(dir) && hasSocketIn(dir);
 }
 
 /** `ssh -G <host>` output → the fields the triage uses. */
@@ -411,16 +472,22 @@ export function parseSshConfigDump(text: string): {
   };
 }
 
-/** `ssh-add -l` → the agent probe. Exit 1 = no identities, 2 = no agent. */
+/** `ssh-add -l` → the agent probe. Exit 0 = the list, 2 = no agent, 1 =
+ * ssh-add's empty-agent line, or else a list the agent answered and did not
+ * give (`error fetching identities: agent refused operation`): reachable,
+ * with its identities unknown. */
 export function parseAgentList(res: ProbeResult): AgentProbe {
   if (sshAgentUnavailable(res.status, res.stderr)) return { reachable: false, identities: [] };
-  const identities = sshIdentityLines(res.stdout);
-  return { reachable: true, identities };
+  const empty = res.stdout.split("\n").some((l) => SSH_AGENT_EMPTY_LINE.test(l.trim()));
+  if (res.status === 1 && !empty) return { reachable: true, identities: null };
+  return { reachable: true, identities: sshIdentityLines(res.stdout) };
 }
 
 export interface TriageDeps {
   run?: ProbeRunner;
   exists?: (path: string) => boolean;
+  /** Does this directory hold a unix socket (the unresolved-ControlPath fallback). */
+  hasSocketIn?: (dir: string) => boolean;
   home?: string;
   /** The compose project directory, for the local route's remedy line. */
   projectDir?: string;
@@ -449,11 +516,27 @@ export function localDaemonProbeArgv(cfg: TuiConfig): { cmd: string; argv: strin
     : { cmd: "docker", argv: inspect };
 }
 
-/** How to bring the stack up from here. */
-export function composeUpRemedy(projectDir: string | undefined, container: string): string {
-  return projectDir
-    ? `docker compose --project-directory ${shellQuote(projectDir)} up -d`
-    : `docker start ${shellQuote(container)}`;
+/** `docker` as this user runs it in their own shell: under sudo when [tui]
+ * sudo_docker says Docker needs it (the probe ran `sudo -n docker`). No `-n`
+ * here — that shell can answer a password prompt. */
+function dockerCommand(cfg: Pick<TuiConfig, "sudo_docker">): string {
+  return cfg.sudo_docker ? "sudo docker" : "docker";
+}
+
+/** How to bring the daemon container up from the operator's shell. Compose
+ * creates the container whether or not it exists; `docker start` only starts
+ * one that does, so it answers only for a container that is `present` when
+ * no project directory is known. */
+export function composeUpRemedy(
+  cfg: Pick<TuiConfig, "container" | "sudo_docker">,
+  projectDir: string | undefined,
+  present: boolean,
+): string {
+  const docker = dockerCommand(cfg);
+  if (projectDir) return `${docker} compose --project-directory ${shellQuote(projectDir)} up -d`;
+  return present
+    ? `${docker} start ${shellQuote(cfg.container)}`
+    : `${docker} compose up -d   # in the directory that holds the stack's compose file`;
 }
 
 /** Pure: the local route's diagnosis from one `docker inspect`. */
@@ -477,14 +560,14 @@ export function classifyLocal(
     return {
       kind: "local-down",
       cause: `the daemon container ${c} is ${out || "not running"} — start it`,
-      remedy: composeUpRemedy(projectDir, c),
+      remedy: composeUpRemedy(cfg, projectDir, true),
     };
   }
   if (res.timedOut) {
     return {
       kind: "local-docker",
       cause: "local Docker did not answer in time",
-      remedy: "docker info",
+      remedy: `${dockerCommand(cfg)} info`,
       ...detail,
     };
   }
@@ -494,7 +577,7 @@ ${res.stdout}`;
     return {
       kind: "local-down",
       cause: `no daemon container ${c} on this machine — the compose stack is not up (it starts at onboarding's bring-up step)`,
-      remedy: composeUpRemedy(projectDir, c),
+      remedy: composeUpRemedy(cfg, projectDir, false),
     };
   }
   if (/a password is required|a terminal is required/i.test(text)) {
@@ -525,7 +608,7 @@ ${res.stdout}`;
   return {
     kind: "local-docker",
     cause: `local Docker is not answering — ${evidence || "no error text"}`,
-    remedy: "docker info",
+    remedy: `${dockerCommand(cfg)} info`,
     ...detail,
   };
 }
@@ -592,8 +675,13 @@ export async function triageConnection(
   const host = cfg.ssh_host;
 
   const dump = parseSshConfigDump((await run("ssh", ["-G", host], CONFIG_TIMEOUT_MS)).stdout);
-  const identityFiles = dump.identityFiles.map((p) => expandHome(p, home));
-  const identity = identityFiles.find((p) => exists(p)) ?? identityFiles[0];
+  // The identities keep ssh's own spelling, `~/` unexpanded: the remedy is
+  // pasted into the operator's shell, which expands it against ITS home. This
+  // process's home can be another one (the TUI in the host wrapper's
+  // container), so it serves only the local probes — exists, the .pub.
+  const identityFiles = dump.identityFiles;
+  const here = (p: string): string => expandHome(p, home);
+  const identity = identityFiles.find((p) => exists(here(p))) ?? identityFiles[0];
   const controlPath = expandControlPath(dump.controlPath, dump, home);
 
   // `connect.ts` already owns this argv — one spelling of "is the master
@@ -603,8 +691,8 @@ export async function triageConnection(
 
   const agent = parseAgentList(await run("ssh-add", ["-l"], CONFIG_TIMEOUT_MS));
   let identityFingerprint: string | undefined;
-  if (identity && exists(`${identity}.pub`)) {
-    const fp = await run("ssh-keygen", ["-lf", `${identity}.pub`], CONFIG_TIMEOUT_MS);
+  if (identity && exists(`${here(identity)}.pub`)) {
+    const fp = await run("ssh-keygen", ["-lf", `${here(identity)}.pub`], CONFIG_TIMEOUT_MS);
     identityFingerprint = fp.stdout.split(/\s+/).find((t) => t.includes(":"));
   }
 
@@ -612,7 +700,7 @@ export async function triageConnection(
     host,
     masterAlive,
     ...(controlPath ? { controlPath } : {}),
-    controlSocketExists: controlSocketPresent(controlPath, exists),
+    controlSocketExists: controlSocketPresent(controlPath, exists, deps.hasSocketIn),
     identityFiles,
     ...(identity ? { identity } : {}),
     ...(identityFingerprint ? { identityFingerprint } : {}),
@@ -627,5 +715,7 @@ export async function triageConnection(
 
 /** The one-line summary the board's top bar and the notice line share. */
 export function diagnosisLine(d: ConnectionDiagnosis): string {
-  return d.remedy === "" ? d.cause : `${d.cause} · fix: ${d.remedy}`;
+  return d.remedy === ""
+    ? d.cause
+    : `${d.cause} · fix: ${d.remedy}${d.then !== undefined ? ` · ${d.then}` : ""}`;
 }

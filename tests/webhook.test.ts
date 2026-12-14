@@ -346,6 +346,27 @@ describe("interpretEvent — pull_request", () => {
     );
   });
 
+  // MUTATION: drop the closed-PR early return in interpretPullRequest
+  // (src/webhook.ts) — a request on a closed, untracked PR becomes a trigger.
+  it("never turns a request on a PR the payload says is closed into a trigger", () => {
+    const teamSlug = cfg.github.review_team.split("/")[1]!;
+    const label = {
+      ...labeledPayload(cfg.github.trigger_label),
+      pull_request: prBody({ state: "closed" }),
+    };
+    const team = { ...reviewRequestedPayload(teamSlug), pull_request: prBody({ state: "closed" }) };
+    expect(interpretEvent("pull_request", "labeled", label, deps())).toMatchObject({
+      kind: "ignored",
+      pr: 4242,
+    });
+    expect(interpretEvent("pull_request", "review_requested", team, deps())).toMatchObject({
+      kind: "ignored",
+      pr: 4242,
+    });
+    const open = { ...label, pull_request: prBody({ state: "open" }) };
+    expect(interpretEvent("pull_request", "labeled", open, deps()).kind).toBe("trigger");
+  });
+
   it("triggers only on the configured review team", () => {
     const teamSlug = cfg.github.review_team.split("/")[1]!;
     expect(
@@ -474,6 +495,32 @@ describe("interpretEvent — review comments", () => {
       comment_id: 800002,
       scope: "review_comment",
     });
+  });
+
+  // The echo of the bot's own reply in a thread can register it before the
+  // daemon's write does: it must say which thread, or the reply counts as a
+  // thread of its own (`qcr why`). MUTATION: drop in_reply_to from the
+  // bot_comment interpretation — this fails.
+  it("registers the bot's own reply as a reply in its thread, never a thread of its own", async () => {
+    const payload = reviewCommentPayload({
+      comment: { id: 800003, in_reply_to_id: 800002, user: { login: BOT, type: "Bot" } },
+      sender: { login: BOT, type: "Bot" },
+    });
+    const i = interpretEvent(
+      "pull_request_review_comment",
+      "created",
+      payload,
+      deps(() => 4242),
+    );
+    expect(i).toMatchObject({ kind: "bot_comment", comment_id: 800003, in_reply_to: 800002 });
+    const store = new StateStore(":memory:");
+    try {
+      await applyInterpretation({ cfg, store }, i);
+      expect(store.isBotComment(800003, "review_comment")).toBe(true);
+      expect(store.botThreadCount((i as { pr: number }).pr)).toBe(0);
+    } finally {
+      store.close();
+    }
   });
 
   it("ignores other bots", () => {
@@ -641,6 +688,31 @@ describe("applyInterpretation", () => {
       expect(
         store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='pr_closed'").get(),
       ).toEqual({ n: 1 });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("records GitHub's merge time on a merged close — the learner's post-merge window starts there", async () => {
+    const store = new StateStore(":memory:");
+    try {
+      tracked(store);
+      const payload = {
+        ...closedPayload(true),
+        pull_request: prBody({ merged: true, merged_at: "2026-08-12T07:30:00Z" }),
+      };
+      await applyInterpretation(
+        { cfg, store },
+        interpretEvent("pull_request", "closed", payload, deps()),
+      );
+      const row = store.db
+        .prepare("SELECT payload FROM events WHERE kind='pr_closed' AND pr=4242")
+        .get() as { payload: string };
+      expect(JSON.parse(row.payload)).toEqual({
+        merged: true,
+        merged_at: "2026-08-12T07:30:00Z",
+        source: "webhook",
+      });
     } finally {
       store.close();
     }

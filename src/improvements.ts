@@ -15,12 +15,23 @@
 // a cwd (a call without one does not compile) and the context carries the
 // clone locator.
 //
+// Hand-over: the branch may be prepared where the daemon's clone is not — the
+// EOD sweep runs in the companion, whose own scratch clone the daemon never
+// sees. Such a command carries the branch as `bundle`, the base64 of a git
+// bundle of exactly that branch; the daemon fetches it into its clone's
+// `refs/heads/<branch>` after the base fetch, and every check below then runs
+// on it unchanged (the local-ref pin, the diffstat, the gated push). A
+// session that prepared the branch in the clone itself sends no bundle.
+//
 // The channel never checks anything out. A diffstat and a push both read refs,
 // so no scratch worktree is needed (one left behind by a killed daemon would
 // wedge every later filing). The clone's own working tree is never touched
 // either — the base fetch lands in `refs/remotes/`, and the branch is
 // addressed by ref, never checked out.
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { IMPROVEMENT_DENY_PREFIXES_DEFAULT, type Config } from "./config.js";
 import { zoneDayBounds, zonedParts } from "./eod.js";
 import { GitHubRequestError, type GitHubAdapter } from "./github.js";
@@ -35,9 +46,11 @@ export type Run = (args: string[], cwd: string) => Promise<string>;
 
 /** The production `Run` over an `ExecFn` (`nodeExec` in wire.ts). A failing
  * git step throws instead of returning its stdout, so a refused fetch or push
- * never reads as success. Its base fetch is bounded like every daemon fetch
- * (`networkGitExec`): a hung one fails instead of holding the filing. The
- * end-to-end test drives this same runner against real git. */
+ * never reads as success. Its base fetch and its branch push are bounded like
+ * every daemon network git (`networkGitExec`): a hung one fails instead of
+ * holding the filing — and every filing queued behind it
+ * (`oneFilingAtATime`). The end-to-end test drives this same runner against
+ * real git. */
 export function gitRunner(exec: ExecFn): Run {
   const bounded = networkGitExec(exec);
   return async (args, cwd) => (await runOrThrow(bounded, "git", args, { cwd })).stdout;
@@ -55,6 +68,10 @@ export interface ImprovementPayload {
   title: string;
   body: string;
   slug: string;
+  /** The branch handed over from a clone the daemon cannot see: the base64 of
+   * a git bundle holding `refs/heads/<branch>` (`isImprovementBundle`).
+   * Absent: the branch is already a local branch of the daemon's clone. */
+  bundle?: string;
 }
 
 export interface IssuePayload {
@@ -400,6 +417,86 @@ export function botBranchFor(slug: string): string {
   return `bot/improve-${slug}`;
 }
 
+/** The longest `bundle` a `file-improvement-pr` carries, in base64
+ * characters (192 KiB of bundle). A change inside the line and file caps
+ * bundles to a few KiB; the ceiling only bounds the command file. */
+export const IMPROVEMENT_BUNDLE_MAX = 262_144;
+
+/** Whether `value` is a `bundle` the channel takes: non-empty canonical
+ * base64 (padded, no whitespace) within `IMPROVEMENT_BUNDLE_MAX`. */
+export function isImprovementBundle(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= IMPROVEMENT_BUNDLE_MAX &&
+    value.length % 4 === 0 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+  );
+}
+
+/**
+ * Fetch `branch` out of a handed-over bundle into the clone's
+ * `refs/heads/<branch>`. The bundle is session-authored bytes: it lands in a
+ * private temp file the daemon names (never a path the command chose), and
+ * the fetch names exactly the one ref — a bundle without it, or one whose
+ * prerequisite commits the reviewed repo lacks, fails the fetch. Forced, so
+ * a re-filing replaces the branch an earlier attempt left; the base branch
+ * is refused before this is reached, and git itself refuses a branch that is
+ * checked out.
+ */
+async function fetchHandedOverBranch(
+  run: Run,
+  repoDir: string,
+  branch: string,
+  bundle: string,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "qcr-improve-"));
+  try {
+    const file = join(dir, "branch.bundle");
+    writeFileSync(file, Buffer.from(bundle, "base64"), { mode: 0o600 });
+    await run(["fetch", file, `+refs/heads/${branch}:refs/heads/${branch}`], repoDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The EOD sweep's section on handing the improvement branch over (rendered
+ * after the frozen seed, like the digest's delivery section in eod.ts). The
+ * seed's §3 prepares the change "in a scratch worktree" and writes the
+ * `file-improvement-pr` command; the sweep runs in the companion, and the
+ * daemon validates and pushes from its own clone — so the branch rides the
+ * command as `bundle`. tests/eod-seed-coherence.test.ts drives the example
+ * through the real schema and executor, and tests/improvements-e2e.test.ts the
+ * hand-over itself through real git.
+ */
+export function renderImprovementHandoffSection(base: string): string {
+  const example = {
+    command: "file-improvement-pr",
+    branch: "bot/improve-<slug>",
+    title: "<title>",
+    body: "<rationale + origin-PR evidence>",
+    slug: "<slug>",
+    bundle: "<the base64 of the bundle, one line>",
+  };
+  return [
+    `§3's scratch worktree is this session's, and the daemon validates and pushes the branch from its OWN clone of the reviewed repo — which may not be on this machine, and never sees a branch made here. So hand the branch over inside the command. Cut it from \`${base}\` as the reviewed repo has it (the daemon fetches the latest \`${base}\` before it checks anything), commit the change, then bundle exactly that branch and encode it:`,
+    "",
+    "```sh",
+    `git bundle create /tmp/improve.bundle ${base}..bot/improve-<slug>`,
+    "base64 -w0 /tmp/improve.bundle",
+    "```",
+    "",
+    "Put that one line in the command's `bundle` field, with `branch` naming the same branch, and write the command file into `commands/` as §3 says:",
+    "",
+    "```json",
+    JSON.stringify(example),
+    "```",
+    "",
+    `The daemon fetches \`branch\` out of the bundle into its clone, then diffstat-validates and pushes exactly that commit as \`bot/improve-<slug>\`. A bundle that does not hold \`branch\`, one cut from a commit the reviewed repo does not have, one naming \`${base}\` itself, or one over ${IMPROVEMENT_BUNDLE_MAX} characters is refused, and nothing is filed.`,
+  ].join("\n");
+}
+
 // ---- the improvement-PR pipeline ------------------------------------------
 
 /**
@@ -409,6 +506,40 @@ export function botBranchFor(slug: string): string {
  * queue, so without this two overlapping filings both read the last slot as
  * free. A failing filing never wedges the next: the chain swallows it.
  */
+type FilingKind = "improvement_pr" | "issue";
+
+/** The durable receipt protocol both filings share: charge a slot before the
+ * request, settle it with the outcome, free it on a definite refusal. */
+function reserveSlot(
+  ctx: { store: StateStore },
+  key: string | undefined,
+  kind: FilingKind,
+  title: string,
+  branch: string | null,
+): number {
+  return key
+    ? ctx.store.reserveFiling(key, kind, title, branch)
+    : ctx.store.recordFiledItem(kind, title, branch);
+}
+function releaseSlot(ctx: { store: StateStore }, key: string | undefined, slot: number): void {
+  if (key) ctx.store.releaseFiling(key, slot);
+  else ctx.store.releaseFiledItem(slot);
+}
+function settleSlot(
+  ctx: { store: StateStore },
+  key: string | undefined,
+  slot: number,
+  ref: string | null,
+  outcome: FileOutcome,
+): void {
+  if (key) ctx.store.settleFiling(key, slot, ref, outcome);
+  else ctx.store.settleFiledItem(slot, ref);
+}
+/** A creation GitHub reported as executed must carry a positive integer number. */
+function creationReceiptInvalid(executed: boolean, n: number): boolean {
+  return executed && (!Number.isSafeInteger(n) || n <= 0);
+}
+
 const filingChains = new Map<"improvement_pr" | "issue", Promise<unknown>>();
 function oneFilingAtATime<T>(kind: "improvement_pr" | "issue", fn: () => Promise<T>): Promise<T> {
   const next = (filingChains.get(kind) ?? Promise.resolve()).then(fn, fn);
@@ -434,6 +565,27 @@ export function fileImprovementPr(
   return oneFilingAtATime("improvement_pr", () => fileImprovementPrNow(payload, ctx));
 }
 
+/** Label a filed improvement PR; a failure is logged, never thrown. Adding a
+ * label is idempotent, so a replay of a completed filing may repeat it. */
+async function labelImprovementPr(
+  ctx: ImprovementContext,
+  number: number,
+  branch: string,
+): Promise<string | undefined> {
+  try {
+    await ctx.adapter.addLabel(number, ctx.cfg.github.improvement_label);
+    return undefined;
+  } catch (err) {
+    const message = (err as Error).message;
+    ctx.store.logEvent("improvement_pr_label_failed", number > 0 ? number : null, {
+      branch,
+      label: ctx.cfg.github.improvement_label,
+      error: message,
+    });
+    return message;
+  }
+}
+
 async function fileImprovementPrNow(
   payload: ImprovementPayload,
   ctx: ImprovementContext,
@@ -455,6 +607,16 @@ async function fileImprovementPrNow(
   if (!SLUG_RE.test(payload.slug)) return reject(`bad slug '${payload.slug}'`);
   if (!isBranchName(payload.branch))
     return reject(`bad branch name '${payload.branch}' (a plain local branch name is required)`);
+  if (payload.bundle !== undefined) {
+    if (!isImprovementBundle(payload.bundle))
+      return reject(
+        `bad bundle (the base64 of a git bundle, at most ${IMPROVEMENT_BUNDLE_MAX} characters, is required)`,
+      );
+    // A handed-over branch is fetched into the clone's refs/heads: never the
+    // base branch's own ref, which this channel only ever fetches.
+    if (payload.branch === base)
+      return reject(`branch '${payload.branch}' is the base branch — a bundle never replaces it`);
+  }
 
   const deliveryKey = ctx.deliveryKey
     ? createHash("sha256")
@@ -466,8 +628,14 @@ async function fileImprovementPrNow(
   const marker = deliveryKey ? `<!-- qcr-filing:${deliveryKey} -->` : undefined;
   if (deliveryKey) {
     const receipt = ctx.store.filingReceipt(deliveryKey);
-    if (receipt?.result !== undefined && receipt.result !== null)
-      return JSON.parse(receipt.result) as FileOutcome;
+    if (receipt?.result !== undefined && receipt.result !== null) {
+      const done = JSON.parse(receipt.result) as FileOutcome;
+      // A crash between settling and labeling left the PR unlabeled: finish it.
+      const pr = (done as { pr?: unknown }).pr;
+      if (done.ok && typeof pr === "number" && pr > 0 && done.dry_run !== true)
+        await labelImprovementPr(ctx, pr, botBranch);
+      return done;
+    }
     if (receipt) {
       try {
         const number = await ctx.adapter.findFiledItem("improvement_pr", marker!, {
@@ -484,15 +652,7 @@ async function fileImprovementPrNow(
           };
           ctx.store.settleFiling(deliveryKey, receipt.slot, `#${number}`, outcome);
           // The lost-response creation never reached its label step.
-          try {
-            await ctx.adapter.addLabel(number, ctx.cfg.github.improvement_label);
-          } catch (err) {
-            ctx.store.logEvent("improvement_pr_label_failed", number, {
-              branch: botBranch,
-              label: ctx.cfg.github.improvement_label,
-              error: (err as Error).message,
-            });
-          }
+          await labelImprovementPr(ctx, number, botBranch);
           return outcome;
         }
       } catch (err) {
@@ -521,6 +681,16 @@ async function fileImprovementPrNow(
     // worktrees.ts: a rewritten base must not wedge the channel), never
     // pushed, never checked out for writing.
     await ctx.run(["fetch", "origin", `+refs/heads/${base}:${baseRef}`], repoDir);
+    // A branch prepared where this clone is not arrives in the command.
+    if (payload.bundle !== undefined) {
+      try {
+        await fetchHandedOverBranch(ctx.run, repoDir, payload.branch, payload.bundle);
+      } catch (err) {
+        return reject(
+          `the bundle did not give the reviewed repo's clone branch '${payload.branch}': ${(err as Error).message}`,
+        );
+      }
+    }
     // `for-each-ref` with an exact ref prints that ref or nothing (a branch
     // cannot coexist with a branch nested under its name) — total, no exit
     // code to interpret. It also PINS the branch: the commit it names now is
@@ -576,9 +746,7 @@ async function fileImprovementPrNow(
     // daemon that dies while GitHub creates the PR still has it spent; only a
     // definite refusal frees it. A label failure after the creation is a
     // warning on a real filing, never a rejection that frees the slot.
-    const slot = deliveryKey
-      ? ctx.store.reserveFiling(deliveryKey, "improvement_pr", payload.title, botBranch)
-      : ctx.store.recordFiledItem("improvement_pr", payload.title, botBranch);
+    const slot = reserveSlot(ctx, deliveryKey, "improvement_pr", payload.title, botBranch);
     let pull: Awaited<ReturnType<GitHubAdapter["createPull"]>>;
     try {
       pull = await ctx.adapter.createPull(
@@ -589,8 +757,7 @@ async function fileImprovementPrNow(
       );
     } catch (err) {
       if (!creationMayHaveHappened(err)) {
-        if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-        else ctx.store.releaseFiledItem(slot);
+        releaseSlot(ctx, deliveryKey, slot);
         throw err;
       }
       return reject(
@@ -599,12 +766,11 @@ async function fileImprovementPrNow(
       );
     }
     if (pull.blocked) {
-      if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-      else ctx.store.releaseFiledItem(slot);
+      releaseSlot(ctx, deliveryKey, slot);
       return reject(`gate refused create_pull: ${pull.blocked}`, { branch: botBranch });
     }
     const prNumber = (pull.response as { number?: number } | undefined)?.number ?? 0;
-    if (pull.executed && (!Number.isSafeInteger(prNumber) || prNumber <= 0))
+    if (creationReceiptInvalid(pull.executed, prNumber))
       return reject(
         "create_pull outcome unknown — no valid creation receipt, cap slot stays charged",
         { branch: botBranch },
@@ -619,19 +785,8 @@ async function fileImprovementPrNow(
       pr: prNumber > 0 ? prNumber : null,
       dry_run: ctx.gate.isDryRun,
     };
-    if (deliveryKey) ctx.store.settleFiling(deliveryKey, slot, ref, creationOutcome);
-    else ctx.store.settleFiledItem(slot, ref);
-    let labelWarning: string | undefined;
-    try {
-      await ctx.adapter.addLabel(prNumber, ctx.cfg.github.improvement_label);
-    } catch (err) {
-      labelWarning = (err as Error).message;
-      ctx.store.logEvent("improvement_pr_label_failed", prNumber > 0 ? prNumber : null, {
-        branch: botBranch,
-        label: ctx.cfg.github.improvement_label,
-        error: labelWarning,
-      });
-    }
+    settleSlot(ctx, deliveryKey, slot, ref, creationOutcome);
+    const labelWarning = await labelImprovementPr(ctx, prNumber, botBranch);
 
     ctx.store.logEvent("improvement_pr_filed", prNumber > 0 ? prNumber : null, {
       slug: payload.slug,
@@ -737,10 +892,19 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
   } catch (err) {
     return reject(`dedup lookup failed: ${(err as Error).message}`);
   }
+  // GitHub search lags a fresh creation: also compare against issues this
+  // daemon filed itself in the last day (their slots are charged before the
+  // request, so an in-flight or just-created twin is visible here).
+  const known = new Set(open.map((i) => i.number));
+  for (const row of ctx.store.recentFiledItems("issue", daysAgoIso(now, 1))) {
+    const n = row.ref?.startsWith("#") ? Number(row.ref.slice(1)) : 0;
+    if (n > 0 && known.has(n)) continue;
+    open.push({ number: n, title: row.title });
+  }
   const dup = findDuplicateIssue(payload.title, open);
   if (dup) {
     return reject(
-      `duplicate of open issue #${dup.number} "${dup.title}" (similarity ${dup.score.toFixed(2)})`,
+      `duplicate of ${dup.number > 0 ? "open issue #" + dup.number : "a just-filed issue"} "${dup.title}" (similarity ${dup.score.toFixed(2)})`,
       {
         duplicate_of: dup.number,
       },
@@ -749,9 +913,7 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
 
   // Charged before the request, as for an improvement PR: a daemon that dies
   // while GitHub creates the issue still has the slot spent.
-  const slot = deliveryKey
-    ? ctx.store.reserveFiling(deliveryKey, "issue", payload.title, null)
-    : ctx.store.recordFiledItem("issue", payload.title, null);
+  const slot = reserveSlot(ctx, deliveryKey, "issue", payload.title, null);
   let result: Awaited<ReturnType<GitHubAdapter["createIssue"]>>;
   try {
     result = await ctx.adapter.createIssue(
@@ -762,19 +924,17 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
   } catch (err) {
     const message = (err as Error).message;
     if (!creationMayHaveHappened(err)) {
-      if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-      else ctx.store.releaseFiledItem(slot);
+      releaseSlot(ctx, deliveryKey, slot);
       return reject(`create_issue refused: ${message}`);
     }
     return reject(`create_issue outcome unknown — the cap slot stays charged: ${message}`);
   }
   if (result.blocked) {
-    if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-    else ctx.store.releaseFiledItem(slot);
+    releaseSlot(ctx, deliveryKey, slot);
     return reject(`gate refused create_issue: ${result.blocked}`);
   }
   const issueNumber = (result.response as { number?: number } | undefined)?.number ?? 0;
-  if (result.executed && (!Number.isSafeInteger(issueNumber) || issueNumber <= 0))
+  if (creationReceiptInvalid(result.executed, issueNumber))
     return reject(
       "create_issue outcome unknown — no valid creation receipt, cap slot stays charged",
     );
@@ -785,8 +945,7 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
     pr,
     dry_run: ctx.gate.isDryRun,
   };
-  if (deliveryKey) ctx.store.settleFiling(deliveryKey, slot, ref, outcome);
-  else ctx.store.settleFiledItem(slot, ref);
+  settleSlot(ctx, deliveryKey, slot, ref, outcome);
   ctx.store.logEvent("issue_filed", pr, {
     title: payload.title,
     issue: issueNumber || null,

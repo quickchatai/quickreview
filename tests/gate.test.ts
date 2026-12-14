@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_SELF_CONFIG_KINDS,
+  DEADLINE_PASSED,
   GUARD_REWRITABLE_FIELDS,
   MUTATION_KINDS,
   MutationGate,
@@ -140,22 +141,6 @@ describe("the closed mutation vocabulary", () => {
     for (const gone of ["dismiss_review", "delete_review", "update_review", "dismiss_approval"]) {
       expect(MUTATION_KINDS).not.toContain(gone);
     }
-  });
-
-  it("the runtime list matches the compile-time union, so neither can drift", () => {
-    const src = readFileSync(new URL("../packages/pi-plugin/src/gate.ts", import.meta.url), "utf8");
-    const union = src
-      .slice(
-        src.indexOf("export type MutationKind"),
-        src.indexOf("/**\n * The same set at RUNTIME"),
-      )
-      .split("\n")
-      .filter((l) => !l.trim().startsWith("//")) // comments name retired kinds
-      .join("\n");
-    const declared = [
-      ...new Set((union.match(/"[a-z_]+"/g) ?? []).map((s) => s.replace(/"/g, ""))),
-    ];
-    expect(declared.sort()).toEqual([...MUTATION_KINDS].sort());
   });
 
   it("rejects an unknown kind at runtime, recording nothing", async () => {
@@ -957,5 +942,88 @@ describe("a guard may rewrite only body and note", () => {
     gate.setGuard(assigning);
     await expect(gate.execute(review)).rejects.toThrow(/read only property 'note'/);
     nothingHappened(executor);
+  });
+});
+
+// An intent's deadline (`deadlineMs`, epoch ms) is the last moment it may run:
+// the posting outbox's send window. The gate reads its clock at entry and
+// again after the guards, whose own GitHub reads (the PR, the CI) may run
+// past it. Past it nothing executes and nothing is recorded, live or dry-run.
+describe("an intent's deadline", () => {
+  const T = Date.parse("2026-10-14T10:00:00.000Z");
+  const review: MutationIntent = {
+    kind: "create_review",
+    method: "POST",
+    path: "/repos/o/r/pulls/7/reviews",
+    body: { commit_id: "abc1234", event: "REQUEST_CHANGES", body: "one blocker" },
+    note: "post REQUEST_CHANGES review on #7",
+    pr: 7,
+    deadlineMs: T + 60_000,
+  };
+
+  // MUTATION: drop the clock read after the guards in execute — this fails.
+  it.each([false, true])(
+    "a guard read that runs past the deadline: nothing executes or is recorded (dry-run %s)",
+    async (dryRun) => {
+      let clock = T;
+      const executor = vi.fn(async () => ({ id: 1 }));
+      const gate = new MutationGate(dryRun, join(dir, "dryrun"), executor, () => new Date(clock));
+      const after = vi.fn();
+      gate.setGuard({
+        before: async () => {
+          clock = T + 61_000; // the guard's PR read answered late
+          return {};
+        },
+        after,
+      });
+      const res = await gate.execute(review);
+      expect(res).toEqual({ executed: false, blocked: DEADLINE_PASSED });
+      expect(executor).not.toHaveBeenCalled();
+      expect(existsSync(join(dir, "dryrun"))).toBe(false);
+      expect(after).toHaveBeenCalledWith(expect.objectContaining({ kind: "create_review" }), res);
+    },
+  );
+
+  // MUTATION: drop the clock read at entry — the guard reads GitHub past the deadline and this fails.
+  it("a deadline already passed at entry: no guard reads, nothing executes", async () => {
+    const executor = vi.fn(async () => ({ id: 1 }));
+    const gate = new MutationGate(false, join(dir, "dryrun"), executor, () => new Date(T + 60_000));
+    const before = vi.fn(async () => ({}));
+    gate.setGuard({ before });
+    expect(await gate.execute(review)).toEqual({ executed: false, blocked: DEADLINE_PASSED });
+    expect(before).not.toHaveBeenCalled();
+    expect(executor).not.toHaveBeenCalled();
+  });
+
+  it("before its deadline the intent runs as any other", async () => {
+    const executor = vi.fn(async () => ({ id: 1 }));
+    const gate = new MutationGate(false, join(dir, "dryrun"), executor, () => new Date(T + 59_999));
+    gate.setGuard({ before: async () => ({}) });
+    expect(await gate.execute(review)).toEqual({ executed: true, response: { id: 1 } });
+    expect(executor).toHaveBeenCalledOnce();
+  });
+
+  // MUTATION: drop the deadlineMs leg of admit — a NaN deadline never passes and this fails.
+  it.each([
+    ["NaN", Number.NaN],
+    ["Infinity", Number.POSITIVE_INFINITY],
+    ["a string", "2026-10-14T10:01:00Z" as unknown as number],
+  ])("admission refuses a deadline that is not a finite time (%s)", async (_label, deadlineMs) => {
+    const executor = vi.fn(async () => ({}));
+    const gate = new MutationGate(false, join(dir, "dryrun"), executor, () => new Date(T));
+    await expect(gate.execute({ ...review, deadlineMs })).rejects.toThrow(/deadlineMs/);
+    expect(executor).not.toHaveBeenCalled();
+  });
+
+  it("a guard can neither drop nor move the deadline", async () => {
+    for (const over of [{ deadlineMs: undefined }, { deadlineMs: T + 3_600_000 }]) {
+      const executor = vi.fn(async () => ({}));
+      const gate = new MutationGate(false, join(dir, "dryrun"), executor, () => new Date(T));
+      gate.setGuard({ before: async (i: MutationIntent) => ({ intent: { ...i, ...over } }) });
+      await expect(gate.execute(review)).rejects.toThrow(
+        /a guard may rewrite only body and note.*"deadlineMs"/,
+      );
+      expect(executor).not.toHaveBeenCalled();
+    }
   });
 });

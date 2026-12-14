@@ -44,15 +44,18 @@ export const isDocs = (p) =>
  * with no dist/. */
 export const DOCS_SUITE = [
   "tests/action.test.ts",
+  "tests/agent-setup-docs.test.ts",
   "tests/bench-claims.test.ts",
   "tests/bench-recompute.test.ts",
   "tests/ci-clone-smoke.test.ts",
   "tests/companion-memory.test.ts",
   "tests/context-files.test.ts",
+  "tests/fences-docrefs.test.ts",
   "tests/fences-published.test.ts",
   "tests/fences-tui.test.ts",
   "tests/hf-card.test.ts",
   "tests/onboarding-docs.test.ts",
+  "tests/openviking-embedder-supervisor.test.ts",
   "tests/plugin-docs.test.ts",
   "tests/publishability.test.ts",
   "tests/release-docs.test.ts",

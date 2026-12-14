@@ -96,9 +96,11 @@ HEAD_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hea
 # The WORKFLOW RUNS at the head, read BEFORE the check-runs (as src/github.ts
 # listChecks reads them): the one source that ties a check-run's suite to its
 # workflow, so the husks of a run that a newer run of the same workflow
-# superseded are not counted (packages/pi-plugin/src/cigate.ts supersededSuites
-# states the rule). Unreadable — no Actions permission, Actions off, any error
-# — means nothing is superseded: every check-run counts, stricter, never greener.
+# superseded are not counted, and a check-run GitHub left in_progress beside
+# its completed run is read by its conclusion (packages/pi-plugin/src/cigate.ts
+# supersededSuites and settledSuites state the rules). Unreadable — no Actions
+# permission, Actions off, any error — means nothing is superseded or settled:
+# every check-run counts by its own status, stricter, never greener.
 echo '{"workflow_runs": []}' >"$WORKFLOWS"
 WF_OK=1
 for ((page = 1; page <= 10; page++)); do
@@ -134,7 +136,7 @@ print(len(rows), int(done))' "$WORKFLOWS" "$OUT")" || { WF_OK=0; break; }
   [[ "${out#* }" == 1 ]] && break
   ((page < 10)) || WF_OK=0
 done
-# Unreadable or inconsistent: no runs, so nothing is superseded.
+# Unreadable or inconsistent: no runs, so nothing is superseded or settled.
 [[ "$WF_OK" == 1 ]] || echo '{"workflow_runs": []}' >"$WORKFLOWS"
 
 # Every page, as src/github.ts listChecks and guards.sh read them: a failing
@@ -180,49 +182,35 @@ print(len(rows))' "$STATUSES" "$OUT")" || die "statuses page $page unreadable"
 done
 ((n < 100)) || die "incomplete statuses: page limit reached"
 
-python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" <<'PY'
+# Unreadable helper (no built core): nothing is superseded or settled, every
+# check-run counts by its own status.
+SUITES="$(node "$ROOT/scripts/workflow-run-suites.mjs" "$RUNS" "$WORKFLOWS" "$HEAD_SHA" 2>/dev/null)" \
+  || { SUITES="{}"; echo "pr-checks: workflow-run rules unavailable; every check-run counts by its own status" >&2; }
+
+python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" "$SUITES" <<'PY'
 import json, re, sys
 runs = json.load(open(sys.argv[1])).get("check_runs", [])
 statuses = json.load(open(sys.argv[3])).get("statuses", [])
-workflows = json.load(open(sys.argv[4])).get("workflow_runs", [])
-head_sha = sys.argv[5].lower()
-# Superseded workflow runs (mirrors packages/pi-plugin/src/cigate.ts
-# supersededSuites): runs group by workflow AND event; the newest of a group
-# (latest created_at, then higher id) supersedes the others only once it has
-# completed with `success` and its own check-runs are in the read, and only an
-# older run that concluded `cancelled` is superseded.
-present = set(
-    (c.get("check_suite") or {}).get("id")
-    for c in runs
-    if isinstance((c.get("check_suite") or {}).get("id"), int)
-)
-wf = [
-    w for w in workflows
-    if isinstance(w, dict) and isinstance(w.get("id"), int) and isinstance(w.get("workflow_id"), int)
-    and isinstance(w.get("created_at"), str)
-    and (not isinstance(w.get("head_sha"), str) or w["head_sha"].lower() == head_sha)
-]
-newest = {}
-for w in wf:
-    k = (w["workflow_id"], w.get("event") or "")
-    p = newest.get(k)
-    if p is None or (w["created_at"], w["id"]) > (p["created_at"], p["id"]):
-        newest[k] = w
-superseded = {}
-for w in wf:
-    top = newest[(w["workflow_id"], w.get("event") or "")]
-    if top is w or not isinstance(w.get("check_suite_id"), int):
-        continue
-    if (top.get("status") or "").lower() != "completed" or (w.get("status") or "").lower() != "completed":
-        continue
-    if (top.get("conclusion") or "").lower() != "success" or top.get("check_suite_id") not in present:
-        continue
-    if (w.get("conclusion") or "").lower() != "cancelled":
-        continue
-    superseded[w["check_suite_id"]] = top["id"]
+# The workflow-run rules: scripts/workflow-run-suites.mjs applies the one
+# implementation of each (packages/pi-plugin/src/cigate.ts supersededSuites and
+# settledSuites) and the bash side hands its answer in as argv[6]; JSON keys
+# are strings.
+superseded, settled = {}, {}
+try:
+    suites = json.loads(sys.argv[6] or "{}")
+    superseded = {int(k): v for k, v in (suites.get("superseded") or {}).items()}
+    settled = {int(k): v for k, v in (suites.get("settled") or {}).items()}
+except (ValueError, AttributeError):
+    superseded, settled = {}, {}
 def husk(c):
     suite = (c.get("check_suite") or {}).get("id")
     return isinstance(suite, int) and suite in superseded
+# The completed workflow run a check-run belongs to, or None. No job of a
+# completed run is still running, so a row of one that carries a conclusion is
+# finished whatever its status says (cigate.ts checkOutcome).
+def settled_by(c):
+    suite = (c.get("check_suite") or {}).get("id")
+    return settled.get(suite) if isinstance(suite, int) else None
 # Latest-run-per-name (mirrors packages/pi-plugin/src/cigate.ts latestRunPerName, where the rule
 # is stated exactly): GitHub auto-cancels superseded runs, so only the most
 # recent run of each check name counts.
@@ -243,6 +231,25 @@ for c in runs:
 latest = list(timed.values()) + list(untimed.values())
 current = set(id(c) for c in latest)
 passed = failed = pending = 0
+# One check's outcome, spelled as packages/pi-plugin/src/cigate.ts checkOutcome
+# spells it (same sets, same case folding): pending | success | inert | failed.
+# tests/pr-checks-why.test.ts holds the two together.
+UNFINISHED = {"queued", "in_progress", "waiting", "pending", "requested"}
+INERT = {"skipped", "neutral"}
+def stale_status(c):
+    status = (c.get("status") or "").lower()
+    conclusion = (c.get("conclusion") or "").lower()
+    return status in UNFINISHED and conclusion != "" and settled_by(c) is not None
+def outcome(c):
+    status = (c.get("status") or "").lower()
+    conclusion = (c.get("conclusion") or "").lower()
+    if not stale_status(c) and (status in UNFINISHED or (status != "completed" and conclusion == "")):
+        return "pending"
+    if conclusion == "success":
+        return "success"
+    if conclusion in INERT:
+        return "inert"
+    return "failed"
 for c in runs:
     concl = c.get("conclusion")
     state = f"{c['status']}/{concl or '-'}"
@@ -250,14 +257,18 @@ for c in runs:
     tag = (
         f"  [superseded run — run {superseded[c['check_suite']['id']]} replaced it; does not count]"
         if husk(c)
-        else "  [superseded — does not count]" if dropped else ""
+        else "  [superseded — does not count]" if dropped
+        else f"  [stale status — its workflow run {settled_by(c)} completed; the conclusion counts]"
+        if stale_status(c)
+        else ""
     )
     print(f"{c['name']}: {state}  {c.get('html_url') or '-'}{tag}")
     if dropped:
         continue
-    if c["status"] != "completed":
+    res = outcome(c)
+    if res == "pending":
         pending += 1
-    elif concl in ("success", "neutral", "skipped"):
+    elif res in ("success", "inert"):
         passed += 1
     else:
         failed += 1
@@ -291,7 +302,7 @@ elif failed:
 elif pending:
     print("CLASSIFIED: pending")
 else:
-    succeeded = any((c.get("conclusion") == "success") for c in latest) or any(
+    succeeded = any(outcome(c) == "success" for c in latest) or any(
         (s.get("state") == "success") for s in statuses
     )
     print("CLASSIFIED: green" if succeeded else "CLASSIFIED: red")

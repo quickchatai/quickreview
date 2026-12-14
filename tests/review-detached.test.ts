@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sdkStubArgs, writeSdkDriverStub, type SdkStubMode } from "./helpers/sdk-driver-stub.js";
+import { claimHolders, seedClaim } from "./helpers/detached-claims.js";
 import { waitFor } from "./helpers/wait-for.js";
 import { validate } from "./helpers/json-schema-lite.js";
 import type { LensActivity } from "@quickchatai/pi-quickreview/src/engine/lens/activity.js";
@@ -27,8 +28,13 @@ import {
   CONTAINER_START_GRACE_MS,
   DETACHED_USAGE,
   identifyTarget,
+  confirmLocked,
   launchDetached,
+  processAlive,
+  processStart,
   runIsAlive,
+  startFromProcStat,
+  targetKey,
   driverSignals,
   runDetachedChild,
   runContract,
@@ -166,9 +172,8 @@ describe("start", () => {
   it("does not reclaim a lock whose starter has not yet published its run", async () => {
     const h = harness();
     await runDetachedVerb("start", [], true, h.deps);
-    const lock = join(h.deps.home, "locks", readdirSync(join(h.deps.home, "locks"))[0]!);
-    // the starter wrote the lock a moment ago and has no run.json yet
-    writeFileSync(lock, JSON.stringify({ run_id: "unpublished", at: h.clock.t }));
+    // the starter claimed a moment ago and has no run.json yet
+    seedClaim(h.deps.home, "branch:o/r@feature", "unpublished", h.clock.t);
     expect(await runDetachedVerb("start", [], true, h.deps)).toBe(1);
     expect(h.launched).toHaveLength(1);
     // once the claim is old, it is a dead starter's and is replaced
@@ -265,6 +270,25 @@ describe("status", () => {
     expect(json(h)).toMatchObject({ timed_out: true, state: "running" });
   });
 
+  // MUTATION: sleep the whole POLL_MS in runDetachedVerb's wait loop — the
+  // wait ends up to a whole poll past its --timeout, and this fails.
+  it("--wait gives up at its --timeout, never a poll past it", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    for (const [timeout, waited] of [
+      ["5", 5_000],
+      ["0.5", 500],
+    ] as const) {
+      const t0 = h.clock.t;
+      h.lines.length = 0;
+      expect(await runDetachedVerb("status", ["--wait", "--timeout", timeout], true, h.deps)).toBe(
+        3,
+      );
+      expect(h.clock.t - t0, `--timeout ${timeout}`).toBe(waited);
+      expect(json(h)).toMatchObject({ timed_out: true, state: "running" });
+    }
+  });
+
   it("exits 2 on usage errors and 1 when there is no such run", async () => {
     const h = harness();
     expect(await runDetachedVerb("status", ["--timeout", "5"], true, h.deps)).toBe(2);
@@ -272,6 +296,15 @@ describe("status", () => {
     expect(await runDetachedVerb("status", ["--what"], true, h.deps)).toBe(2);
     expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
     expect(await runDetachedVerb("status", ["nope"], true, h.deps)).toBe(1);
+  });
+
+  it("a registry whose runs can't be read says so, never that there is no run", async () => {
+    const h = harness();
+    mkdirSync(h.deps.home, { recursive: true });
+    writeFileSync(join(h.deps.home, "runs"), "not a directory");
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h).errors.join(" ")).toMatch(/^can't read the review runs in .*ENOTDIR/);
+    expect(json(h).errors.join(" ")).not.toMatch(/no review run/);
   });
 
   it("selects a run by id", async () => {
@@ -288,16 +321,33 @@ describe("status", () => {
 describe("the contract a caller names", () => {
   // What a review printed is kept as it printed it (version 2); each verb
   // prints for the contract its own caller named (`DetachDeps.contract`).
+  /** What version 2 added to a preview, as a review of this build prints it. */
+  const V2_FIELDS = {
+    alternatives: [],
+    tiers: { light: ":low", standard: ":medium", deep: ":high" },
+  };
   const MEASURED_RESULT = {
     schema_version: 2,
     ok: true,
-    preview: { price_basis: "measured", estimate_usd: 1.5, cap_usd: 3, model: { spec: "a/m" } },
+    preview: {
+      price_basis: "measured",
+      estimate_usd: 1.5,
+      cap_usd: 3,
+      model: { spec: "a/m" },
+      ...V2_FIELDS,
+    },
     findings: {},
   };
   const UNMEASURED_RESULT = {
     schema_version: 2,
     ok: true,
-    preview: { price_basis: "unmeasured", estimate_usd: null, cap_usd: 15, model: { spec: "b/o" } },
+    preview: {
+      price_basis: "unmeasured",
+      estimate_usd: null,
+      cap_usd: 15,
+      model: { spec: "b/o" },
+      ...V2_FIELDS,
+    },
     findings: {},
   };
 
@@ -334,12 +384,40 @@ describe("the contract a caller names", () => {
       state: "done",
       result: { ...MEASURED_RESULT, schema_version: 1 },
     });
-    // and a result an older qcr stored under version 1 reads as version 2 for a reader on 2
+    // and a result stored under version 1 by a run on contract 1 (a projection
+    // of version 2) reads as version 2 for a reader on 2
     const old = harness();
     await runDetachedVerb("start", [], true, old.deps);
     finish(old, "run1", 0, { ...MEASURED_RESULT, schema_version: 1 });
     expect(await runDetachedVerb("status", [], true, { ...old.deps, contract: 2 })).toBe(0);
     expect(json(old)).toMatchObject({ schema_version: 2, result: { schema_version: 2 } });
+  });
+
+  // MUTATION: restamp every stored result in toReviewNative
+  // (packages/pi-plugin/src/contract.ts) — an older qcr's result goes out as
+  // version 2 with no model, tiers or price basis in its preview, and this fails.
+  it("a result an older qcr stored under version 1 is refused for a version-2 reader, and read under contract 1", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const older = {
+      schema_version: 1,
+      ok: true,
+      preview: { lenses: ["pass-a"], estimate_usd: 1.5, cap_usd: 3, key: "0123456789abcdef" },
+      findings: { P1: [{ title: "x" }] },
+    };
+    finish(h, "run1", 0, older);
+    for (const contract of [undefined, 2]) {
+      h.lines.length = 0;
+      const deps = contract === undefined ? h.deps : { ...h.deps, contract };
+      expect(await runDetachedVerb("status", [], true, deps)).toBe(1);
+      const j = json(h);
+      expect(j).toMatchObject({ schema_version: 2, ok: false, run_id: "run1", state: "done" });
+      expect(j.errors[0]).toMatch(/older qcr in review schema 1.*`qcr --schema 1`/);
+      expect(j).not.toHaveProperty("result");
+    }
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", [], true, { ...h.deps, contract: 1 })).toBe(0);
+    expect(json(h)).toMatchObject({ schema_version: 1, state: "done", result: older });
   });
 
   // MUTATION: return the v1 projection for an unmeasured preview (print
@@ -539,6 +617,65 @@ describe("stop", () => {
   });
 });
 
+describe("a pid the system reused", () => {
+  // MUTATION: drop `run.pid_start` from runIsAlive's alive call — the process
+  // now holding the dead driver's pid reads as the driver, status says
+  // running, stop signals that process's group, and this fails.
+  it("is not the run's driver: status reads the run failed, stop refuses and signals nothing", async () => {
+    // pid → when that process started, as the system would say
+    const procs = new Map<number, string>();
+    const signalled: number[] = [];
+    const h = harness({
+      alive: (p, start) => procs.has(p) && (start === undefined || procs.get(p) === start),
+      kill: (p) => void signalled.push(p),
+      launch: () => {
+        procs.set(4100, "started-then");
+        return { ok: true, pid: 4100, start: "started-then" };
+      },
+    });
+    expect(await runDetachedVerb("start", [], true, h.deps)).toBe(0);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h).state).toBe("running");
+    // the driver dies without a word, and its pid goes to a later process
+    procs.set(4100, "started-later");
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h).state).toBe("failed");
+    expect(await runDetachedVerb("stop", [], true, h.deps)).toBe(1);
+    expect(json(h).errors[0]).toMatch(/not running \(failed\)/);
+    expect(signalled).toEqual([]);
+    // and the target is free for a new review
+    expect(await runDetachedVerb("start", [], true, h.deps)).toBe(0);
+  });
+
+  it("a run with no recorded start (an older record) stands on its pid alone", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h).state).toBe("running");
+  });
+
+  // MUTATION: return null from processStart, or drop the `start` comparison in
+  // processAlive — this process with another start reads as alive, and this fails.
+  it("processAlive tells this process from one with its pid that started at another time", () => {
+    const start = processStart(process.pid);
+    expect(start).not.toBeNull();
+    expect(processStart(process.pid)).toBe(start);
+    expect(processAlive(process.pid)).toBe(true);
+    expect(processAlive(process.pid, start!)).toBe(true);
+    expect(processAlive(process.pid, `${start}-other`)).toBe(false);
+    expect(processStart(2 ** 22 + 7)).toBeNull();
+    expect(processAlive(2 ** 22 + 7)).toBe(false);
+  });
+
+  it("reads the start time of a /proc stat line, whatever its command name holds", () => {
+    const rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19 20";
+    expect(startFromProcStat(`42 (node) ${rest}`)).toBe("987654");
+    expect(startFromProcStat(`42 (a) b (c) ) ${rest}\n`)).toBe("987654");
+    expect(startFromProcStat("42 (node S 1")).toBeNull();
+    expect(startFromProcStat("garbage")).toBeNull();
+  });
+});
+
 describe("the real child", () => {
   it("a launched node process outlives the call that started it, and status --wait returns its findings", async () => {
     const home = join(tmp, "real");
@@ -582,6 +719,9 @@ await runDetachedChild({ dir: process.argv[2], key: process.argv[3], run: async 
     };
     // start returns while the child is still working: it did not wait for it
     expect(await runDetachedVerb("start", [], true, deps)).toBe(0);
+    // the run knows its driver by pid and by when that process started
+    const run = JSON.parse(readFileSync(join(home, "runs", "real1", "run.json"), "utf8"));
+    expect(run.pid_start).toBe(processStart(run.pid));
     expect(await runDetachedVerb("status", [], true, deps)).toBe(0);
     expect(JSON.parse(lines[lines.length - 1]!).state).toBe("running");
     writeFileSync(release, "");
@@ -630,6 +770,83 @@ describe("identifyTarget", () => {
   });
 });
 
+describe("identifyTarget for a PR", () => {
+  // GitHub names one repository in any case, and the PR target's own check
+  // (packages/pi-plugin/src/prtarget.ts parsePrTarget) compares the spellings
+  // so. MUTATION: key a PR by its repository as spelled (drop the
+  // toLowerCase from the PR key in reviewdetach.ts) — two spellings of one PR
+  // are two claims, a second review of it starts, and this fails.
+  it("keys a PR by its repository in any case, so a second spelling of a running PR is refused", async () => {
+    const dir = join(tmp, "prcase");
+    mkdirSync(dir);
+    const a = identifyTarget(["5", "--repo", "Owner/Repo"], dir);
+    const b = identifyTarget(["https://github.com/owner/repo/pull/5", "--repo", "OWNER/REPO"], dir);
+    expect(a.ok && b.ok).toBe(true);
+    if (a.ok && b.ok) {
+      expect(a.key).toBe(b.key);
+      // the label keeps the spelling the person gave
+      expect(a.label).toBe("PR Owner/Repo#5");
+    }
+    const h = harness({ identify: (rest) => identifyTarget(rest, dir) });
+    expect(await runDetachedVerb("start", ["5", "--repo", "Owner/Repo"], true, h.deps)).toBe(0);
+    expect(
+      await runDetachedVerb(
+        "start",
+        ["https://github.com/owner/repo/pull/5", "--repo", "owner/repo"],
+        true,
+        h.deps,
+      ),
+    ).toBe(1);
+    expect(json(h).errors[0]).toMatch(/already running.*run1/);
+    expect(h.launched).toHaveLength(1);
+  });
+});
+
+describe("the driver's check of its target", () => {
+  // The start locks the target its arguments name; the driver reads them again
+  // later, and the review hands its own resolution to `confirmLocked`. The two
+  // keys must be one function of one resolution, or a target that never moved
+  // is refused. MUTATION: hash the diff file's raw bytes in identifyTarget
+  // again, or key a branch there by hand — a diff or branch that did not move
+  // reads as moved, and this fails.
+  it("the start's key is the key of the target as the review resolves it", () => {
+    const dir = join(tmp, "keyed");
+    mkdirSync(dir);
+    const text = "one\n\u00e9\n";
+    writeFileSync(join(dir, "a.patch"), text);
+    const d = identifyTarget(["--diff", "a.patch"], dir);
+    expect(d.ok && d.key).toBe(targetKey({ kind: "diff", text }));
+    const p = identifyTarget(["12", "--repo", "Owner/R"], dir);
+    expect(p.ok && p.key).toBe(targetKey({ kind: "pr", repo: "owner/r", number: 12 }));
+    expect(targetKey({ kind: "branch", repo: "o/r", branch: "feature" })).toBe(
+      "branch:o/r@feature",
+    );
+    expect(targetKey({ kind: "uncommitted", repo: "o/r", branch: "main" })).toBe(
+      "uncommitted:o/r@main",
+    );
+  });
+
+  // MUTATION: make confirmLocked accept any target — a driver whose branch was
+  // switched after the start reviews the other branch under this claim, and
+  // this fails.
+  it("refuses a target that moved after the start, and lets the locked one run", () => {
+    const confirm = confirmLocked("branch:o/r@feature");
+    expect(confirm({ kind: "branch", repo: "o/r", branch: "feature" })).toBeNull();
+    expect(confirm({ kind: "branch", repo: "o/r", branch: "other" })).toBe(
+      "the target changed after this review was started: it was branch:o/r@feature, " +
+        "its arguments now name branch:o/r@other; start it again to review that",
+    );
+    expect(confirm({ kind: "uncommitted", repo: "o/r", branch: "feature" })).not.toBeNull();
+    const diff = confirmLocked(targetKey({ kind: "diff", text: "one\n" }));
+    expect(diff({ kind: "diff", text: "one\n" })).toBeNull();
+    expect(diff({ kind: "diff", text: "two\n" })).toMatch(/^the diff changed after/);
+    // a PR in another spelling is the same PR
+    expect(
+      confirmLocked("pr:owner/repo#5")({ kind: "pr", repo: "Owner/Repo", number: 5 }),
+    ).toBeNull();
+  });
+});
+
 describe("identifyTarget for a diff", () => {
   it("keys a diff file by its content, needs no repository, and refuses a piped one", () => {
     const dir = join(tmp, "difftarget");
@@ -666,20 +883,14 @@ describe("runDetachedChild", () => {
     const home = join(tmp, "child2");
     const dir = join(home, "runs", "old");
     mkdirSync(dir, { recursive: true });
-    mkdirSync(join(home, "locks"), { recursive: true });
-    const { createHash } = await import("node:crypto");
     const key = "k2";
-    const real = join(
-      home,
-      "locks",
-      `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`,
-    );
-    writeFileSync(real, JSON.stringify({ run_id: "new" }));
+    seedClaim(home, key, "new");
     await runDetachedChild({ dir, key, run: async () => 0 });
-    expect(JSON.parse(readFileSync(real, "utf8")).run_id).toBe("new");
-    writeFileSync(real, JSON.stringify({ run_id: "old" }));
+    expect(claimHolders(home, key)).toEqual(["new"]);
+    seedClaim(home, key, "old");
     await runDetachedChild({ dir, key, run: async () => 0 });
-    expect(() => readFileSync(real, "utf8")).toThrow();
+    expect(claimHolders(home, key)).toEqual([]);
+    expect(readdirSync(join(home, "locks"))).toEqual([]);
   });
 
   it("records exit code 1 and the error when the run throws", async () => {

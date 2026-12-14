@@ -47,12 +47,18 @@ import {
   parseInventoryHost,
   parseInventoryHostVars,
   renderInventory,
+  vmDeployNames,
+  vmDeployNamesOf,
   vmInventoryStep,
 } from "../src/onboard/steps/inventory.js";
 import { PROOF_CHOICE_KEY, type ProofRecord } from "../src/onboard/steps/proof.js";
 import { SSH_USER_CHOICE_KEY } from "../src/onboard/steps/ssh.js";
 import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
-import { remoteFactsFor, stackTransportFor } from "../src/onboard/steps/transport.js";
+import {
+  landedReleaseOf,
+  remoteFactsFor,
+  stackTransportFor,
+} from "../src/onboard/steps/transport.js";
 import { VERIFY_STACK_STEP_ID, verifyStackStep } from "../src/onboard/steps/verifyup.js";
 import {
   DEPLOY_BUILD_WARNING,
@@ -96,6 +102,8 @@ beforeEach(() => {
   writeFileSync(join(secretsDir, SECRET_FILES.appId), "4242\n");
   writeFileSync(join(secretsDir, SECRET_FILES.pem), PEM);
   writeFileSync(join(secretsDir, SECRET_FILES.webhookSecret), "s".repeat(40));
+  // deploy.sh releases to an inherited QC_VM_HOST; the tests that want one set it.
+  vi.stubEnv("QC_VM_HOST", "");
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -331,6 +339,44 @@ describe("the inventory is filled from the interview", () => {
     const cfg = loadConfig(join(root, "config.toml"));
     expect(cfg.tui.target).toBe("ssh");
     expect(cfg.tui.ssh_host).toBe(ALIAS);
+    // The shipped memory_container is "" (the daemon's own container): on this
+    // route the memory forward must relay into the deploy's sidecar instead.
+    expect(cfg.tui.memory_container).toBe("quickreview-memory");
+  });
+
+  it("points the daemon at the memory sidecar the stock deploy runs, as deploy.sh requires", async () => {
+    // MUTATION: drop "memory" from VM_CONFIG_GROUPS — verify stays green and this fails.
+    // A config brought up with Compose first names the compose service.
+    const cfgPath = join(root, "config.toml");
+    let text = readFileSync(cfgPath, "utf8");
+    text = setTomlKey(text, "openviking", "endpoint", "remote")!;
+    text = setTomlKey(text, "openviking", "host", "memory")!;
+    writeFileSync(cfgPath, text);
+    const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+    const before = await e.verifyAll();
+    expect(before.results[0]!.failures.join(" ")).toMatch(
+      /memory-endpoint: \[openviking\] host = "memory", but a release on this route needs host = "quickreview-memory"/,
+    );
+    expect(readFileSync(cfgPath, "utf8")).toBe(text);
+    const run = await e.runStep(VM_INVENTORY_STEP_ID);
+    expect(run.ok).toBe(true);
+    const cfg = loadConfig(cfgPath);
+    // One name for the sidecar: the daemon's memory host and the TUI's memory
+    // container are both what vmDeployNames resolves for this inventory.
+    const names = vmDeployNames(root);
+    expect(cfg.openviking.endpoint).toBe("remote");
+    expect(cfg.openviking.host).toBe(names.memoryContainer);
+    expect(cfg.tui.memory_container).toBe(names.memoryContainer);
+    // deploy.sh compares these with group_vars openviking_endpoint, memory_container_name and openviking_port
+    const groupVars = readFileSync(
+      join(repoRoot, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    expect(/^openviking_endpoint:\s*"(\S+)"/m.exec(groupVars)?.[1]).toBe(cfg.openviking.endpoint);
+    expect(cfg.openviking.host).toBe(/^memory_container_name:\s*(\S+)/m.exec(groupVars)?.[1]);
+    expect(cfg.openviking.port).toBe(Number(/^openviking_port:\s*(\d+)/m.exec(groupVars)?.[1]));
+    expect(cfg.dry_run).toBe(loadConfig(join(repoRoot, "config.example.toml")).dry_run);
+    expect((await e.verifyAll()).ok).toBe(true);
   });
 
   it("verify is red before the file exists and green after — and never writes", async () => {
@@ -408,6 +454,147 @@ describe("the inventory is filled from the interview", () => {
     );
     expect(readFileSync(inventoryPath(root), "utf8")).toMatch(/some-other-box/);
   });
+
+  it("an inherited QC_VM_HOST naming another host is red at verify: the release would go there", async () => {
+    // MUTATION: drop the QC_VM_HOST comparison from inventoryTargetMismatch — this fails.
+    const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+    await e.runStep(VM_INVENTORY_STEP_ID);
+    vi.stubEnv("QC_VM_HOST", "other-box");
+    const report = await e.verifyAll();
+    expect(report.ok).toBe(false);
+    expect(report.results[0]!.failures.join(" ")).toMatch(
+      /QC_VM_HOST is "other-box".*not to the recorded alias "review-box"/,
+    );
+    vi.stubEnv("QC_VM_HOST", ALIAS);
+    expect((await e.verifyAll()).ok).toBe(true);
+  });
+
+  it("points the daemon at the sidecar the deploy runs: the shipped and the compose memory endpoints are corrected", async () => {
+    // The shipped config says endpoint = "local"; a compose bring-up wrote
+    // host = "memory". deploy.sh refuses both on a release.
+    const cfgPath = join(root, "config.toml");
+    writeFileSync(
+      cfgPath,
+      setTomlKey(
+        setTomlKey(readFileSync(cfgPath, "utf8"), "openviking", "endpoint", "remote")!,
+        "openviking",
+        "host",
+        "memory",
+      )!,
+    );
+    for (const before of [readFileSync(cfgPath, "utf8"), exampleConfig]) {
+      writeFileSync(cfgPath, setTomlKey(before, "github", "secrets_dir", secretsDir)!);
+      const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+      writeFileSync(
+        inventoryPath(root),
+        renderInventory({
+          host: ALIAS,
+          ansibleUser: "",
+          pythonInterpreter: DEFAULT_PYTHON_INTERPRETER,
+          cloudflaredEnabled: true,
+          embedder: LOCAL_EMBEDDER,
+        }),
+      );
+      const red = await e.verifyAll();
+      expect(red.ok).toBe(false);
+      expect(red.results[0]!.failures.join(" ")).toMatch(
+        /memory-endpoint: \[openviking\] .*a release on this route needs/,
+      );
+      expect((await e.runStep(VM_INVENTORY_STEP_ID)).ok).toBe(true);
+      const cfg = loadConfig(cfgPath);
+      expect(cfg.openviking.endpoint).toBe("remote");
+      expect(cfg.openviking.host).toBe("quickreview-memory");
+      expect((await e.verifyAll()).ok).toBe(true);
+    }
+  });
+
+  it("points the TUI at the server's containers, never the compose route's names", async () => {
+    // MUTATION: drop the container / memory_container keys from wantedConfig — this fails.
+    const cfgPath = join(root, "config.toml");
+    writeFileSync(
+      cfgPath,
+      setTomlKey(
+        setTomlKey(readFileSync(cfgPath, "utf8"), "tui", "container", "quickreview-daemon-1")!,
+        "tui",
+        "memory_container",
+        "quickreview-memory-1",
+      )!,
+    );
+    const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+    expect((await e.runStep(VM_INVENTORY_STEP_ID)).ok).toBe(true);
+    let cfg = loadConfig(cfgPath);
+    expect(cfg.tui.container).toBe("quickreview-sandbox");
+    expect(cfg.tui.memory_container).toBe("quickreview-memory");
+    expect((await e.verifyAll()).ok).toBe(true);
+    // A compose name put back by hand is red at verify, and verify writes nothing.
+    writeFileSync(
+      cfgPath,
+      setTomlKey(readFileSync(cfgPath, "utf8"), "tui", "container", "quickreview-daemon-1")!,
+    );
+    const red = await e.verifyAll();
+    expect(red.ok).toBe(false);
+    expect(red.results[0]!.failures.join(" ")).toMatch(
+      /tui: \[tui\] container = "quickreview-daemon-1" does not point at the server's containers/,
+    );
+    cfg = loadConfig(cfgPath);
+    expect(cfg.tui.container).toBe("quickreview-daemon-1");
+  });
+
+  it("the deploy's names and port default to the tracked group_vars, and an inventory host var wins", () => {
+    const groupVars = readFileSync(
+      join(repoRoot, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    const gv = (key: string): string | undefined =>
+      new RegExp(`^${key}:\\s*(\\S+)\\s*$`, "m").exec(groupVars)?.[1];
+    expect(vmDeployNamesOf("")).toEqual({
+      daemonContainer: gv("image_name"),
+      memoryContainer: gv("memory_container_name"),
+      webhookPort: Number(gv("webhook_port")),
+    });
+    expect(
+      vmDeployNamesOf(
+        `[quickreview]\n${ALIAS} image_name=qr memory_container_name=qr-mem webhook_port=9100\n`,
+      ),
+    ).toEqual({ daemonContainer: "qr", memoryContainer: "qr-mem", webhookPort: 9100 });
+  });
+
+  it("the ingress note names the port the server publishes, not config.toml's [server] port", async () => {
+    // MUTATION: read the note's port from [server] port again — this fails.
+    const cfgPath = join(root, "config.toml");
+    writeFileSync(cfgPath, setTomlKey(readFileSync(cfgPath, "utf8"), "server", "port", "9000")!);
+    const result = await inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "quick" }).runStep(
+      VM_INVENTORY_STEP_ID,
+    );
+    expect(result.checks.find((c) => c.name === "ingress")!.detail).toMatch(/127\.0\.0\.1:8787/);
+  });
+
+  it("a new alias never inherits the previous host's login user or interpreter", async () => {
+    // MUTATION: read ctx.data.ansible_user without the host comparison — this fails.
+    writeFileSync(inventoryPath(root), `[quickreview]\nold-box\n`);
+    const report = await vmInventoryStep().run({
+      adapters: baseAdapters(IDLE_RUNNER),
+      input: {},
+      choices: { ...VM_CHOICES, [SSH_USER_CHOICE_KEY]: "newuser" },
+      data: { host: "old-box", ansible_user: "olduser", python: "/opt/old/python3" },
+      recordChoice: () => undefined,
+    });
+    expect(report.ok).toBe(true);
+    const text = readFileSync(inventoryPath(root), "utf8");
+    expect(text).toMatch(/^ansible_user=newuser$/m);
+    expect(text).toMatch(
+      new RegExp(`^ansible_python_interpreter=${DEFAULT_PYTHON_INTERPRETER}$`, "m"),
+    );
+    // On the same host the earlier answers are kept.
+    await vmInventoryStep().run({
+      adapters: baseAdapters(IDLE_RUNNER),
+      input: {},
+      choices: { ...VM_CHOICES, [SSH_USER_CHOICE_KEY]: "newuser" },
+      data: { host: ALIAS, ansible_user: "olduser", python: "/opt/old/python3" },
+      recordChoice: () => undefined,
+    });
+    expect(readFileSync(inventoryPath(root), "utf8")).toMatch(/^ansible_user=olduser$/m);
+  });
 });
 
 // ---- the deploy --------------------------------------------------------------
@@ -419,7 +606,13 @@ interface DeployHarness {
 }
 
 function deployHarness(
-  o: { choices?: Record<string, unknown>; results?: ProcessResult[]; containerState?: string } = {},
+  o: {
+    choices?: Record<string, unknown>;
+    results?: ProcessResult[];
+    containerState?: string;
+    /** Called as each deploy.sh invocation starts, before its result. */
+    onRun?: (args: readonly string[]) => void;
+  } = {},
 ): DeployHarness {
   seedChoices(o.choices ?? VM_CHOICES);
   const runs: string[][] = [];
@@ -428,6 +621,7 @@ function deployHarness(
   const stream: StreamRunner = {
     run: async (cmd, args, onLine) => {
       runs.push([cmd, ...args]);
+      o.onRun?.(args);
       // Distinguishable per invocation, so a test can pin what came before what.
       onLine(args.includes("--dry-run") ? "plan — deploy.sh" : "PLAY [quickreview] ****");
       return queue.shift() ?? { code: 0, stdout: "ok\n", stderr: "" };
@@ -511,6 +705,79 @@ describe("the deploy composes the real script, at full strictness", () => {
       expect(h.runs).toEqual([]);
     },
   );
+
+  it("refuses when an inherited QC_VM_HOST would send the release elsewhere — nothing runs", async () => {
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);
+    vi.stubEnv("QC_VM_HOST", "other-box");
+    const h = deployHarness();
+    const result = await h.engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(" ")).toMatch(
+      /QC_VM_HOST is "other-box".*not to the recorded alias "review-box"/,
+    );
+    expect(h.runs).toEqual([]);
+
+    // The same alias, spelled through the variable, is the host the wizard checked.
+    vi.stubEnv("QC_VM_HOST", ALIAS);
+    const same = deployHarness();
+    expect((await same.engine.runStep(VM_DEPLOY_STEP_ID, { version: V })).ok).toBe(true);
+  });
+
+  it("points config.toml's memory at the server's sidecar before the plan — what every release requires", async () => {
+    // MUTATION: drop the vmConfigChecks(…, ["memory"]) call from vm_deploy's run — this fails.
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);
+    const configFile = join(root, "config.toml");
+    // A compose fill left the compose service's name; the template says "local".
+    // The [tui] keys are the inventory step's to assert: the deploy leaves them.
+    writeFileSync(
+      configFile,
+      setTomlKey(
+        setTomlKey(readFileSync(configFile, "utf8"), "openviking", "host", "memory")!,
+        "tui",
+        "ssh_host",
+        "elsewhere",
+      )!,
+    );
+    expect(loadConfig(configFile).openviking.endpoint).toBe("local");
+    const seen: Array<{ endpoint: string; host: string }> = [];
+    const h = deployHarness({
+      onRun: () => {
+        const ov = loadConfig(configFile).openviking;
+        seen.push({ endpoint: ov.endpoint, host: ov.host });
+      },
+    });
+    const result = await h.engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(result.ok).toBe(true);
+    // Already so when the first plan ran.
+    expect(seen[0]).toEqual({ endpoint: "remote", host: "quickreview-memory" });
+    expect(result.checks.find((c) => c.name === "memory-endpoint")!.detail).toMatch(
+      /quickreview-memory/,
+    );
+    expect(loadConfig(configFile).dry_run).toBe(true);
+    expect(loadConfig(configFile).tui.ssh_host).toBe("elsewhere");
+
+    // A re-run with the file already right rewrites nothing.
+    const before = readFileSync(configFile, "utf8");
+    await deployHarness({
+      choices: { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() },
+    }).engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(readFileSync(configFile, "utf8")).toBe(before);
+
+    // An inventory that names its own sidecar container is the deploy's word.
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS} memory_container_name=qr-mem\n`);
+    await deployHarness({
+      choices: { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() },
+    }).engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(loadConfig(configFile).openviking.host).toBe("qr-mem");
+
+    // No config to correct: red before the plan, and nothing runs.
+    rmSync(configFile);
+    const none = deployHarness({ choices: { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() } });
+    const red = await none.engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(red.ok).toBe(false);
+    expect(red.failures.join(" ")).toMatch(/run the config_fill step/);
+    expect(none.runs).toEqual([]);
+  });
 
   it("needs a version: nothing runs without one, and a bad spelling is refused", async () => {
     writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);
@@ -874,8 +1141,11 @@ describe("the transport is the one decision point", () => {
 });
 
 describe("the ssh transport's probes and restart", () => {
-  function sshWith(answer: (line: string) => ProcessResult) {
-    seedChoices(VM_CHOICES);
+  function sshWith(
+    answer: (line: string) => ProcessResult,
+    choices: Record<string, unknown> = VM_CHOICES,
+  ) {
+    seedChoices(choices);
     const calls: string[] = [];
     const runner = {
       run: async (_cmd: string, args: string[]): Promise<ProcessResult> => {
@@ -887,7 +1157,7 @@ describe("the ssh transport's probes and restart", () => {
     const ctx: StepContext = {
       adapters: baseAdapters(runner),
       input: {},
-      choices: VM_CHOICES,
+      choices,
       data: {},
       recordChoice: () => undefined,
     };
@@ -959,6 +1229,98 @@ describe("the ssh transport's probes and restart", () => {
     expect(r.ok).toBe(false);
     expect(r.detail).toMatch(/exists but is not running/);
     expect(r.detail).toMatch(/deploy\.sh release <version>/);
+  });
+
+  it("probes health on the port the server publishes, not config.toml's [server] port", async () => {
+    // MUTATION: take RemoteFacts.port from [server] port again — this fails.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(
+        setTomlKey(exampleConfig, "github", "secrets_dir", secretsDir)!,
+        "server",
+        "port",
+        "9000",
+      )!,
+    );
+    const { ctx, calls } = sshWith(() => ok('{"ok":true}\n200'));
+    await stackTransportFor(ctx).health();
+    expect(calls.find((c) => c.includes("curl"))).toMatch(/http:\/\/127\.0\.0\.1:8787\/health/);
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS} webhook_port=9100\n`);
+    const other = sshWith(() => ok('{"ok":true}\n200'));
+    await stackTransportFor(other.ctx).health();
+    expect(other.calls.find((c) => c.includes("curl"))).toMatch(/127\.0\.0\.1:9100\/health/);
+  });
+
+  it("with no memory_container, execMemory runs in the sidecar the stack check probes", async () => {
+    // MUTATION: exec in facts.memoryContainer (the daemon's, by default) again — this fails.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(exampleConfig, "github", "secrets_dir", secretsDir)!,
+    );
+    const { ctx, calls } = sshWith(() => ok("{}"));
+    await stackTransportFor(ctx).execMemory(["true"]);
+    expect(calls.at(-1)).toMatch(/sudo docker exec quickreview-memory true$/);
+  });
+
+  it("memoryState probes the sidecar execMemory runs in, by EXACT name", async () => {
+    // MUTATION: probe facts.container (the daemon's) in memoryState — this fails.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(exampleConfig, "github", "secrets_dir", secretsDir)!,
+    );
+    const running = sshWith((line) =>
+      line.includes("name=quickreview-memory")
+        ? ok("quickreview-memory-old\nquickreview-memory\n")
+        : ok(""),
+    );
+    expect((await stackTransportFor(running.ctx).memoryState()).state).toBe("running");
+    const sibling = sshWith((line) =>
+      line.includes("name=quickreview-memory") ? ok("quickreview-memory-old\n") : ok(""),
+    );
+    expect((await stackTransportFor(sibling.ctx).memoryState()).state).toBe("stopped");
+    const failed = sshWith(() => ({ code: 255, stdout: "", stderr: "ssh: connection refused" }));
+    expect(await stackTransportFor(failed.ctx).memoryState()).toMatchObject({
+      state: "unknown",
+      detail: "ssh: connection refused",
+    });
+  });
+
+  it("a container name the deploy never created is not 'nothing deployed' once a release is recorded", async () => {
+    // MUTATION: return nothingDeployed whatever the record says — this fails.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(
+        setTomlKey(exampleConfig, "github", "secrets_dir", secretsDir)!,
+        "tui",
+        "container",
+        "quickreview-daemon-1",
+      )!,
+    );
+    const answer = (line: string): ProcessResult =>
+      line.includes("docker ps") ? ok("quickreview-sandbox\nquickreview-memory\n") : ok("");
+    const recorded = sshWith(answer, { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() }).ctx;
+    const r = await stackTransportFor(recorded).restart(() => undefined, false);
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(
+      /no quickreview-daemon-1 container exists on review-box, yet release 1\.2\.0/,
+    );
+    expect(r.detail).toMatch(/run the vm_inventory step/);
+    // With no release on record the server really is the deploy step's to ship.
+    const never = sshWith(answer).ctx;
+    expect(await stackTransportFor(never).restart(() => undefined, false)).toMatchObject({
+      ok: true,
+    });
+  });
+
+  it("reads which release the updater left running from its status report", () => {
+    const report = (last: unknown): string =>
+      JSON.stringify({ layout: "release", daemon: null, last_run: last });
+    expect(landedReleaseOf(report({ version: "1.3.0", result: "ok" }))).toBe("1.3.0");
+    expect(landedReleaseOf(report({ version: "1.3.0", result: "failed-forward" }))).toBe("1.3.0");
+    for (const result of ["rescued", "refused", "rescue-incomplete"])
+      expect(landedReleaseOf(report({ version: "1.3.0", result })), result).toBeNull();
+    expect(landedReleaseOf(report(null))).toBeNull();
+    expect(landedReleaseOf("not json")).toBeNull();
   });
 
   it("a server never deployed to has nothing to restart; one Docker cannot answer for is not 'done'", async () => {
@@ -1048,7 +1410,12 @@ describe("the layered verification runs over ssh, unchanged", () => {
       tuiRoute: {
         runner: () => async (host, argv) => {
           tuiReads.push({ host, argv });
-          return { ok: true, stdout: '{"prs":[]}', stderr: "", code: 0 };
+          return {
+            ok: true,
+            stdout: JSON.stringify({ written_at: "2026-08-30T12:00:00Z", prs: [] }),
+            stderr: "",
+            code: 0,
+          };
         },
         sleep: async () => undefined,
       },
@@ -1166,7 +1533,8 @@ describe("the go-live flip on the server route", () => {
   function golive(
     inventoryHost = ALIAS,
     deployed: unknown = RECORD(),
-  ): { engine: OnboardingEngine; deploys: string[][] } {
+    updateStatus?: ProcessResult,
+  ): { engine: OnboardingEngine; deploys: string[][]; drains: string[] } {
     seedChoices({
       ...VM_CHOICES,
       [PROOF_CHOICE_KEY]: PROOF,
@@ -1174,15 +1542,27 @@ describe("the go-live flip on the server route", () => {
     });
     writeFileSync(inventoryPath(root), `[quickreview]\n${inventoryHost}\n`);
     const deploys: string[][] = [];
+    const drains: string[] = [];
     const runner = {
       run: async (cmd: string, args: string[]): Promise<ProcessResult> => {
         const line = args.join(" ");
+        // A release now establishes drain through the operator command inbox
+        // before it ships. Model the write and the daemon's receipt separately.
+        if (line.includes("onboard-drain.result.json")) {
+          drains.push("receipt");
+          return { code: 0, stdout: JSON.stringify({ ok: true, draining: true }), stderr: "" };
+        }
+        if (line.includes("onboard-drain.json") && line.includes('"command":"drain"')) {
+          drains.push("write");
+          return { code: 0, stdout: "", stderr: "" };
+        }
         if (line.includes("docker ps"))
           return {
             code: 0,
             stdout: "quickreview-sandbox running\nquickreview-memory running\n",
             stderr: "",
           };
+        if (updateStatus && line.includes("qcr-update status --json")) return updateStatus;
         if (line.includes("why")) {
           return {
             code: 0,
@@ -1195,11 +1575,15 @@ describe("the go-live flip on the server route", () => {
             stderr: "",
           };
         }
+        // The running daemon's own mode, read by a decline.
+        if (line.includes("status.json"))
+          return { code: 0, stdout: JSON.stringify({ dry_run: true }), stderr: "" };
         return { code: 1, stdout: "", stderr: `unexpected ${cmd} ${line}` };
       },
     };
     const stream: StreamRunner = {
       run: async (cmd, args) => {
+        expect(drains).toEqual(["write", "receipt"]);
         deploys.push([cmd, ...args]);
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -1207,6 +1591,7 @@ describe("the go-live flip on the server route", () => {
     return {
       engine: new OnboardingEngine([goLiveStep({ stream })], baseAdapters(runner)),
       deploys,
+      drains,
     };
   }
 
@@ -1217,6 +1602,7 @@ describe("the go-live flip on the server route", () => {
       confirm: GO_LIVE_CONFIRMATION,
     });
     expect(result.ok).toBe(true);
+    expect(h.drains).toEqual(["write", "receipt"]);
     expect(loadConfig(join(root, "config.toml")).dry_run).toBe(false);
     // On this route the deploy IS the restart: the daemon reads the config the
     // deploy ships, so a hand-rolled `docker restart` would leave it stale.
@@ -1250,6 +1636,48 @@ describe("the go-live flip on the server route", () => {
     const restart = result.checks.find((c) => c.name === "daemon-restart")!;
     expect(restart.ok).toBe(false);
     expect(restart.detail).toMatch(/targets "old-box", not the recorded alias "review-box"/);
+  });
+
+  it("never ships to an inherited QC_VM_HOST that names another host", async () => {
+    // MUTATION: drop the QC_VM_HOST comparison from inventoryTargetMismatch — this fails.
+    vi.stubEnv("QC_VM_HOST", "old-box");
+    const h = golive();
+    const result = await h.engine.runStep(GO_LIVE_STEP_ID, {
+      decision: "go_live",
+      confirm: GO_LIVE_CONFIRMATION,
+    });
+    expect(h.deploys).toEqual([]);
+    const restart = result.checks.find((c) => c.name === "daemon-restart")!;
+    expect(restart.ok).toBe(false);
+    expect(restart.detail).toMatch(/QC_VM_HOST is "old-box"/);
+  });
+
+  it("never re-releases the recorded version over a newer one the updater put in place", async () => {
+    // MUTATION: drop the landed-release comparison from the ssh restart — this fails.
+    const status = (version: string, result: string): ProcessResult => ({
+      code: 0,
+      stdout: JSON.stringify({ layout: "release", last_run: { version, result } }),
+      stderr: "",
+    });
+    const newer = golive(ALIAS, RECORD(), status("1.3.0", "ok"));
+    const result = await newer.engine.runStep(GO_LIVE_STEP_ID, {
+      decision: "go_live",
+      confirm: GO_LIVE_CONFIRMATION,
+    });
+    expect(newer.deploys).toEqual([]);
+    const restart = result.checks.find((c) => c.name === "daemon-restart")!;
+    expect(restart.ok).toBe(false);
+    expect(restart.detail).toMatch(
+      /last put release 1\.3\.0 in place, but the release recorded here is 1\.2\.0/,
+    );
+    expect(restart.detail).toMatch(/scripts\/deploy\.sh release 1\.3\.0/);
+    // The recorded release is the one running: the config ships with it.
+    const same = golive(ALIAS, RECORD(), status("1.2.0", "ok"));
+    await same.engine.runStep(GO_LIVE_STEP_ID, {
+      decision: "go_live",
+      confirm: GO_LIVE_CONFIRMATION,
+    });
+    expect(same.deploys).toEqual([["bash", deployScriptPath(root), "release", "1.2.0"]]);
   });
 
   it("declining is still a first-class outcome, and ships nothing", async () => {

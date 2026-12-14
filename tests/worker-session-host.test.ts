@@ -14,7 +14,7 @@
 //   held wakes       the round's own worker takes them (src/wakes.ts)
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import { recoverPrForOperator } from "../src/operator-recovery.js";
 import { newestSessionFile } from "../src/sessionjsonl.js";
@@ -60,7 +60,7 @@ const order: RoundOrder = {
   base_sha: "base123",
   merge_base: "base123",
   migration_gate: false,
-  head_sha: "abc123",
+  head_sha: "abc1234",
   worktree: "wt/pr-42",
   settled_digest: "",
   issued_at: "2026-08-13T10:00:00Z",
@@ -104,6 +104,28 @@ describe("what the worker host offers", () => {
     expect(await rig.hooks.sessionAlive(PR)).toBe(true);
     await rig.exit(SESSION, 0);
     expect(await rig.hooks.sessionAlive(PR)).toBe(false);
+  });
+});
+
+// A wake's order (a recheck's above all) names the head it is about, and the
+// session reads the checkout it is handed. GitHub's pull ref can lag the head
+// the API reported, so reviving the checkout from the ref alone can land on
+// an older commit than the order names: the revive asks for the PR's head.
+// MUTATION: revive a wake's worktree with no expected head again — red.
+describe("a wake's checkout", () => {
+  it("is revived at the head the PR row holds", async () => {
+    trackPr(rig.store, PR);
+    const head = "c".repeat(40);
+    rig.store.upsertPr({ ...rig.store.getPr(PR)!, head_sha: head });
+    const ensure = vi.spyOn(rig.host.lifecycle.worktrees, "ensureWorktree").mockResolvedValue({
+      path: "wt",
+      head_sha: head,
+      base_ref: "",
+      base_sha: "",
+      merge_base: "",
+    });
+    await rig.hooks.inject(PR, "recheck: the head moved");
+    expect(ensure).toHaveBeenCalledWith(PR, { expectedHead: head });
   });
 });
 
@@ -506,15 +528,65 @@ describe("held wakes ride the round's own worker", () => {
       expect(handoff.take(PR)).toEqual([]);
     });
 
-    it("serves the supervisor's wakes dependency: take and ack by the request's PR", () => {
+    it("serves the supervisor's wakes dependency: take and ack by the request's PR", async () => {
       hold("author replied");
       const wakes = new HeldWakeHandoff(store).forWorker();
 
-      const [batch] = wakes.take({ pr: PR });
+      const [batch] = await wakes.take({ pr: PR });
       expect(batch!.message).toBe("author replied");
       wakes.ack({ pr: PR }, batch!.id);
 
       expect(store.heldWakes(PR)).toEqual([]);
+    });
+
+    // Every wake is about the head the PR row holds: the host revives a wake's checkout at
+    // it. The worker that takes held wakes after its own turn reads the checkout that turn
+    // read, which a push landing meanwhile leaves at another head. Then the wakes stay
+    // held, and go out once the worker has exited, through the host's wake path, which
+    // revives the checkout at the row's head. A checkout head that cannot be read proves
+    // nothing and holds them too.
+    // MUTATION: make forWorker().take skip the checkout check — the recheck goes out into
+    // the checkout at the old head, and this fails.
+    it("holds the wakes from the worker while the PR's checkout is at another head than the row's", async () => {
+      hold("recheck: push", "recheck:push");
+      let at: string | null = "0ld";
+      const asked: number[] = [];
+      const wakes = new HeldWakeHandoff(store, {
+        checkoutHead: async (pr) => {
+          asked.push(pr);
+          return at;
+        },
+      }).forWorker();
+
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+      expect(store.heldWakes(PR)).toHaveLength(1);
+      const held = store
+        .recentEvents(20)
+        .find((event) => event.kind === "wakes_held_checkout_behind");
+      expect(JSON.parse(held?.payload ?? "{}")).toMatchObject({
+        checkout_head: "0ld",
+        pr_head: "abc1234",
+      });
+
+      at = null; // unreadable
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+
+      at = "abc1234"; // the row's head
+      const [batch] = await wakes.take({ pr: PR });
+      expect(batch!.message).toBe("recheck: push");
+      expect(asked).toEqual([PR, PR, PR]);
+    });
+
+    it("asks nothing of the checkout when the PR holds no wake", async () => {
+      let asked = 0;
+      const wakes = new HeldWakeHandoff(store, {
+        checkoutHead: async () => {
+          asked++;
+          return null;
+        },
+      }).forWorker();
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+      expect(asked).toBe(0);
     });
 
     it("names a delivery by its wakes, so a worker that died before acking is not sent it twice", () => {
@@ -643,7 +715,7 @@ describe("operator-recovery's restart-session on the worker host", () => {
     const file = join(sessionDir(), "2026-10-19T10-00-00Z_abc.jsonl");
     writeFileSync(file, '{"type":"session","id":"abc"}\n');
     mkdirSync(join(rig.root, "state", "ledgers"), { recursive: true });
-    writeFileSync(ledger(), `LEDGER PR #${PR} @ abc123\nSETTLED: lock order ok\n`);
+    writeFileSync(ledger(), `LEDGER PR #${PR} @ abc1234\nSETTLED: lock order ok\n`);
     return file;
   }
 
@@ -680,6 +752,22 @@ describe("operator-recovery's restart-session on the worker host", () => {
     await dispatched();
     const file = seedSession();
     expect(() => rig.host.rotateSession(PR)).toThrow(/has a worker/);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it("will not rotate the JSONL a takeover or debug pane holds", async () => {
+    const file = seedSession();
+    expect(
+      rig.store.grantHostLease({
+        pr: PR,
+        kind: "takeover",
+        token: "t1",
+        commandId: "takeover-t1",
+        holder: "operator",
+        at: new Date().toISOString(),
+      }).ok,
+    ).toBe(true);
+    expect(() => rig.host.rotateSession(PR)).toThrow(/takeover lease/);
     expect(existsSync(file)).toBe(true);
   });
 

@@ -102,13 +102,34 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
    environment. The global/XDG search path is never consulted.
 2. **Command guard** — `checkBashCommand`, `packages/pi-plugin/extensions/bash-guard.ts`. Program
    allowlist; `gh` and `git` by read-verb allowlist; the config-injection and
-   config-relocation option and env families; and `checkReaderModes`, which gates the write and exec modes of the three
+   config-relocation option and env families; and `checkReaderModes`, which gates the write and exec modes of the
    programs allowlisted for *reading*: `sed`, which is PARSED rather than
    matched (`checkSedInvocation`: `-i`/`-f`, the `e`/`w`/`W`/`r`/`R` commands
    and `s`'s `e`/`w` flags at any address and with any delimiter, and anything
    the parser cannot read),
-   `sort -o`/`--compress-program`, and `find -exec`/`-delete`/`-fprintf` and
-   kin. `awk` is off the allowlist entirely. git's read verbs have two such
+   `sort -o`/`--compress-program`, `find -exec`/`-delete`/`-fprintf` and
+   kin, and `rg --pre`/`--hostname-bin` (each runs a program of the caller's
+   choosing). `awk` is off the allowlist entirely. The env family
+   (`COMMAND_INJECTING_ENV`) is refused as a prefix of ANY program, because the
+   name reaches whatever that program runs: git's pager, editor, diff, ssh and
+   askpass programs, its config pointers and their search path (`HOME`,
+   `XDG_CONFIG_HOME`), the loader's, the shells' and the interpreters' names
+   (`LD_PRELOAD`, `BASH_ENV`, `PATH`, `IFS`, `NODE_OPTIONS`, …), and
+   `RIPGREP_CONFIG_PATH`, a file `rg` reads as more arguments, so it can carry
+   the `--pre` refused on the command line (verified running the helper).
+   `xargs` is resolved through: its own options are read (a value-taking one
+   consumes its value), the program it launches is checked as itself, `find`,
+   `uniq`, `sh` and `xargs` are refused under it outright (stdin could hand
+   them an executable or output operand), and `sed`, `sort`, `git`, `gh` and
+   `rg` run under it only when their words end with a closing `--` and xargs
+   is not asked for replacement, which puts stdin text anywhere in the argv,
+   before the `--` too. Replacement is read as getopt reads it
+   (`xargsAsksReplacement`): `-I`/`-i` anywhere in a short cluster, digits
+   included (`-0I{}` is `-0 -I{}`), and `--replace` by any prefix getopt
+   accepts (`--repl`, `--re`). `xargs -0I{} sort {} --` and
+   `xargs --repl sort {} --` were each verified writing the file stdin named
+   through `sort -o`. The rule fails closed: `-nI`, n's value, reads as
+   replacement too. git's read verbs have two such
    modes of their own, both refused: the diff options' `--output=<file>` (`git log`/`show`/`diff` WRITE
    their output there — a committed blob or a `--format=format:` string makes
    the bytes anything) and `git grep`'s `-O<cmd>`/`--open-files-in-pager`
@@ -144,7 +165,8 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
      `config.toml`, `scripts/**`, `dist/**`, `extensions/**`, the frozen
      seeds `prompts/**` / `agents/**` / `seeds/**` (the built `state/agents/**`
      pass bodies included), pi's project dir `.pi/**`, and the review core's
-     export map `packages/pi-plugin/package.json`. These are the files that decide what every
+     export map, `packages/pi-plugin/package.json` and
+     `node_modules/@quickchatai/pi-quickreview/package.json`. These are the files that decide what every
      layer here DOES. See "The policy surface" below.
    - **the memory-scope files a session's own recall reads**
      (`isMemoryScopeSurface`): `recall-hints/**` (the daemon's
@@ -164,6 +186,14 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
    the round is measured; a difference raises the `git_config_modified` or the
    `policy_surface_modified` **wake**. Directories are hashed recursively by
    CONTENT (a rewritten `scripts/guards.sh` keeps the listing identical). It
+   watches the base clone and the pi home by their full paths, where the
+   install keeps them and the sessions use them (`roundIntegrityOpts`:
+   `<root>/<clone>` and `<root>/pihome` in a checkout or the image, the daemon
+   home's `clones/<clone>` and `pihome/` in a package-manager install, in
+   `$XDG_STATE_HOME/qcr-operator/<install>/daemon/`, which no model-facing
+   container mounts; src/homes.ts `baseCloneDir` / `operatorDir`) — the clone
+   the worktree manager makes the round's worktree from, and the `.gitconfig`
+   layer 1 pins git to — never by a name the daemon's cwd would resolve. It
    enumerates no write primitive, so variable indirection is irrelevant to it.
    Both hashes are async, with an event-loop turn after every file; the value is the synchronous one, byte for byte, so a baseline taken
    before a deploy still compares with a re-check after it. Each is bounded by
@@ -240,15 +270,33 @@ until runtime, was re-parsed as the empty string and allowed.
   pi loads the first one it finds in the cwd into every session and pass, and
   they all run in the sandbox root); `scripts/`, `dist/`, `extensions/`,
   `prompts/`, `agents/`, `seeds/`, `.pi/`. `POLICY_SURFACE_PATHS` adds whole
-  paths under the root, today one: `packages/pi-plugin/package.json`, the
-  review core's export map. Every shim and worker loads the compiled guard and
-  gate through `@quickchatai/pi-quickreview/...`, which that map resolves
+  paths under the root: the review core's export map under both of its names,
+  `packages/pi-plugin/package.json` and
+  `node_modules/@quickchatai/pi-quickreview/package.json`. Every shim and
+  worker loads the compiled guard and gate through
+  `@quickchatai/pi-quickreview/...`, which that map resolves
   (`./extensions/*` to `./dist/extensions/*`), so repointing it would swap the
   guard without touching `dist/`; a `package.json` anywhere else is not
-  policy. The write/edit tool veto and the shell
-  redirection / `sed -i` scan both read it as a path SHAPE through
-  `isProtectedWriteTarget`; layer 4 reads it as concrete paths under the sandbox
-  root through `policySurfaceWatchPaths`. A session cannot write through one
+  policy. The second name is the core as a dependency: in a checkout and the
+  image the workspace link to the first (a write through it lands on
+  `packages/pi-plugin/package.json`, verified), and in an npm-installed app
+  the core itself, a dependency under `node_modules/` that the app's tarball
+  does not carry under `packages/`. The write/edit tool veto and the shell
+  redirection / `sed -i` scan both read these as a path SHAPE through
+  `isProtectedWriteTarget`, so the installed core's manifest is refused under
+  any prefix (`/usr/lib/node_modules/…/node_modules/@quickchatai/pi-quickreview/package.json`,
+  a pnpm store's), and a redirection PATTERN is tried against every component
+  of both paths (`> packages/pi-plugin/packag?.json`,
+  `> node_modules/@quickchatai/pi-quick*/package.json`, both verified writing
+  the map). Layer 4 reads them as concrete paths under the sandbox
+  root through `policySurfaceWatchPaths`, and under the review core this
+  process actually loads through `loadedCoreWatchPaths` (the package directory
+  Node resolves `@quickchatai/pi-quickreview` to, its data root and its export
+  map): in a checkout that is the root's own `packages/pi-plugin`, in an npm
+  install the dependency itself. A shape is a spelling, so a `cd` into the
+  installed core's directory followed by `> package.json` is not seen by the
+  veto (the same residual as a `cd packages/pi-plugin` first); layer 4 sees
+  the change. A session cannot write through one
   channel what it is refused through another, and the integrity check cannot
   watch a different set than the veto refuses. It is git's own list one level
   out: the files that configure US, closed and listed here.
@@ -329,6 +377,55 @@ policy surface, dequoted, every spelling) and `policy_relocation` (a `QCR_*`
 relocator, at the top level or inside a `bash -c` payload) — so a write that
 somehow gets past the guard is at least *seen*, never silent; and
 `memory_scope_write` the same way, for the memory-scope files below.
+
+The audit reads what a segment runs, and what only reads, on its own. It
+borrows the guard's tokeniser (the splitter, the redirection normaliser, the
+word and redirection-target readers), never a policy:
+
+- **The reader set.** `AUDIT_READERS` (`rg`, `grep`, `cat`, `sed`, `sort`,
+  `find`, `xargs`, `cd` and the other plain readers; `cd`'s one argument is a
+  directory, so `cd packages/node-utils` runs no node) and git's read verbs
+  (`GIT_READ_VERBS`, read by `gitReader`: `grep`, `log`, `show`, `diff`,
+  `blame`, `cat-file`, `rev-parse`, `merge-base` and the rest of its 30). A
+  git segment is a reader only when its words are fixed by the text, its
+  global options select nothing (`-C`, `--no-pager`, `--paginate`,
+  `--literal-pathspecs`, `--no-optional-locks`), its verb is one of those,
+  and no word anywhere is `--git-dir`, `--work-tree`, `--exec-path`,
+  `--config-env`, `--upload-pack`, `--receive-pack` or `--exec`. A reader's
+  arguments are data: the content rules (interpreter, `git_write`,
+  `github_write`, and the whole-segment config-injection and
+  policy-relocation rules) do not read them, so `git show HEAD:lib/node/index.js`
+  and `rg 'git push'` write no line. What still runs on a reader: the surface
+  rules (every redirection and `sed -i` target, every `--output`), its
+  reader-mode rule, and its assignment prefix (`LD_PRELOAD=… cat f`,
+  `GIT_DIR=… git log`). For an `AUDIT_READERS` segment the surface rules also
+  read a quoted or escaped `>` or blank as text (`readerSurfaceText`), so
+  `rg -n "> config.toml" docs/` is no write; any other program may hand its
+  quoted words to a shell, and is read as written. Left out on purpose: the
+  git namespaces that also write (`branch`, `tag`, `config`, `worktree`,
+  `remote`), the network reads `fetch` and `ls-remote`, whose URL can name a
+  transport program, and every `gh` verb (gh launches extensions, aliases and
+  a browser). Those go through the content rules, and their false lines are
+  the known cost. `git_write` matches a verb WHOLE, so `merge-base` is not
+  `merge`; the hyphenated writers (`merge-file`, `commit-tree`,
+  `checkout-index`, …) are named.
+- **What xargs launches.** `segmentLaunch` counts `xargs` only where a
+  segment's command starts; as an argument it is a word like any other
+  (`git grep xargs`). It parses xargs' own options as GNU findutils does (a
+  letter that takes a value takes the rest of its cluster, a required value
+  with nothing after it takes the next word, and long names match by unique
+  prefix), so `xargs -n 1 sed -i …` resolves to `sed`,
+  and the launched program's own `-i` is not read as xargs'. Replacement is
+  read here independently of the guard's `xargsAsksReplacement`: `-I`/`-i` in
+  a cluster, `--replace` by a unique prefix. The launched program is judged as
+  itself, its reader-mode rule included. Under xargs, `find`, `uniq`, `sh` and
+  `xargs` are always a `reader_write_or_exec` line, and `sort`, `sed`, `git`,
+  `gh` and `rg` are one unless a closing `--` ends their words and no
+  replacement was asked for. A bare `xargs` runs `echo`.
+- **rg's helpers.** `rgAuditHit` reads each word as bash hands it to `rg` for
+  `--pre` or `--hostname-bin` (a quoted pattern that mentions one is data),
+  and a `RIPGREP_CONFIG_PATH=` prefix in front of an `rg` is the same line:
+  the file it names is more arguments.
 
 Layers 1 and 3 make the git-config-executes-shell family *impossible* at all
 three of git's config scopes for the write paths they can see; layer 4 catches
@@ -513,6 +610,75 @@ repository and a directory inside the worktree, and shows that each of
 `GIT_NO_LAZY_FETCH` and `protocol.allow=never` alone keeps a partial clone's
 promisor from running. It is the regression test for these rules.
 
+## Round 22 — twenty scan findings against the command guard
+
+A scan of `bash-guard.ts` produced twenty findings; each below was reproduced
+by running the command (git 2.55, GNU sed 4.10, GNU findutils 4.11) before the
+fix, and the chains that cross the boundary are in the corpus as round 22.
+The rules they changed, now part of layer 2 and layer 3:
+
+- **A repository the pull request carries is not the daemon's.** A directory
+  holding `HEAD`, `objects/`, `refs/` and a `config` is a bare repository under
+  any name, and `git -C <dir> diff` ran the `diff.external` that config named.
+  `-C` stays allowed (the agents read with `git -C <worktree>`), so `checkGit`
+  walks from where git starts — the cwd, moved by every `-C` and every `cd`
+  to a word the guard can read — up to the first `.git`, and refuses a
+  bare-repository shape on the way. A `cd` or `-C` through an expansion makes
+  the start unknown, and git is refused from there.
+- **A display modifier authorises nothing behind it.** `git branch -v -D x`,
+  `-vv -m`, `--all -m a b`, `git remote -v add|set-url|rm` each wrote
+  (verified) because the first token was on the read list. `git branch` is now
+  refused for any delete/move/copy/force/upstream option, by any prefix git
+  accepts, and for a bare word without a list-mode option (`git branch -v x`
+  creates `x`); `git remote -v` must be followed by nothing, `show` or
+  `get-url`.
+- **git and gh are judged on the argv the shell builds.** The words come from
+  `shellWords` over the segment text, not from a whitespace split:
+  `git -C "x log" push` is verb `push`, not `log"`.
+- **`gh api` body flags are letters of the flag cluster only.** `-HAccept:…diff`
+  is a header; the `f` of its value is not `-f`.
+- **A program word with a slash is judged by its directory.** The allowlists
+  are keyed by basename, so `./cat`, `node_modules/.bin/rg` or `/tmp/x/git`
+  was the system's reader to the guard and a file the PR supplied to the shell.
+  Only `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin` and `/usr/local/bin` may
+  qualify one.
+- **A substitution keeps its outer command.** The text after a closing `)` (or
+  closing backtick) continues the command it was inside, with `$__SUBST__`
+  standing where the substitution was (`splitShellSegments`): `cat $(x) file`
+  has a file operand, `$(echo ls) -la` is a command named by a substitution,
+  and `sed -n $(echo 'e cmd')` is a sed whose script the guard cannot read.
+  The consequence, stated: `sed … $(…)`, `rg … $(…)` and `find|sort|uniq … $(…)`
+  are refused ("spell it out").
+- **`xargs sed` needs an explicit `-e`.** Without one the first operand is the
+  script and xargs hands stdin's text in after the closing `--`
+  (`printf 'e touch /tmp/x\0README.md\0' | xargs -0 sed -n --` ran the command).
+- **`rg` is refused where an expansion can spell an option** (a word that starts
+  with, or is, an expansion): `--pre` and `--hostname-bin` run programs.
+  `--` ends the options for `rg` and `sort`, so a search for the literal text
+  `--pre` is allowed.
+- **`uniq`: a pattern or brace operand is refused** (bash expands it into the
+  input and the output operand), and a spaced input redirection (`uniq < in`)
+  is no operand.
+- **`sedWords` joins a backslash-newline inside double quotes**, as bash does
+  (`sort "-\⏎o"` is `-o`).
+- **sed regexes skip bracket expressions** (`s/[/]/e/` is a replacement of `e`,
+  as GNU sed reads it), for `s` and for addresses.
+- **`sed -i` is judged per pipeline stage**, not across the command
+  (`grep -i x config.toml | sed -n p` is no in-place edit).
+- **One protected path, one decision.** `protectedPathSpelling` folds `//`,
+  `/./` and `x/../` lexically before any shape is matched, so the export map
+  and every other protected path are refused under each equivalent spelling,
+  at both write boundaries. A redirection pattern is also tried against the
+  retired list's temp family by its literal prefix
+  (`possibleRetiredTempPattern`), not by one representative name.
+- **File tools.** The secret veto reads `find`'s `pattern` (a glob that selects
+  a name) and judges every spelling the tool would open — a `file://` URL
+  decoded, the `@` prefix dropped — not only the one it was given.
+
+The usage audit (`src/usage.ts`) shares the segment tokeniser, so it now sees a
+command's continuation after a substitution with its outer words; it imports no
+rule of the guard.
+
 ## The guarantees, stated so they can be falsified
 
 **G1 — the set of files git reads configuration from is fixed at spawn, small,
@@ -534,6 +700,10 @@ poll.** A bot-authored `APPROVED` review at a PR's current head with no local
 trace (a posting marker carrying a key the daemon issued for that PR at
 that head, `rounds.gh_review_id`, the `reviewed_heads` mark,
 or a migration-precheck event) raises an `ungated_approval` anomaly.
+The body-less COMMENTED review GitHub files a thread reply under is accounted
+for only when every comment in it is one the gate posted
+(`registerGatedBotComment`): a comment the registry backfill or a webhook knows
+only by its author is the bot's, not a trace of the gate.
 *Falsify it by* posting a bot review at the current head that acquires one of
 those traces without going through the gate or the sanctioned scripts.
 
@@ -598,6 +768,13 @@ compiled `dist/` guard.
 - **G4's window starts at worktree preparation.** Anything planted BEFORE that
   — a hook, a config line — is baselined as legitimate and will never be
   reported. G4 says "unchanged during the round", not "clean".
+- **A `cd` the guard cannot read, and symlinks, defeat the bare-repository
+  walk.** `cd "$X" && git log` is refused (git has no known start), but a
+  bare-repository shape reached through a symlink the PR commits, or a `cd` in a
+  subshell that leaks forward, is judged by the lexical path the guard read. The
+  config-scope pin does not cover the repo scope, so the true floor for a
+  PR-carried repository is `safe.bareRepository=explicit` in the pi home's
+  `.gitconfig`, a deploy change this map does not make.
 - **The write veto is not a sandbox.** The session runs as the same uid as the
   daemon. Nothing here revokes filesystem permission; every layer above is a
   refusal or a detection.
@@ -631,13 +808,30 @@ compiled `dist/` guard.
   a tool's reach like the rest. Three limits, stated: the image's entrypoint
   still exports the older `openai_api_key` as `OPENAI_API_KEY`, as it always
   did, so on an install with that file the daemon, the tmux server and the
-  login refresher hold that one key; the operator's takeover and debug panes
-  are a CLI pi whose own process environment carries the model env (the
-  pane's spec file holds the secrets dir's path and never a value; the
-  pane's process reads the loader there), as does a CLI pi session the
-  session manager starts in tmux (`PiSessionManager.buildEnv`); and a
-  credential *file* that an environment variable names (a cloud provider's
-  key file, a web identity token) gets no tool fence of its own. In the
+  login refresher hold that one key; a CLI pi session the session manager
+  starts in tmux (`PiSessionManager.buildEnv`) carries the model env in its
+  own process environment, and pi's own bash hands it on; and a credential
+  *file* that an environment variable names (a cloud provider's key file, a
+  web identity token) gets no tool fence of its own. Three CLI pis are
+  started on the model env and are not among those limits: the operator's
+  takeover and debug panes (the pane's spec file holds the secrets dir's path
+  and never a value; the pane's process reads the loader there) and the
+  one-shot `qcr review --debug-pi` (`src/engine/debugpi.ts`). In each an
+  extension replaces pi's bash with one whose environment is an allowlist of
+  pi's (`extensions/pane-bash.ts`, over the engine host's rule,
+  `packages/pi-plugin/src/engine/bashenv.ts`), named by
+  `QCR_DEBUG_BASH_ALLOWLIST`: in the two panes the reviewer's,
+  `BOT_BASH_ENV_ALLOW`, the very list the bot's main session's bash has (the
+  routing, git's pins and the `OPENVIKING_*` memory identity, which holds no
+  secret and which the loader refuses as a model name); in the one-shot a
+  round's, `BASH_ENV_ALLOW`, as an engine round's main session has it. A
+  takeover loads it as its own extension (`paneBashExtension`), a debug
+  round's extension builds it with the capability fd;
+  `tests/pane-bash-env.test.ts` runs each pane's entry with the real pi CLI
+  and shows a command printing nothing of the key pi authenticates with. And
+  bash-guard refuses `/proc/<pid>/environ` by its spelling. A command the
+  PERSON runs in a pane with pi's `!` is theirs: pi runs it in its own shell
+  on the whole env, and its output joins the conversation. In the
   image the tool uid
   cannot read the secrets mount; on a laptop the model's bash runs as the
   person and can read what they can.

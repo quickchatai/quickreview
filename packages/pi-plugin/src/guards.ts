@@ -48,8 +48,14 @@ import {
   type CiReviewBody,
   type CiState,
 } from "./cigate.js";
+import { classifyGitHubFailure, type GitHubFailure } from "./githubcore.js";
 import { renderedFooter } from "./reviewrender.js";
-import { standingReview, standingVerdict } from "./standing-review.js";
+import {
+  authorRepliedSinceReview,
+  standingReview,
+  standingVerdict,
+  type StandingMarkSnapshot,
+} from "./standing-review.js";
 import type { GuardsConfig } from "./reviewconfig.js";
 import type { GateResult, GuardDecision, MutationGuard, MutationIntent } from "./gate.js";
 import type { ReviewedHeadRow } from "./storerows.js";
@@ -184,7 +190,7 @@ export function downgradeForHumanApproval(
  * An unknown head (empty string) is always "new": guessing would suppress a
  * real review.
  */
-export function hasNewEvidence(mark: ReviewedHeadRow | undefined, headSha: string): boolean {
+export function hasNewEvidence(mark: StandingMarkSnapshot | undefined, headSha: string): boolean {
   if (!mark || !headSha) return true;
   // A NEEDS_HUMAN/ESCALATE mark (legacy vocabulary) is an undecided review:
   // it must never suppress a re-run or a posting — a re-triggered PR with only
@@ -193,10 +199,7 @@ export function hasNewEvidence(mark: ReviewedHeadRow | undefined, headSha: strin
   // never disagree about what the mark says.
   if (standingReview(mark).kind === "undecided") return true;
   if (mark.head_sha !== headSha) return true;
-  // `>=`, not `>`: a reply stamped in the same millisecond as the review is
-  // ambiguous, and the safe reading of an ambiguous reply is "new evidence".
-  // Re-stamping the mark clears the reply, so this cannot loop.
-  if (mark.last_author_reply_at && mark.last_author_reply_at >= mark.reviewed_at) return true;
+  if (authorRepliedSinceReview(mark)) return true;
   return false;
 }
 
@@ -333,10 +336,11 @@ function makeAppPostingGuard(deps: GuardDeps): MutationGuard {
     pr: number,
     reason: BlockReason,
     extra: Record<string, unknown> = {},
-  ) => {
+    blockedBy?: GitHubFailure,
+  ): GuardDecision => {
     log(`guard: refused ${intent.kind} on #${pr} — ${reason}`);
     deps.store.logEvent("posting_guard_blocked", pr, { kind: intent.kind, reason, ...extra });
-    return { block: reason };
+    return { block: reason, ...(blockedBy ? { blockedBy } : {}) };
   };
 
   return {
@@ -354,8 +358,15 @@ function makeAppPostingGuard(deps: GuardDeps): MutationGuard {
         } catch (err) {
           // Fail closed: an unverifiable PR state is exactly when a post-merge
           // review could land. The session retries; reconcile re-derives the
-          // truth.
-          return refuse(intent, pr, "pr-unreadable", { error: String(err) });
+          // truth. The failed read rides the refusal (`blockedBy`), so a
+          // rate limit behind it is retried on GitHub's terms.
+          return refuse(
+            intent,
+            pr,
+            "pr-unreadable",
+            { error: String(err) },
+            classifyGitHubFailure(err),
+          );
         }
         if (ref.merged) return refuse(intent, pr, "pr-merged");
         if (ref.state === "closed") return refuse(intent, pr, "pr-closed");

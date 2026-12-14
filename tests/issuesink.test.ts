@@ -104,7 +104,9 @@ describe("wayfinder sink", () => {
       effort: "e",
       parent: "FT-0001",
     });
-    await expect(dead.file([entry()], NOW_ISO)).resolves.toEqual({ filed: [] });
+    const deadReport = await dead.file([entry()], NOW_ISO);
+    expect(deadReport.filed).toEqual([]);
+    expect(deadReport.refused).toMatch(/^tracker unavailable/);
   });
 });
 
@@ -236,16 +238,36 @@ describe("github sink", () => {
     expect(await githubSink(ssh, recordingStore()).file([stamped], NOW_ISO)).toEqual({ filed: [] });
     expect(calls).toHaveLength(0);
 
+    // A dead transport (ssh 255) may have published the file before it died,
+    // so the receipt is still read until the deadline; none is an unknown
+    // outcome, never a refusal — and the cause is named either way.
     const deadSsh: SshRunner = async () => ({
       ok: false,
       stdout: "",
       stderr: "no route",
       code: 255,
     });
-    const report = await githubSink(deadSsh, recordingStore()).file([entry()], NOW_ISO);
+    let clock = NOW.getTime();
+    const ticking = new GithubIssueSink(
+      tuiCfg,
+      deadSsh,
+      recordingStore(),
+      () => new Date((clock += 5_000)),
+      async () => {},
+    );
+    const report = await ticking.file([entry()], NOW_ISO);
     expect(report.filed).toEqual([]);
-    expect(report.refused).toContain("command write failed");
+    expect(report.refused).toContain("outcome unknown");
     expect(report.refused).toContain("no route"); // the cause, not a guess at one
+    // the write script's own refusal is definite, and said at once
+    const refusing: SshRunner = async () => ({
+      ok: false,
+      stdout: "",
+      stderr: "no commands dir",
+      code: 1,
+    });
+    const refused = await githubSink(refusing, recordingStore()).file([entry()], NOW_ISO);
+    expect(refused.refused).toContain("command write failed (no commands dir)");
   });
 
   it("title/body derivation strips the header run and keeps the entry verbatim in the body", () => {

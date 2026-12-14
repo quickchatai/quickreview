@@ -40,36 +40,24 @@
 // Neutral by design (node builtins, the state store, the ipc capability module and
 // src/workerlease.ts): the daemon imports it without reaching src/engine/. The
 // pane's side (src/debugroundpi.ts) is the part that touches the login and pi.
-import { randomBytes } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
-import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
-import {
-  type CapabilityStore,
-  type LaunchFiles,
-  ensurePrivateDir,
-  toolUidSplit,
-  ipcEnv,
-} from "./ipc/capability.js";
+import { sanitizedSpecEnv } from "./specenv.js";
+import { type CapabilityStore, type LaunchFiles, toolUidSplit, ipcEnv } from "./ipc/capability.js";
 import type { CommandLookup } from "./ipc/protocol.js";
 import { lensDirOf, roundPassesDir, type WorkerSpec } from "./ipc/workerspec.js";
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";
 import { findReviewerStub } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
-import { verifiedPayload } from "./session-command-payload.js";
+import type { SpawnVerdict } from "./workerbreaker.js";
+import { specIsForCommand, verifiedPayload } from "./session-command-payload.js";
 import type { HostLeaseRow, SessionCommandRow, StateStore } from "./state.js";
-import { killHostPane } from "./takeover.js";
+import { killHostPane, leaseLastActivity, writePrivateSpec } from "./takeover.js";
 import type { Tmux } from "./tmux.js";
 import {
   WorkerLeases,
+  panePendingLease,
+  recordPaneProcess,
   judgeLease,
   leaseStillRuns,
   realProc,
@@ -170,9 +158,7 @@ export type DebugRefusal =
   | "failed";
 
 /** What the breaker's gate answers (src/workerbreaker.ts `gate`). */
-export type DebugGate = (
-  pr: number,
-) => { ok: true } | { ok: false; why: "draining" | "parked"; reason: string };
+export type DebugGate = (pr: number) => SpawnVerdict;
 
 /** What the manager asks the WorkerSupervisor, the single writer of session_commands
  * rows, to do with the round command it hosts (`claimHosted`, `markHostedStarted` and
@@ -424,6 +410,18 @@ export class DebugRoundManager {
     const waiting = store.activeSessionCommand(`pr-${pr}`);
     let delivered: DebugDelivery | undefined;
     if (waiting && this.claims(waiting)) delivered = await this.deliver(waiting);
+    // A launch that failed ended the lease it was given (and freed it once its pi was
+    // confirmed gone): nothing is armed any more, and the operator is told so. A
+    // delivery held back before any launch (a gate, a retry delay) leaves it armed.
+    const standing = store.hostLease(pr);
+    if (delivered && !delivered.ok && (standing?.token !== token || standing.state !== "held"))
+      return refuse(
+        `${delivered.reason}: no debug round is armed` +
+          (standing?.token === token
+            ? " (the lease stays, and no worker starts, until its pi is confirmed gone)"
+            : ""),
+        "failed",
+      );
     const session = debugSession(pr);
     return {
       ok: true,
@@ -459,6 +457,11 @@ export class DebugRoundManager {
     // park, holds the order until it lifts, as it holds any worker.
     const verdict = this.deps.gate(pr);
     if (!verdict.ok) return fail(verdict.reason);
+    // A command requeued after a transient provider failure waits out its retry delay
+    // whichever host takes it: a worker's launch skips it until then
+    // (WorkerSupervisor.launchPending), and so does the pane. The sweep delivers it after.
+    if (command.not_before !== null && command.not_before > this.iso())
+      return fail(`the round waits out its provider retry delay until ${command.not_before}`);
     const payload = verifiedPayload(command, "the round's saved order");
     if (!payload.ok) return fail(payload.why);
 
@@ -479,7 +482,8 @@ export class DebugRoundManager {
       claimed = this.deps.commands.claimHosted(command.id, lease.token, deadline);
       if (!claimed) throw new Error(`command ${command.id} was claimed by another`);
       this.leases.create(this.processLease(lease.token, claimed, session));
-      this.deps.capabilities.mint(claimed.id);
+      // The pane runs pi itself: no worker ever says hello for this command.
+      this.deps.capabilities.mint(claimed.id, { worker: false });
       const launch = this.deps.launchFiles.create(claimed.id);
       const planned = this.planFor(claimed, spec);
       // The status file is shared by every debug round of the PR: a receipt left by
@@ -498,12 +502,7 @@ export class DebugRoundManager {
       );
       const pid = await tmux.panePid(session);
       if (pid === undefined) throw new Error("the debug pi did not start (no tmux pane)");
-      const identity = this.proc.identity(pid);
-      this.leases.update(session, lease.token, {
-        pid,
-        pgid: identity?.pgid ?? pid,
-        start_time: identity?.start ?? null,
-      });
+      recordPaneProcess(this.leases, this.proc, session, lease.token, pid);
       this.running.set(pr, {
         commandId: claimed.id,
         roundNo: claimed.round_no,
@@ -519,14 +518,18 @@ export class DebugRoundManager {
       const why = e instanceof Error ? e.message : String(e);
       this.deps.capabilities.revoke(command.id);
       const held = store.hostLease(pr);
+      let gone = true;
       if (held && held.token === lease.token) {
         // The pi, if it began, is stopped and confirmed gone before the row is handed
         // back, so a half-started round never leaves a writer behind.
         store.endHostLease(pr, lease.token, this.iso(), `the round could not start: ${why}`);
-        const gone = await this.finish(store.hostLease(pr) ?? held, "could not start", "requeue");
+        gone = await this.finish(store.hostLease(pr) ?? held, "could not start", "requeue");
         if (!gone) this.log(`debug: #${pr} pi still alive after a failed start; the lease stands`);
       }
-      if (claimed)
+      // Only a pane confirmed gone hands the round back (and spends a requeue on it):
+      // a lease left `ending` keeps the row its own, and the sweep that confirms the
+      // pi gone settles it then.
+      if (claimed && gone)
         this.deps.commands.settleHosted(claimed.id, lease.token, {
           served: false,
           reason: `the debug pi could not start: ${why}`,
@@ -549,38 +552,23 @@ export class DebugRoundManager {
    * another command, no GitHub token, no IPC name (those are the manager's). */
   private checkedSpec(row: SessionCommandRow): WorkerSpec {
     const built = this.deps.buildSpec(row);
-    if (
-      built.command_id !== row.id ||
-      built.pr !== row.pr ||
-      built.session !== row.session ||
-      built.payload_path !== row.payload_path ||
-      built.payload_sha256 !== row.payload_sha256
-    )
-      throw new Error("the spec is not for this command");
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(built.env)) {
-      if (name.startsWith("QCR_IPC_"))
-        throw new Error(`the spec's env names ${name}: the IPC names are the manager's`);
-      if (!(GITHUB_TOKEN_ENVS as readonly string[]).includes(name)) env[name] = value;
-    }
+    if (!specIsForCommand(built, row)) throw new Error("the spec is not for this command");
+    const env = sanitizedSpecEnv(built.env, "manager", (m) => {
+      throw new Error(m);
+    });
     return { ...built, env };
   }
 
   private processLease(token: string, row: SessionCommandRow, session: string): WorkerLease {
-    return {
-      v: 1,
-      owner_token: token,
-      command_id: row.id,
+    return panePendingLease(this.proc, {
+      token,
+      commandId: row.id,
       session,
       pr: row.pr,
       generation: row.attempt,
-      pid: null,
-      pgid: null,
-      start_time: null,
-      boot_id: this.proc.bootId(),
       command: `debugroundpi --pr ${row.pr}`,
-      created_at: this.iso(),
-    };
+      createdAt: this.iso(),
+    });
   }
 
   private planFor(
@@ -631,13 +619,7 @@ export class DebugRoundManager {
   }
 
   private writeSpec(session: string, spec: DebugRoundSpec): string {
-    const dir = join(this.deps.runDir, "debug");
-    // The pane's pi runs as the tool uid and reaches its agent dir through here.
-    ensurePrivateDir(dir, { searchable: toolUidSplit() });
-    const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
-    return file;
+    return writePrivateSpec(join(this.deps.runDir, "debug"), session, spec);
   }
 
   // ---- release ---------------------------------------------------------------
@@ -709,12 +691,21 @@ export class DebugRoundManager {
     this.undelivered.delete(row.pr);
     store.releaseHostLease(row.pr, row.token);
     this.log(`debug: #${row.pr} released (${why})`);
-    try {
-      await this.deps.afterRelease?.(row.pr);
-    } catch (e) {
-      this.log(`debug: afterRelease for #${row.pr} failed: ${String(e)}`);
-    }
+    this.released(row.pr);
     return true;
+  }
+
+  /** Tell `afterRelease`, and never wait for it: the daemon's hook runs the dispatch
+   * pump, one per store, and a failed launch is released from inside a pump's own
+   * delivery, which that pump would then wait on for ever. */
+  private released(pr: number): void {
+    const failed = (e: unknown): void =>
+      this.log(`debug: afterRelease for #${pr} failed: ${String(e)}`);
+    try {
+      void Promise.resolve(this.deps.afterRelease?.(pr)).catch(failed);
+    } catch (e) {
+      failed(e);
+    }
   }
 
   /** The round's verdict is committed: seen by a sweep (latched), or still there to see. */
@@ -787,7 +778,9 @@ export class DebugRoundManager {
               this.undelivered.set(row.pr, delivery.reason);
               this.log(`debug: #${row.pr} waiting order not delivered: ${delivery.reason}`);
             }
-            continue;
+            // A delivered order is the round's now; an undelivered one does not keep
+            // the lease for ever: it falls through to the idle expiry below.
+            if (delivery.ok) continue;
           }
           // A launch in flight has claimed its command but not yet registered its pi.
           if (this.delivering.has(row.pr)) continue;
@@ -808,11 +801,23 @@ export class DebugRoundManager {
         }
       }
       if (why === null) continue;
-      store.endHostLease(row.pr, row.token, this.iso(), why);
-      if (await this.finish(store.hostLease(row.pr) ?? row, why)) report.released.push(row.pr);
+      // The decision is this row's, made on a list read before the awaits above: a
+      // lease ended, freed and granted anew meanwhile is another one, and is left alone.
+      const ended = this.endObserved(row, why);
+      if (ended === undefined) continue;
+      if (await this.finish(ended, why)) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }
     return report;
+  }
+
+  /** End the lease `row` names, by its token: the row as it now stands, or undefined
+   * when that lease is no longer the PR's. */
+  private endObserved(row: HostLeaseRow, why: string): HostLeaseRow | undefined {
+    const { store } = this.deps;
+    if (!store.endHostLease(row.pr, row.token, this.iso(), why)) return undefined;
+    const ended = store.hostLease(row.pr);
+    return ended?.token === row.token ? ended : undefined;
   }
 
   /** The round is started (the order reached the session) once the extension wrote
@@ -843,23 +848,15 @@ export class DebugRoundManager {
   }
 
   private async lastActivity(row: HostLeaseRow, run: Running | undefined): Promise<number> {
-    let last = Date.parse(row.touched_at);
-    const seen = [await this.deps.tmux.lastActivityMs(debugSession(row.pr)).catch(() => undefined)];
-    const file =
-      run?.sessionFile ?? (run ? this.deps.newestSessionFile(run.sessionDir) : undefined);
-    if (file) {
-      try {
-        seen.push(statSync(file).mtimeMs);
-      } catch {
-        /* the file is not there to read */
-      }
-    }
-    for (const t of seen) if (t !== undefined && t > last) last = t;
-    // At most now: a clock skewed ahead must not keep a lease for ever.
-    last = Math.min(last, this.now());
-    if (last > Date.parse(row.touched_at))
-      this.deps.store.touchHostLease(row.pr, row.token, this.iso(last));
-    return last;
+    return leaseLastActivity({
+      store: this.deps.store,
+      tmux: this.deps.tmux,
+      row,
+      session: debugSession(row.pr),
+      files: [run?.sessionFile ?? (run ? this.deps.newestSessionFile(run.sessionDir) : undefined)],
+      now: this.now(),
+      iso: (ms) => this.iso(ms),
+    });
   }
 
   /** The daemon's boot: no debug round of a previous daemon is wanted (its capability
@@ -871,8 +868,8 @@ export class DebugRoundManager {
     const report: DebugSweepReport = { released: [], stuck: [], delivered: [] };
     for (const row of this.deps.store.hostLeases()) {
       if (row.kind !== "debug") continue;
-      this.deps.store.endHostLease(row.pr, row.token, this.iso(), "the daemon restarted");
-      const current = this.deps.store.hostLease(row.pr) ?? row;
+      const current = this.endObserved(row, "the daemon restarted");
+      if (current === undefined) continue;
       if (await this.finish(current, "the daemon restarted", "requeue"))
         report.released.push(row.pr);
       else report.stuck.push(row.pr);

@@ -4,7 +4,7 @@
 // Each surface names its own next step (`ScanVerbs`); none carries a rule of
 // its own.
 import { usd, findingLocation } from "./presentation.js";
-import { NO_PRICE_NO_STOP, scanRanUnpriced } from "../pricing.js";
+import { hardStopWords, NO_PRICE_NO_STOP, scanRanUnpriced } from "../pricing.js";
 import { FINDING_STATES } from "./findings.js";
 import type {
   FindingsFilter,
@@ -102,7 +102,7 @@ export const CLI_VERBS: ScanVerbs = {
   matches: "qcr scan matches",
   match: (key) => `qcr scan match --key ${key} OLD=NEW… — the pairs`,
   stage2Start: (key) =>
-    `qcr scan stage2 start --key ${key} — only after the operator agreed to the cost; the TUI's start click starts the same proposal. ` +
+    `qcr scan stage2 start --key ${key} — only after the operator agreed to the cost. ` +
     "To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — only runnable rows, and the run stops hard at their total.",
   status: "qcr scan status",
   stop: "qcr scan stop",
@@ -144,10 +144,19 @@ const tierName = (tier: string): string => foldTier(tier) ?? tier;
 const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
   p.rate !== null && p.rate.cases > 0 && p.rate.usd_per_kline === 0 && (p.estimate_usd ?? 0) === 0;
 
-/** The stop a started run is held to, as its start line says it: the dollar
- * cap, or that there is none because the plan was priced at pi's zero. */
-const stopWords = (capUsd: number): string =>
-  capUsd > 0 ? `hard stop ${usd(capUsd)}` : NO_PRICE_NO_STOP;
+/** The estimate of the rows that will run: the one inclusion policy (only
+ * `status === "run"` rows count) shared by the proposal text and its details. */
+const sumUsd = (rows: readonly { estimate_usd: number }[]): number =>
+  rows.reduce((n, r) => n + r.estimate_usd, 0);
+const runnableUsd = (rows: readonly { status: string; estimate_usd: number }[]): number =>
+  sumUsd(rows.filter((r) => r.status === "run"));
+
+/** Stage-2 rows to run as an estimate: `~$X`, or — rows priced at zero, on
+ * readings pi stamped at 0 — "no price", which is not "~$0.00". */
+const runEstimate = (rows: readonly { estimate_usd: number }[]): string => {
+  const sum = sumUsd(rows);
+  return rows.length > 0 && !(sum > 0) ? "no price" : `~${usd(sum)}`;
+};
 
 /** One case's cost in a status row: a finished case pi stamped at exactly 0
  * has no price, which is not "$0.00". */
@@ -202,11 +211,15 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
         "A deep stage 2 proposal then adds the floor — the [scan] deep_lenses over every file this stage reads.",
     );
   }
+  // A case's share of an estimate pi priced at zero has no price either:
+  // "no price", never "~$0.00".
+  const caseEstimate = (est: number | null): string =>
+    est === null ? "" : noPrice ? ", no price" : `, ~${usd(est)}`;
   const rows = p.cases
     .slice(0, 40)
     .map(
       (c) =>
-        `  - ${c.id}: ${c.files.length} files, ${c.lines} lines${c.estimate_usd !== null ? `, ~${usd(c.estimate_usd)}` : ""}`,
+        `  - ${c.id}: ${c.files.length} files, ${c.lines} lines${caseEstimate(c.estimate_usd)}`,
     );
   if (p.cases.length > 40) rows.push(`  … and ${p.cases.length - 40} more`);
   out.push(rows.join("\n"));
@@ -579,7 +592,7 @@ function renderFloor(p: StoredStage2Proposal): string[] {
     out.push(
       `  ${lens} (floor ${ids}) at ${tierName(rows[0]!.tier)}: ${rows.length} row(s) over ${[...new Set(rows.flatMap((r) => r.units))].length} unit(s), ` +
         `${rows.reduce((n, r) => n + r.files.length, 0)} file(s), ${rows.reduce((n, r) => n + r.lines, 0)} lines — ` +
-        `${run.length} to run, ~${usd(run.reduce((n, r) => n + r.estimate_usd, 0))} (${priceLabel(rows[0]!.price)})` +
+        `${run.length} to run, ${runEstimate(run)} (${priceLabel(rows[0]!.price)})` +
         (covered.length ? `; ${covered.length} covered (free)` : "") +
         (over.length
           ? `; OVER BUDGET, left out: ${over.map((r) => r.id).join(", ")} (${usd(over.reduce((n, r) => n + r.estimate_usd, 0))})`
@@ -622,7 +635,12 @@ export function renderProposal(
   const run = p.rows.filter((r) => r.status === "run");
   const deep = p.depth === "deep";
   out.push(
-    `STAGE 2 proposal ${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${run.length} row(s) to run, estimate ${usd(p.cap_usd)} (the run stops hard there)` +
+    `STAGE 2 proposal ${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${run.length} row(s) to run, ` +
+      // Rows to run priced at zero were measured on readings pi stamped at 0:
+      // no estimate, and no dollar stop (pricing.ts `hardStopWords`).
+      (run.length > 0 && !(p.cap_usd > 0)
+        ? `no estimate: ${NO_PRICE_NO_STOP}`
+        : `estimate ${usd(p.cap_usd)} (the run stops hard there)`) +
       (p.budget_usd !== null ? `, fitted to a ${usd(p.budget_usd)} budget` : "") +
       `; validator ${p.validator ? "on" : "off"}.`,
   );
@@ -630,10 +648,8 @@ export function renderProposal(
   if (deep) {
     const own = run.filter((r) => !r.floor);
     const floor = run.filter((r) => r.floor);
-    const sum = (rs: readonly { estimate_usd: number }[]): number =>
-      rs.reduce((n, r) => n + r.estimate_usd, 0);
     out.push(
-      `DEEP: your rows ${own.length} to run, ~${usd(sum(own))}; the floor ${floor.length} to run, ~${usd(sum(floor))}. ` +
+      `DEEP: your rows ${own.length} to run, ${runEstimate(own)}; the floor ${floor.length} to run, ${runEstimate(floor)}. ` +
         "Every lens is told to dig past its row's files; a standard reading covers nothing here, and the floor runs after your rows (the budget fits them first).",
     );
   }
@@ -650,7 +666,7 @@ export function renderProposal(
       return [
         `  ${r.id}: ${rowLensKey(r.lens, r.strategy)} at ${tierName(r.tier)} over ${r.units.join(" + ")}${r.units.length > 1 ? " (cross-module)" : ""} — ${r.files.length} file(s)` +
           (r.tests.length ? ` + ${r.tests.length} paired test(s)` : "") +
-          `, ${r.lines} lines, ~${usd(r.estimate_usd)} (${price})${mark}`,
+          `, ${r.lines} lines, ${r.status === "run" ? runEstimate([r]) : `~${usd(r.estimate_usd)}`} (${price})${mark}`,
         `      ${r.reason}`,
         `      files: ${r.files.map((f) => f.path).join(", ")}`,
         ...(r.tests.length ? [`      tests: ${r.tests.map((f) => f.path).join(", ")}`] : []),
@@ -830,24 +846,26 @@ export function proposalDetails(p: StoredStage2Proposal): {
     rows: p.rows.length,
     depth: p.depth ?? "standard",
     floor_rows: floor.length,
-    floor_usd: floor.filter((x) => x.status === "run").reduce((n, x) => n + x.estimate_usd, 0),
+    floor_usd: runnableUsd(floor),
   };
 }
 
 /** The line a stage-2 start answers: how many rows run (of how many, when
- * narrowed), and the hard stop. */
+ * narrowed), and the hard stop. A row cut into line ranges runs as several
+ * cases (`<row>#<i>`, stage2.ts `stage2Cases`) and counts once. */
 export function stage2StartedLine(
   run: ScanRun,
   runnable: number | null,
   narrowed: boolean,
   verbs: ScanVerbs = TOOL_VERBS,
 ): string {
+  const rows = [...new Set(run.cases.map((c) => c.id.replace(/#\d+$/, "")))];
   const count =
     narrowed && runnable !== null
-      ? `${run.cases.length} row(s) of ${runnable} (${run.cases.map((c) => c.id).join(", ")})`
-      : `${run.cases.length} row(s)`;
+      ? `${rows.length} row(s) of ${runnable} (${rows.join(", ")})`
+      : `${rows.length} row(s)`;
   return (
-    `Stage 2 ${run.id} started at ${run.sha.slice(0, 12)}: ${count}, ${stopWords(run.cap_usd)}. ` +
+    `Stage 2 ${run.id} started at ${run.sha.slice(0, 12)}: ${count}, ${hardStopWords(run.cap_usd)}. ` +
     `It runs in the background — ${verbs.status} shows progress, ${verbs.stop} stops it.`
   );
 }
@@ -855,7 +873,7 @@ export function stage2StartedLine(
 /** The line a stage-1 start answers. */
 export function startedLine(run: ScanRun, verbs: ScanVerbs = TOOL_VERBS): string {
   return (
-    `Scan ${run.id} (${run.mode}) started${run.path ? ` over ${run.path}/` : ""} at ${run.sha.slice(0, 12)}: ${run.cases.length} case(s), ${stopWords(run.cap_usd)}. ` +
+    `Scan ${run.id} (${run.mode}) started${run.path ? ` over ${run.path}/` : ""} at ${run.sha.slice(0, 12)}: ${run.cases.length} case(s), ${hardStopWords(run.cap_usd)}. ` +
     `It runs in the background — ${verbs.status} shows progress, ${verbs.stop} stops it.`
   );
 }

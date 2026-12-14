@@ -107,6 +107,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/fences-provenance.test.ts",
   "tests/gh-read.test.ts", // the helper scripts read through the built shim and a real socket
   "tests/ghcred-handoff.test.ts",
+  "tests/githubtoken-push.test.ts", // the server's half of the token push, under `sh`
   "tests/golden-prompts.test.ts",
   "tests/guards.test.ts", // the guard cases drive the real gate over a loopback GitHub stub
   "tests/hf-card.test.ts",
@@ -133,6 +134,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/openviking-embedder.test.ts",
   "tests/openviking-reembed-lock.test.ts",
   "tests/openviking.test.ts",
+  "tests/pane-bash-env.test.ts", // each pane's entry and the real pi CLI in a pty, on a loopback endpoint
   "tests/pi-canary/canary-10-bot-request.test.ts", // a real pi child per PR session, against a loopback endpoint
   "tests/pi-canary/canary-10-oneshot-request.test.ts", // a real pi child per round, against a loopback endpoint
   "tests/pi-canary/canary-3-abort-cpu-load.test.ts", // bash children spawned by pi's own bash tool
@@ -199,6 +201,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/tui-socket-mode.test.ts",
   "tests/tui-sshtriage-probe.test.ts",
   "tests/tui-startup.test.ts",
+  "tests/tui-tmux-keys.test.ts", // the board's send-keys and capture argvs against a real tmux on a scratch socket
   "tests/tui-tmux-socket.test.ts",
   "tests/vm-postcutover-cleanup.test.ts", // the cleanup and the real updater's status against a fake docker
   "tests/worker-rehearsal-tooling.test.ts", // the rehearsal's node scripts (report, patch-toml) as children

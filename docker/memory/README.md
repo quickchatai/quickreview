@@ -55,6 +55,12 @@ daemon's store, never the daemon's own directory while a daemon may still
 write it; the image's user is uid 1001 like the daemon's). Never publish port
 1933 to a host.
 
-The re-embed journal, `provision.json` and `ov.conf` live in that state
-directory. The daemon no longer runs the re-embed driver under `remote`; the
-sidecar does.
+The re-embed journal and `ov.conf` live in that state directory. The boot
+provisioning report, `provision.json`, goes to `/opt/quickreview/report`
+(`QCR_OPENVIKING_PROVISION_REPORT` names another file): mount one directory
+there and read-only at the daemon's `/opt/qcr/state/openviking`, where the
+daemon reads it at boot, as `docker-compose.yml` and `deploy/qcr-update.sh`
+do. The daemon no longer runs the re-embed driver under `remote`; the sidecar
+does, and publishes the driver's block beside the report
+(`reembed-status.json`), which the daemon's heartbeat carries as
+`openviking.reembed`.

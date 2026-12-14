@@ -137,30 +137,39 @@ export class WorkerBreaker {
     // and a provider's discriminator (a 429 after a long preamble) can sit
     // past it once the worker's prefix is added.
     const effect = breakerEffect(whole, firstFailure);
-    const res = this.store.recordWorkerFailure(pr, {
-      commandId,
-      error: last,
-      at,
-      parkAfter: this.limits.parkAfter,
-      drain: effect.drain,
-      park: effect.park,
-    });
-    if (res.newlyParked) {
-      const detail = `PR #${pr} is parked after ${res.failures} consecutive worker failures; last: ${last}`;
-      this.log(`worker_crash_loop — ${detail}`);
-      this.store.logAnomaly(
-        "worker_crash_loop",
-        pr,
-        null,
-        detail,
-        [
-          `ANOMALY (worker_crash_loop) — PR #${pr}`,
-          `${res.failures} consecutive worker failures; no further worker is started for it.`,
-          `Last error: ${last}`,
-          `The operator unparks it with rerun-round or restart-session.`,
-        ].join("\n"),
-      );
-    }
+    // The durable park and its edge-gated anomaly land in one transaction: the
+    // `newlyParked` edge fires once, so a throw between the two must roll the
+    // park back (the next failure parks again and alerts) rather than strand it
+    // with no notification.
+    const res = this.store.db
+      .transaction(() => {
+        const r = this.store.recordWorkerFailure(pr, {
+          commandId,
+          error: last,
+          at,
+          parkAfter: this.limits.parkAfter,
+          drain: effect.drain,
+          park: effect.park,
+        });
+        if (r.newlyParked) {
+          const detail = `PR #${pr} is parked after ${r.failures} consecutive worker failures; last: ${last}`;
+          this.log(`worker_crash_loop — ${detail}`);
+          this.store.logAnomaly(
+            "worker_crash_loop",
+            pr,
+            null,
+            detail,
+            [
+              `ANOMALY (worker_crash_loop) — PR #${pr}`,
+              `${r.failures} consecutive worker failures; no further worker is started for it.`,
+              `Last error: ${last}`,
+              `The operator unparks it with rerun-round or restart-session.`,
+            ].join("\n"),
+          );
+        }
+        return r;
+      })
+      .immediate();
     const drained = this.maybeDrain(at);
     return { ...res, drained };
   }
@@ -176,30 +185,36 @@ export class WorkerBreaker {
       this.limits.healMaxMs,
     );
     const lapses = new Date(this.now() + waitMs).toISOString();
-    const res = this.store.engageDrain(
-      { issuer: "operator", expires_at: lapses },
-      WORKER_FAILURES_DRAIN_REASON,
-    );
-    if (res.outcome === "unchanged") return false;
-    this.store.recordWorkerBreakerTrip();
-    const detail = `workers failed for ${prs.length} PRs (${prs.map((n) => `#${n}`).join(", ")}) within ${Math.round(this.limits.windowMs / 60_000)} min with no success; the bot is draining (${WORKER_FAILURES_DRAIN_REASON}) and retries at ${lapses} (in ${Math.round(waitMs / 60_000)} min); drain off lifts it now`;
-    this.log(`worker_failures drain — ${detail}`);
-    this.store.logEvent("drain_on", null, {
-      by: "system",
-      reason: WORKER_FAILURES_DRAIN_REASON,
-      outcome: res.outcome,
-      prs,
-      at,
-      expires_at: lapses,
-    });
-    this.store.logAnomaly(
-      "worker_crash_loop",
-      null,
-      null,
-      detail,
-      `ANOMALY (worker_crash_loop)\n${detail}`,
-    );
-    return true;
+    // The drain, its trip count and its anomaly commit together, for the same
+    // reason as the park above: the edge is not re-fired once it is durable.
+    return this.store.db
+      .transaction(() => {
+        const res = this.store.engageDrain(
+          { issuer: "operator", expires_at: lapses },
+          WORKER_FAILURES_DRAIN_REASON,
+        );
+        if (res.outcome === "unchanged") return false;
+        this.store.recordWorkerBreakerTrip();
+        const detail = `workers failed for ${prs.length} PRs (${prs.map((n) => `#${n}`).join(", ")}) within ${Math.round(this.limits.windowMs / 60_000)} min with no success; the bot is draining (${WORKER_FAILURES_DRAIN_REASON}) and retries at ${lapses} (in ${Math.round(waitMs / 60_000)} min); drain off lifts it now`;
+        this.log(`worker_failures drain — ${detail}`);
+        this.store.logEvent("drain_on", null, {
+          by: "system",
+          reason: WORKER_FAILURES_DRAIN_REASON,
+          outcome: res.outcome,
+          prs,
+          at,
+          expires_at: lapses,
+        });
+        this.store.logAnomaly(
+          "worker_crash_loop",
+          null,
+          null,
+          detail,
+          `ANOMALY (worker_crash_loop)\n${detail}`,
+        );
+        return true;
+      })
+      .immediate();
   }
 
   private iso(): string {

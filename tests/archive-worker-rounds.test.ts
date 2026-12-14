@@ -33,6 +33,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createBashGuard } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
 import { extractPr } from "../src/archive/extract.js";
 import { overLiveCap, sweepLiveTrees } from "../src/archive/liveretention.js";
+import { parseManifestText, summarizeManifest } from "../src/archive/manifest.js";
 import { archiveRow } from "../src/archive/rows.js";
 import { archiveStatusLine, archiveAttention, readArchiveStatus } from "../src/archive/status.js";
 import { loadBuiltAgents } from "@quickchatai/pi-quickreview/src/engine/lens/registry.js";
@@ -476,6 +477,65 @@ describe("retention", () => {
         over_cap: false,
       });
       for (const rel of w.files.keys()) expect(existsSync(join(w.f.root, rel)), rel).toBe(false);
+    },
+  );
+
+  it(
+    "a round's two trees are one round: a recent lens write keeps its old LiveEvent logs",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const w = await workerPr();
+      await leftover(w);
+      // The lens half of round 1 was written to a day ago; its live half is old.
+      const late = put(w.f.root, `state/lens/${w.round}/late.jsonl`, "{}\n", now.getTime() - DAY);
+      const r = await sweepLiveTrees({ root: w.f.root, now, retentionMs: retention, remove: true });
+      expect(r.removed_files).toBe(0);
+      for (const rel of w.files.keys()) expect(existsSync(join(w.f.root, rel)), rel).toBe(true);
+      expect(existsSync(late)).toBe(true);
+    },
+  );
+
+  it(
+    "a removal the archive pass never stamped is stamped by the sweep, so qcr why counts it",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const w = await workerPr();
+      await leftover(w);
+      // An archive pass interrupted between its unlinks and its stamp.
+      const mpath = join(w.f.root, "archive", `pr-${w.f.pr}`, "manifest.json");
+      const removedCount = (): number =>
+        summarizeManifest(parseManifestText(readFileSync(mpath, "utf8"), mpath), () => false)
+          .sources_removed;
+      const all = removedCount();
+      const m = manifestOf(w.f);
+      for (const e of m.entries)
+        if (w.files.has(String(e["source"]))) delete e["source_removed_at"];
+      writeFileSync(mpath, `${JSON.stringify(m, null, 1)}\n`);
+      expect(removedCount()).toBe(all - w.files.size);
+      const r = await sweepLiveTrees({ root: w.f.root, now, retentionMs: retention, remove: true });
+      expect(r).toMatchObject({ removed_files: w.files.size, stamp_errors: {} });
+      const entries = manifestOf(w.f).entries;
+      for (const rel of w.files.keys())
+        expect(entries.find((e) => e["source"] === rel)?.["source_removed_at"], rel).toBe(r.at);
+      expect(removedCount()).toBe(all);
+    },
+  );
+
+  it(
+    "only a dir the pass removed a file from is pruned; an empty dir elsewhere is kept",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const w = await workerPr();
+      await leftover(w);
+      // A review run's key in the lens tree: an old log (kept, no PR's) and an
+      // empty round dir a writer has just made.
+      const old = T0 - 90 * DAY;
+      put(w.f.root, "state/lens/zz-run/r1/main.jsonl", "a review run's log\n", old);
+      const fresh = join(w.f.root, "state", "lens", "zz-run", "r2");
+      mkdirSync(fresh, { recursive: true });
+      const r = await sweepLiveTrees({ root: w.f.root, now, retentionMs: retention, remove: true });
+      expect(r).toMatchObject({ removed_files: w.files.size, unarchived_files: 1 });
+      expect(existsSync(fresh)).toBe(true);
     },
   );
 });

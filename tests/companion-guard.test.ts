@@ -2,13 +2,15 @@
 // vetoes. The interesting property is the NEGATIVE space: rule 6's frozen set
 // is exactly the seed manifest, and the tight bash patterns must not veto the
 // companion's ordinary work (commits, branch switches, stash list).
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import activate from "../extensions/cli/companion-guard.js";
 import {
   bashBlockReason,
+  createCompanionGuard,
   frozenPaths,
   readSeedManifest,
   writeBlockReason,
@@ -189,6 +191,49 @@ describe("frozenPaths + writeBlockReason", () => {
     expect(writeBlockReason("src/tui/app.ts", root, frozen)).toBeUndefined();
     // Outside the repo: mounts enforce their own modes; the guard stays out.
     expect(writeBlockReason("/tracker/efforts/x/tickets/FT-0001.md", root, frozen)).toBeUndefined();
+  });
+
+  // pi's write and edit tools open `@agents/x.md`, `file://…/agents/x.md` and
+  // `~/…/agents/x.md` as the file itself.
+  // MUTATION: judge `path` as spelled in writeBlockReason (drop toolTarget) —
+  // the `@`, file:// and `~` spellings of a frozen seed pass, and this fails.
+  it("judges the file pi's tools open, not the path's spelling", () => {
+    const frozen = frozenPaths(readSeedManifest(root));
+    const seed = join(root, "agents/pass-baseline.md");
+    expect(writeBlockReason("@agents/pass-baseline.md", root, frozen)).toMatch(/rule 6/);
+    expect(writeBlockReason(`@${seed}`, root, frozen)).toMatch(/rule 6/);
+    expect(writeBlockReason(pathToFileURL(seed).href, root, frozen)).toMatch(/rule 6/);
+    expect(
+      writeBlockReason("~/agents/pass-baseline.md", join(root, "nowhere"), frozen, {
+        home: root,
+        cwd: join(root, "nowhere"),
+      }),
+    ).toBeUndefined(); // outside that root
+    expect(writeBlockReason("~/agents/pass-baseline.md", root, frozen, { home: root })).toMatch(
+      /rule 6/,
+    );
+    expect(
+      writeBlockReason("pass-baseline.md", root, frozen, { cwd: join(root, "agents") }),
+    ).toMatch(/rule 6/);
+    expect(writeBlockReason("@src/tui/app.ts", root, frozen)).toBeUndefined();
+  });
+
+  it("the factory vetoes those spellings, relative to the session's cwd", () => {
+    let handler:
+      | ((e: unknown, ctx?: { cwd: string }) => { block?: boolean; reason?: string } | undefined)
+      | undefined;
+    const pi = {
+      on: (_name: string, h: typeof handler) => {
+        handler = h;
+      },
+    };
+    void createCompanionGuard({ root, home: root })(pi as never);
+    const write = (path: string, cwd?: string) =>
+      handler!({ toolName: "write", input: { path } }, cwd !== undefined ? { cwd } : undefined);
+    expect(write("@agents/pass-baseline.md")?.reason).toMatch(/rule 6/);
+    expect(write("~/agents/pass-baseline.md")?.reason).toMatch(/rule 6/);
+    expect(write("pass-baseline.md", join(root, "agents"))?.reason).toMatch(/rule 6/);
+    expect(write("src/tui/app.ts")).toBeUndefined();
   });
 
   it("degrades to fixtures-only when the manifest is unreadable — never wedges pi", () => {
@@ -430,6 +475,65 @@ describe("git argument boundaries in the shared checkout", () => {
     'git restore "$FILE"',
     "bash -c 'git restore file && git diff --staged'",
   ])("vetoes %s", (cmd) => expect(bashBlockReason(cmd), cmd).toMatch(/rule (8|11)/));
+  // A lone operand is a branch switch or a restore of that path; git takes it
+  // as a path when no branch or commit has its name.
+  // MUTATION: require two operands again in checkoutRestoresPaths — a lone
+  // `git checkout <file>` discards the file's changes, and this fails.
+  describe("a lone checkout operand that is a path", () => {
+    const dir = mkdtempSync(join(tmpdir(), "companion-guard-checkout-"));
+    afterAll(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.ts"), "x\n");
+    const exists = (p: string): boolean => existsSync(join(dir, p));
+    it.each([
+      "git checkout src/a.ts",
+      "git checkout -q src/a.ts",
+      "git checkout src",
+      "git -C src checkout a.ts",
+      "git status && git checkout src/a.ts",
+      "bash -c 'git checkout src/a.ts'",
+    ])("vetoes %s when the path exists", (cmd) =>
+      expect(bashBlockReason(cmd, undefined, { exists }), cmd).toMatch(/rule 11/),
+    );
+    it.each([
+      "git checkout ./gone.ts",
+      "git checkout ../x/gone.ts",
+      "git checkout /abs/gone.ts",
+      "git checkout .env",
+      "git checkout src/.eslintrc",
+      "git checkout '*.ts'",
+      "git checkout ..",
+    ])("vetoes %s by its shape alone", (cmd) =>
+      expect(bashBlockReason(cmd), cmd).toMatch(/rule 11/),
+    );
+    it.each([
+      "git checkout main",
+      "git checkout feature/x",
+      "git checkout v1.2.0",
+      "git checkout HEAD~1",
+      "git checkout -",
+      "git checkout @{-1}",
+      "git checkout main..topic",
+      "git checkout -b src/a.ts",
+      "git checkout --track origin/src",
+    ])("allows the branch switch %s", (cmd) =>
+      expect(bashBlockReason(cmd, undefined, { exists }), cmd).toBeUndefined(),
+    );
+    it("the factory probes the session's cwd", () => {
+      let handler:
+        | ((e: unknown, ctx?: { cwd: string }) => { block?: boolean; reason?: string } | undefined)
+        | undefined;
+      void createCompanionGuard({ root: join(dir, "nowhere") })({
+        on: (_name: string, h: typeof handler) => {
+          handler = h;
+        },
+      } as never);
+      const bash = (command: string, cwd: string) =>
+        handler!({ toolName: "bash", input: { command } }, { cwd });
+      expect(bash("git checkout src/a.ts", dir)?.reason).toMatch(/rule 11/);
+      expect(bash("git checkout src/a.ts", join(dir, "nowhere"))).toBeUndefined();
+    });
+  });
   it.each([
     "git restore -S file",
     "git -C . restore -S file",

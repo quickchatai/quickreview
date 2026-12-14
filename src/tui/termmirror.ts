@@ -3,6 +3,7 @@
 // argv, capture text -> painted lines, scrollback bounds, and raw stdin ->
 // `tmux send-keys`. Pure functions and constants only — no transport, no
 // state. The mirrors differ in how they run the argv, not in what it says.
+import { exactPaneTarget, literalKeyGroups } from "../tmux.js";
 import { closeSgr } from "./paint.js";
 import type { CaptureRange } from "./remote.js";
 
@@ -24,10 +25,11 @@ export function tmuxCaptureArgs(
     window.push("-S", `-${range.startBack}`);
     if (range.endBack !== undefined && range.endBack > 0) window.push("-E", `-${range.endBack}`);
   }
+  const target = exactPaneTarget(session);
   const resize: string[] = size
-    ? ["resize-window", "-t", session, "-x", String(size.cols), "-y", String(size.rows), ";"]
+    ? ["resize-window", "-t", target, "-x", String(size.cols), "-y", String(size.rows), ";"]
     : [];
-  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", session];
+  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", target];
 }
 
 /**
@@ -125,7 +127,8 @@ export const PANE_ESCAPE = 0x11;
  * `["-l", "--", "<text>"]` group (so typing a word — or pasting a paragraph — is one
  * round trip), runs of specials coalesce into a single group of key names, and
  * a chunk that is purely one or the other (the overwhelmingly common case) is
- * exactly one invocation.
+ * exactly one invocation. A `;` that would END an argument — tmux's command
+ * separator — travels as an `["-H", …]` key-code group instead.
  *
  * Ctrl-q is dropped, never translated: the focus chord belongs to the board.
  */
@@ -138,7 +141,9 @@ export function keysToTmux(buf: Buffer): string[][] {
     if (literal.length === 0) return;
     // `--` ends tmux's options: a literal that begins with `-` (a pasted
     // markdown list item, a `--flag`) is text for pi, never flags for tmux.
-    groups.push(["-l", "--", literal]);
+    // A trailing `;` would be tmux's command separator: it travels as a key
+    // code instead (literalKeyGroups).
+    groups.push(...literalKeyGroups(literal));
     literal = "";
   };
   const flushNames = (): void => {
@@ -183,6 +188,15 @@ export function keysToTmux(buf: Buffer): string[][] {
     } else if (ch === "\x1b") {
       // Alt-<printable> arrives as ESC + the character; a lone ESC is Escape.
       const next = s[i + 1];
+      if (next === ";") {
+        // `M-;` ends in tmux's command separator, so Alt-; travels as the two
+        // bytes it arrived as — ESC, `;` — in a key-code group of its own.
+        flushLiteral();
+        flushNames();
+        groups.push(["-H", "1b", "3b"]);
+        i += 2;
+        continue;
+      }
       if (next !== undefined && next >= " " && next !== "\x7f") {
         pushName(`M-${next}`);
         i += 2;

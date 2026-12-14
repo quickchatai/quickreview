@@ -9,9 +9,12 @@
 // `validateSlackConfig`, then every profile loader the boot runs over the
 // profile the config names (its `extends` chain included), then the family
 // overlays the boot applies to the resolved whole (`applyProfileOverlays`),
-// which refuse what no single loader can see. Profiles resolve
-// from that home and the image's generic examples only, never the operator's
-// own XDG home, so the answer is the VM's.
+// which refuse what no single loader can see. Profiles resolve as the daemon
+// resolves them for that home and file — the home's profiles/, the profiles/
+// beside the file — and from the image's generic examples, and from nothing
+// this process's own environment names, so the answer is the VM's. With no
+// home named, the verb checks the file the daemon reads (`$QCR_CONFIG`, else
+// the install's config home's config.toml).
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseConfig, sandboxRoot, validateSlackConfig } from "./config.js";
@@ -41,43 +44,78 @@ export interface ConfigCheckError {
 export interface ConfigCheckResult {
   ok: boolean;
   config_home: string;
+  /** The config file that was checked: `config_home`'s config.toml, or the
+   * file `$QCR_CONFIG` names. */
+  config_file: string;
   errors: ConfigCheckError[];
+  /** `[openviking] enabled` of a config that loaded: the VM's updater awaits
+   * the memory sidecar's /ready only when it is on (off, the sidecar idles). */
+  memory_enabled?: boolean;
+  /** `[pi] session_dir` of a config that loaded: the sessions the updater
+   * snapshots and the preflight resumes. */
+  session_dir?: string;
 }
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export function checkConfigHome(opts: { home: string; root?: string }): ConfigCheckResult {
+/** Check a config home: its config.toml, or `file` when the config the
+ * daemon reads is named outright (`$QCR_CONFIG`). */
+export function checkConfigHome(opts: {
+  home: string;
+  file?: string;
+  root?: string;
+}): ConfigCheckResult {
   const home = resolve(opts.home);
+  const file = opts.file === undefined ? join(home, CONFIG_FILE_NAME) : resolve(opts.file);
   const root = opts.root ?? sandboxRoot();
   const errors: ConfigCheckError[] = [];
-  const result = (): ConfigCheckResult => ({ ok: errors.length === 0, config_home: home, errors });
+  let read: Pick<ConfigCheckResult, "memory_enabled" | "session_dir"> = {};
+  const result = (): ConfigCheckResult => ({
+    ok: errors.length === 0,
+    config_home: home,
+    config_file: file,
+    errors,
+    ...read,
+  });
 
-  const file = join(home, CONFIG_FILE_NAME);
   if (!existsSync(file)) {
-    errors.push({ where: file, message: `no ${CONFIG_FILE_NAME} in the config home` });
+    errors.push({
+      where: file,
+      message:
+        opts.file === undefined
+          ? `no ${CONFIG_FILE_NAME} in the config home`
+          : "no config file there",
+    });
     return result();
   }
   let cfg: ReturnType<typeof parseConfig>;
   try {
     cfg = parseConfig(readFileSync(file, "utf8"));
-    validateSlackConfig(cfg);
   } catch (err) {
     // The config did not load: its profile name is unknown, so no profile
     // loader can run. This is the one error there is.
     errors.push({ where: file, message: messageOf(err) });
     return result();
   }
+  read = { memory_enabled: cfg.openviking.enabled, session_dir: cfg.pi.session_dir };
+  // The Slack token files sit beside the config, not in it: a missing one is
+  // an error of its own, and the profile the parsed config names is still
+  // checked, so one run reports both.
+  try {
+    validateSlackConfig(cfg);
+  } catch (err) {
+    errors.push({ where: file, message: messageOf(err) });
+  }
   const profile = cfg.review.profile;
 
-  // Only this home's profiles/ and the image's generic examples are searched:
-  // an XDG home that does not exist keeps the operator's own out of the answer.
-  const lookup: ProfileLookup = homeProfileLookup({
-    ...process.env,
-    QCR_CONFIG: file,
-    XDG_CONFIG_HOME: join(home, ".no-xdg-home"),
-  });
+  // The daemon's search places for this home and file — the home's profiles/,
+  // then the profiles/ beside the file — over an environment of those two
+  // alone: no XDG home, `$QCR_CONFIG_HOME` or `$QCR_INSTALL` of this process
+  // stands in for the home under check, so the operator's own profiles stay
+  // out of the answer.
+  const lookup: ProfileLookup = homeProfileLookup({ QCR_CONFIG_HOME: home, QCR_CONFIG: file });
   const seen = new Set<string>();
   // The boot applies the family overlays with or without a profile: two
   // one-family reviews at once (`[security] only` and `[state_machines] only`,
@@ -127,11 +165,17 @@ export function checkConfigHome(opts: { home: string; root?: string }): ConfigCh
 const CONFIG_USAGE = "usage: qcr config check [--json] [--config-home <dir>]";
 
 /** The verb: `qcr config check [--json] [--config-home <dir>]`. Exit 0 on a
- * clean home, 1 on any error, 2 on a usage error. */
+ * clean home, 1 on any error, 2 on a usage error. With no home named, it
+ * checks `defaultConfig`: the install's config home and the file the daemon
+ * reads (src/homes.ts `locateConfig`). */
 export function cmdConfig(
   rest: string[],
   json: boolean,
-  deps: { defaultHome: () => string; out?: (line: string) => void; root?: string },
+  deps: {
+    defaultConfig: () => { home: string; file: string };
+    out?: (line: string) => void;
+    root?: string;
+  },
 ): number {
   const out = deps.out ?? ((l: string) => console.log(l));
   const [verb, ...args] = rest;
@@ -148,14 +192,17 @@ export function cmdConfig(
       return 2;
     }
   }
-  const res = checkConfigHome({ home: home ?? deps.defaultHome(), root: deps.root });
+  const res = checkConfigHome({
+    ...(home !== undefined ? { home } : deps.defaultConfig()),
+    root: deps.root,
+  });
   if (json) {
     out(JSON.stringify(res));
   } else if (res.ok) {
-    out(`config ok: ${res.config_home}`);
+    out(`config ok: ${res.config_file}`);
   } else {
     for (const e of res.errors) out(`${e.where}: ${e.message}`);
-    out(`config check failed: ${res.errors.length} error(s) in ${res.config_home}`);
+    out(`config check failed: ${res.errors.length} error(s) in ${res.config_file}`);
   }
   return res.ok ? 0 : 1;
 }

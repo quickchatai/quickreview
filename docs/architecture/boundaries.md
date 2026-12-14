@@ -46,9 +46,10 @@ implementations, picked by `[github] auth`:
   2026-10-24, amending hard rule 3: the daemon may run on the person's own
   credential instead of an App. The token is read from the **file**
   `<secrets dir>/github_token` (0600, the token alone, rewritten atomically by
-  the host-side `qcr github-token sync`). It is read on first use, every five
-  minutes, and after a 401. It is never read from the environment or a
-  command line. The git credential helper (`scripts/mint-token.sh`) prints the
+  the host-side `qcr github-token sync`; on the server route that sync ships
+  each proven token to the server's copy over ssh, on stdin). It is read on
+  first use, every five minutes, and after a 401. It is never read from the
+  environment or a command line. The git credential helper (`scripts/mint-token.sh`) prints the
   same file.
 
 What `"user"` changes, and what it does not:
@@ -310,6 +311,19 @@ Three copies of this rule exist (`latestRunPerName`, `scripts/guards.sh`
 differential over the real adapter and the real shell function so they cannot
 drift.
 
+**A status GitHub never completed** (`settledSuites`). GitHub can leave the
+check-run of a finished job reporting `in_progress` for good, with its
+conclusion set, beside a workflow run that reads `completed`. Nothing ever
+completes that row, so counted by its status it keeps the head `pending`
+forever. The adapter reads the head's workflow runs and stamps each check-run
+of a completed run with that run's id (`settled_by_run`); `checkOutcome` then
+reads a stamped row that carries a conclusion by the conclusion, whichever it
+is. A run that is queued or running settles nothing, a re-run included; so
+does a check-run no workflow run in the read carries, and a row with no
+conclusion stays pending. `scripts/pr-checks.sh` gets the same answer from the
+same function through `scripts/workflow-run-suites.mjs`, and marks the row
+`[stale status — …]`.
+
 **Withholding and retry.** When guard 4 fires, the review still posts — as a
 COMMENT with `withheldApprovalNote` appended, saying plainly that no blockers
 were found and that approval waits on green CI alone — and
@@ -543,8 +557,25 @@ cwd so a call without one does not compile.
 
 **`fileImprovementPr` order of checks:** slug shape (`SLUG_RE`) → branch shape
 (`BRANCH_RE`, which forbids a leading `-`, a `:`, `..`, whitespace and a
-`.lock` segment) → rate caps → fetch base → confirm the branch exists as a
-local ref → diffstat → gated push → gated `createPull` → label → record.
+`.lock` segment) → bundle shape, and never the base branch, when one is
+carried → rate caps → fetch base → fetch the handed-over branch out of its
+bundle → confirm the branch exists as a local ref → diffstat → gated push →
+gated `createPull` → label → record.
+
+**Hand-over.** A branch prepared where the daemon's clone is not — the EOD
+sweep runs in the companion, whose scratch worktree the daemon never sees —
+rides the `file-improvement-pr` command as `bundle`, the base64 of a git
+bundle of exactly that branch (`isImprovementBundle`, at most
+`IMPROVEMENT_BUNDLE_MAX` characters). The daemon writes it to a private temp
+file and fetches only `refs/heads/<branch>` from it into its clone; a bundle
+without that ref, or cut from a commit the reviewed repo lacks, fails the
+filing. From there every check is the one a session-made branch gets. The
+sweep learns this from the section the daemon renders after the seed
+(`renderImprovementHandoffSection`, pinned by `tests/eod-seed-coherence.test.ts`).
+
+The base fetch, the bundle fetch and the push are all bounded network git
+(`networkGitExec`: `GIT_FETCH_TIMEOUT_MS`, `GIT_PUSH_TIMEOUT_MS`), because
+filings run one at a time and a hung one would hold every later filing.
 
 | Cap | Config key | Shipped example |
 |---|---|---|

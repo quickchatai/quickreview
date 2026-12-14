@@ -307,9 +307,11 @@ export function createHome(o: HomeOptions): ExtensionFactory {
     const advanced = new HomeAdvanced({
       ...(o.advanced ? { port: o.advanced } : {}),
       ...(o.adapters.autoReview.control ? { autoReview: o.adapters.autoReview.control } : {}),
+      status: () => o.adapters.autoReview.status(),
       say: (text, kind) => model.say(text, kind),
       refresh: () => model.refresh(),
       selected: () => model.selected,
+      ...model.proofChat(),
     });
     // Setup's brief goes to the chat as the person's message, after the
     // agent's turn when one is running

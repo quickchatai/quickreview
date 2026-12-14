@@ -754,6 +754,14 @@ describe("chain strategies", () => {
     expect(chainStrategies([], { ...base, threatModel: tm, mode: "all" })).toEqual([]);
   });
 
+  it("a threat-model hit names its triggering files, so their size counts toward the wide searches", () => {
+    const big: PrFileEntry = { ...changed("app/api/views.py", ["x = 1"]), additions: 200 };
+    const sel = selectSecurityLenses([big], { mode: "strong", threatModel: tm });
+    expect(sel.length).toBeGreaterThan(0);
+    for (const s of sel) expect(s.files).toEqual(["app/api/views.py"]);
+    expect(triggeredServerLines([big], sel)).toBe(200);
+  });
+
   it("never plans compose (the planner does, after the discovery wave), and names each rule", () => {
     const plan = planChainStrategies(two, { ...base, threatModel: tm, triggeredServerLines: 500 });
     expect(plan.map((p) => p.strategy)).toEqual(["delta", "forward", "backward"]);

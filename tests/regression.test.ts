@@ -359,6 +359,51 @@ describe("the run asserts dry-run in its own code", () => {
     ).toThrow(/contamination cutoff/);
   });
 
+  // A case set is any JSON file `--set` names, and the builder writes "" for a
+  // PR it could not read the state of: only a state that says the PR is
+  // finished admits a case, and anything else is not proof it closed.
+  // MUTATION: refuse only `prState === "OPEN"` again — this fails.
+  it("replays only a PR it can see closed: a missing or unknown state is refused", () => {
+    const at = (prState: unknown) => ({ ...set.cases[0]!, prState }) as RegressionCase;
+    for (const prState of ["", "open", "DRAFT", "unknown", undefined, null])
+      expect(() => assertReplaySafe([at(prState)], DRY), String(prState)).toThrow(
+        /not PRs this run can see closed/,
+      );
+    for (const prState of ["MERGED", "CLOSED", "merged", "closed"])
+      expect(() => assertReplaySafe([at(prState)], DRY), prState).not.toThrow();
+    const picked = selectCases([candidate({ prState: "" }), candidate({ prState: "DRAFT" })]);
+    expect(picked.cases).toEqual([]);
+    expect(picked.rejected.map((r) => r.reason)).toEqual([
+      expect.stringContaining("not a closed one"),
+      expect.stringContaining("not a closed one"),
+    ]);
+  });
+
+  // `2026-02-28T23:30:00-05:00` sorts before the cutoff's spelling but is
+  // 04:30Z on 1 March, after it; `2026-03-01T01:00:00+02:00` sorts after it
+  // but is 23:00Z on 28 February, before it. A spelling that names no zone
+  // names no instant.
+  // MUTATION: compare `c.submittedAt < cutoff` as strings again — this fails.
+  it("compares the contamination cutoff as instants, never as spellings", () => {
+    const at = (submittedAt: string) => ({ ...set.cases[0]!, submittedAt });
+    expect(() => assertReplaySafe([at("2026-02-28T23:30:00-05:00")], DRY)).toThrow(
+      /contamination cutoff/,
+    );
+    expect(() => assertReplaySafe([at("2026-03-01T01:00:00+02:00")], DRY)).not.toThrow();
+    for (const unreadable of ["2026-02-01", "2026-02-01T10:00:00", "Feb 1 2026", "", "soon"])
+      expect(() => assertReplaySafe([at(unreadable)], DRY), unreadable).toThrow(
+        /contamination cutoff/,
+      );
+    const late = selectCases([candidate({ submittedAt: "2026-02-28T23:30:00-05:00" })]);
+    expect(late.cases).toEqual([]);
+    expect(late.rejected[0]!.reason).toContain("contamination cutoff");
+    const early = selectCases([candidate({ submittedAt: "2026-03-01T01:00:00+02:00" })]);
+    expect(early.cases).toHaveLength(1);
+    const unread = selectCases([candidate({ submittedAt: "2026-02-01" })]);
+    expect(unread.cases).toEqual([]);
+    expect(unread.rejected[0]!.reason).toContain("names no instant");
+  });
+
   it("does not replay a single case when the gate check fails", async () => {
     const seen: number[] = [];
     await expect(

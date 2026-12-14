@@ -944,6 +944,55 @@ describe("the cause: CPU starved vs the loop itself blocked — each from its ow
     expect(r.raised[0]!.message).not.toContain("CPU starved means");
   });
 
+  /** A cpu.stat whose whole window counts exactly `throttled` of `periods`
+   * CFS periods: the first read is the baseline, every later one the same
+   * advanced counters. */
+  const exactCounter = (periods: number, throttled: number): (() => CpuStatRead) => {
+    let reads = 0;
+    return () => {
+      const later = reads++ > 0;
+      return {
+        ok: true,
+        stat: {
+          usage_usec: 9_000_000_000 + (later ? 25_000_000 : 0),
+          nr_periods: 50_000 + (later ? periods : 0),
+          nr_throttled: 15_000 + (later ? throttled : 0),
+          throttled_usec: 2_500_000_000 + (later ? throttled * 40_000 : 0),
+        },
+      };
+    };
+  };
+
+  // The status rounds the share to three places for display; the cause is
+  // judged on the counted periods.
+  // MUTATION: compare `cpu.throttled_ratio` in place of `throttledPast` in
+  // DaemonLoadMonitor.compute — both expectations on the cause fail.
+  it("the cause is judged on the counted periods, never on the rounded share", () => {
+    // 599 of 3000 is 0.1997: it reads 0.2, and is below the default 0.2.
+    const below = stall(exactCounter(3000, 599), 0.1);
+    expect(below.cpu).toMatchObject({
+      periods: 3000,
+      throttled_periods: 599,
+      throttled_ratio: 0.2,
+    });
+    expect(below.event_loop.stall?.cause).toBe("unknown");
+    // 2004 of 10000 is 0.2004, at a configured 0.2004: it reads 0.2, and is AT the ratio.
+    const at = stall(exactCounter(10_000, 2004), 0.1, {
+      event_loop_starved_throttle_ratio: 0.2004,
+    });
+    expect(at.cpu).toMatchObject({ throttled_ratio: 0.2 });
+    expect(at.event_loop.stall?.cause).toBe("cpu_starved");
+  });
+
+  // MUTATION: compare `cpu.throttled_ratio` in causePhrase's loop-blocked
+  // branch — the "also throttled" wording comes back for 599 of 3000.
+  it("a loop-blocked stall names the throttling 'also' only when the counted share reached the ratio", () => {
+    const st = stall(exactCounter(3000, 599), 0.95);
+    expect(st.event_loop.stall?.cause).toBe("loop_blocked");
+    expect(st.event_loop.stall?.detail).toContain("throttled in only 20%");
+    expect(st.event_loop.stall?.detail).not.toContain("also throttled");
+  });
+
   it("barely throttled and the daemon ON CPU across the stall ⇒ the loop itself blocked", () => {
     const st = stall(cpuCounter(0.03).read, 0.97);
     expect(st.cpu.state).toBe("measured");

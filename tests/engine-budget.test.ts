@@ -200,8 +200,20 @@ describe("heartbeat", () => {
     try {
       const file = join(dir, "heartbeat.json");
       let clock = 1_000;
-      const stop = startHeartbeat(file, { intervalMs: 100, now: () => clock, pgids: () => [42] });
-      expect(readBeat(file)).toMatchObject({ seq: 1, at: 1_000, deadline_at: null, pgids: [42] });
+      const stop = startHeartbeat(file, {
+        intervalMs: 100,
+        now: () => clock,
+        pgids: () => [{ pgid: 42, start: "4242" }, { pgid: 43 }],
+      });
+      // each group with its leader's start, when the driver read one: what
+      // tells the group from a later one given the same number
+      expect(readBeat(file)).toMatchObject({
+        seq: 1,
+        at: 1_000,
+        deadline_at: null,
+        pgids: [42, 43],
+        pgid_starts: { "42": "4242" },
+      });
       const b = make(fakeTarget(), { timeoutMs: 5_000, backstop: vi.fn() });
       // tracking the deadline writes a beat at once, not at the next interval
       expect(readBeat(file)).toMatchObject({ seq: 2, at: 1_000 });

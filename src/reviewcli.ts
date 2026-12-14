@@ -110,8 +110,10 @@ import {
   type ReviewResult,
   type ReviewRoute,
   type ReviewRouted,
+  type ReviewRuntimeRequest,
   type ReviewTarget,
 } from "@quickchatai/pi-quickreview/src/reviewapi.js";
+import type { RunLive } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
 import { reviewHome } from "./reviewhome.js";
 import { parseReviewArgs, REVIEW_USAGE, type ReviewCommand } from "./reviewargs.js";
 import { requestedContract } from "./schemaflag.js";
@@ -124,12 +126,12 @@ export function reviewHelp(): string {
     "",
     "Review code in the terminal, with no daemon. The estimated price is previewed",
     "first; a review under the repo's limit starts at once, above it qcr asks, and",
-    "the run stops hard at the cap shown (twice the estimate). The estimate was",
-    "measured on one model: on any other the preview shows no estimate and the spend",
-    "at which the run stops instead, and qcr asks once for that model before it",
-    "starts. In the GitHub Action (QCR_ROUTE=action, or GITHUB_ACTIONS=true) nothing",
-    "is asked and nothing is capped unless --limit is given; then the run stops hard",
-    "at that limit.",
+    "the run stops hard at the cap shown (twice the estimate; a --debug-pi round has no",
+    "cap, see below). The estimate was measured on one model: on any other the",
+    "preview shows no estimate and the spend at which the run stops instead, and qcr",
+    "asks once for that model before it starts. In the GitHub Action (QCR_ROUTE=action,",
+    "or GITHUB_ACTIONS=true) nothing is asked and nothing is capped unless --limit is",
+    "given; then the run stops hard at that limit.",
     "",
     "Targets",
     "  (none), branch    the current branch against its base (default)",
@@ -153,7 +155,7 @@ export function reviewHelp(): string {
     "  --to DEST         where the result goes, for this run: terminal, file, json, pr (comma-separated;\n                    pr posts a comment-only review to the PR and needs a PR target)",
     "  --out FILE        write the markdown report to FILE (implies file)",
     "  --debug-pi        run the round inside pi's own interactive UI, to watch it live: the lenses run as",
-    "                    this pi's in-process sessions, and the round starts from the /qcr-round command.\n                    Needs a terminal, posts nothing, and finished sessions stay openable (qcr open)",
+    "                    this pi's in-process sessions, and the round starts from the /qcr-round command.\n                    Needs a terminal and posts nothing. It has no spending cap and no time limit:\n                    nothing stops it at a price or a deadline, so you watch the round and end it\n                    in pi. Finished sessions stay openable (qcr open)",
     "",
     "Destinations: with none given, the repo's saved default is used; with none saved, an",
     'interactive run asks every time, and an answer marked "always" is kept as this repo\'s default',
@@ -176,7 +178,8 @@ export function reviewHelp(): string {
     "token handed to the container as a file, then GITHUB_TOKEN/GH_TOKEN, then `gh auth token`",
     "(run `gh auth login` to set that up).",
     "",
-    "A second run on an unchanged head spends nothing. After a push it reviews only",
+    "A second run on an unchanged head spends nothing, unless it posts to the PR (then it",
+    "runs a full review again). After a push it reviews only",
     "the change since the last reviewed head and does not repeat findings that are",
     "still open; a history rewrite or a delta it cannot trust is reviewed in full.",
     "",
@@ -238,16 +241,25 @@ export interface ReviewCliDeps {
   ecosystem: Ecosystem;
   /** Hosts the review session (`[engine] runtime`, the SDK): a runtime, or
    * what builds one for the run, handed the model side the route resolved
-   * (the borrowed login, the route, the host it was resolved on) and the
-   * run's own config (its profile's, under `--profile`). */
-  runtime: Runtime | ((host: ReviewRunHost, cfg: CoreConfig) => Runtime);
+   * (the borrowed login, the route, the host it was resolved on), the run's
+   * own config (its profile's, under `--profile`) and what the run asked its
+   * runtime for (its dir and its live log, which the lens passes log beside). */
+  runtime:
+    Runtime | ((host: ReviewRunHost, cfg: CoreConfig, run?: ReviewRuntimeRequest) => Runtime);
   /** What the run's model is resolved from (`routeRun`). Absent: the review
    * says nothing of its model, and its sessions run on what the config pins
    * and the runtime resolves. */
   models?: ReviewModelDeps;
   /** Runs the round inside interactive pi (`--debug-pi`, src/engine/debugpi.ts).
-   * Absent: there is no terminal for it, and the flag is refused. */
-  debugPi?: (spec: RoundSpec) => Promise<OneShotResult>;
+   * `env` is what the run's model was resolved over (`models.env`: the model
+   * env of the install's secrets dir is in it), so the pi child finds the
+   * credential the route found (its credential lookup alone: the pi's bash
+   * gets the round's allowlist of that env); absent when the run has no
+   * `models`. Absent: there is no terminal for it, and the flag is refused. */
+  debugPi?: (
+    spec: RoundSpec,
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => Promise<OneShotResult>;
   /** Where each run keeps its throwaway tree and its files. */
   runsDir: string;
   /** Where a dry-run install records the review it would have posted: under
@@ -271,6 +283,40 @@ export interface ReviewCliDeps {
   /** The host-plugin contract the caller reads (`qcr --schema N`). Absent:
    * the code's own review schema. */
   contract?: number;
+  /** Stops the run: it ends at its next step and removes what it made (a
+   * PR's scratch repository). `qcr review --preview` is handed the process's
+   * SIGINT and SIGTERM through it (`previewStop`). */
+  signal?: AbortSignal;
+  /** The check a detached run's driver makes of the target its review
+   * resolved against the one its start locked (src/reviewdetach.ts
+   * `confirmLocked`): a reason ends the run before anything is spent.
+   * Absent: whatever the arguments name now is reviewed. */
+  confirmTarget?: ReviewOptions["confirmTarget"];
+}
+
+/** A preview's SIGINT and SIGTERM, what the home sends when it cancels the
+ * price of the PR under its cursor (src/home/reviews.ts `qcrChild`): the
+ * first stops the preview through `signal`, so it ends at its next step and
+ * removes its PR's scratch repository before the process exits; a second
+ * exits at once. `release` takes the handlers off again. */
+export function previewStop(proc: Pick<NodeJS.Process, "on" | "off" | "exit">): {
+  signal: AbortSignal;
+  release: () => void;
+} {
+  const stop = new AbortController();
+  const onSignal = (): void => {
+    if (stop.signal.aborted) proc.exit(130);
+    else stop.abort();
+  };
+  proc.on("SIGINT", onSignal);
+  proc.on("SIGTERM", onSignal);
+  return {
+    signal: stop.signal,
+    release: () => {
+      proc.off("SIGINT", onSignal);
+      proc.off("SIGTERM", onSignal);
+    },
+  };
 }
 
 /** What the run's runtime is handed of the model side: the login the route
@@ -598,10 +644,12 @@ export async function runReviewCli(
 ): Promise<number> {
   // Before the run settles where results go, the flags say: JSON, else the fallback.
   const fallback: readonly Destination[] = json ? ["json"] : FALLBACK_DESTINATIONS;
+  // A file-only destination still tells the terminal what happened; JSON
+  // alone keeps stdout to the one object.
+  const textOut = (to: ReadonlySet<Destination>): boolean => to.has("terminal") || !to.has("json");
   const print = (r: Pick<ReviewResult, "text" | "data" | "destinations">): void => {
     const to = new Set(r.destinations ?? fallback);
-    // A file-only destination still tells the terminal what happened.
-    if (to.has("terminal") || !to.has("json")) deps.out(r.text);
+    if (textOut(to)) deps.out(r.text);
     if (to.has("json")) deps.out(JSON.stringify(r.data));
   };
   const refuse = (code: number, errors: string[]): number => {
@@ -739,10 +787,13 @@ export async function runReviewCli(
     // `qcr review` runs one review per process: its one runtime is that run's,
     // and what it holds goes with the process. It is asked for when the round
     // starts, after the route: the host the route was resolved on is its host.
-    runtime: () => (typeof runtime === "function" ? runtime(routed?.host() ?? {}, cfg) : runtime),
+    runtime: (run) =>
+      typeof runtime === "function" ? runtime(routed?.host() ?? {}, cfg, run) : runtime,
     ...(routed ? { route: routed.route } : {}),
     prepareHost: routed ? routed.prepareHost : prepareHostRun,
-    ...(debug ? { debugRound: deps.debugPi! } : {}),
+    // The debug pi reads its credentials from the env the route was resolved over.
+    ...(debug ? { debugRound: (spec: RoundSpec) => deps.debugPi!(spec, deps.models?.env) } : {}),
+    ...(deps.confirmTarget !== undefined ? { confirmTarget: deps.confirmTarget } : {}),
     ...(deps.memory !== undefined ? { memory: deps.memory } : {}),
     destinations,
     ...(cmd.out !== undefined ? { reportFile: resolve(deps.cwd, cmd.out) } : {}),
@@ -762,12 +813,16 @@ export async function runReviewCli(
     ...(deps.contract !== undefined ? { contract: deps.contract } : {}),
     ...(deps.pr ? { github: deps.pr } : {}),
   };
+  // The preview and the memory notice go before the run, where the result's
+  // text goes: never ahead of a JSON object that is stdout's only output,
+  // whether `--json`, `--to json` or the repo's saved default made it so.
+  const progressOut = !json && textOut(new Set(destinations.length > 0 ? destinations : fallback));
   const io: ReviewIo = {
     confirm: deps.confirm,
-    // The preview and the memory notice go before the run, unless the output is JSON.
-    ...(json ? {} : { progress: deps.out }),
+    ...(progressOut ? { progress: deps.out } : {}),
     warn: deps.warn ?? ((l) => console.error(l)),
     ...(deps.log ? { log: deps.log } : {}),
+    ...(deps.signal ? { signal: deps.signal } : {}),
   };
   const target = targetOf(cmd, deps);
   let result: ReviewResult;
@@ -803,6 +858,9 @@ export function selectReviewRuntime(
   /** The model side the route resolved for the run. Omitted: the runtime
    * reads the login from the run's agent dir and resolves a model itself. */
   host: ReviewRunHost = {},
+  /** The run's live log: each lens pass logs beside its main log. Omitted:
+   * the passes log nothing. */
+  live?: RunLive,
 ): EngineRouteRuntime {
   // A stop signal that arrives before the host is built already ends the run
   // as an SDK stop.
@@ -814,6 +872,7 @@ export function selectReviewRuntime(
     warn: (line) => console.error(line),
     homeDir: homedir(),
     ...host,
+    ...(live !== undefined ? { live } : {}),
   });
 }
 
@@ -830,6 +889,9 @@ export async function cmdReview(
     /** The host-plugin contract the caller reads. Absent: the one this
      * process's `--schema N` named (src/schemaflag.ts), else the code's own. */
     contract?: number;
+    /** A detached run's driver: the target its start locked, which the
+     * review must still resolve to (src/reviewdetach.ts `confirmLocked`). */
+    confirmTarget?: ReviewCliDeps["confirmTarget"];
   } = {},
 ): Promise<number> {
   const contract = io.contract ?? requestedContract();
@@ -859,14 +921,8 @@ export async function cmdReview(
           .replace(/[^0-9]/g, "")
           .slice(0, 14)}-${randomBytes(3).toString("hex")}`,
       liveContainers: () => det.liveContainersFromEnv(process.env),
-      alive: (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      // the driver's pid, only while it is the process the launch started
+      alive: det.processAlive,
       kill: (pid, sig) => process.kill(-pid, sig),
       identify: (args) => det.identifyTarget(args, process.cwd()),
       launch: (l) =>
@@ -888,22 +944,16 @@ export async function cmdReview(
     });
   }
   if (rest[0] === "--watchdog") {
-    const [, dir, key, pid] = rest;
-    if (!dir || !key || !/^\d+$/.test(pid ?? "")) return 2;
+    // dir, key, pid, and the driver's start when its launch read one
+    const [, dir, key, pid, start] = rest;
+    if (!dir || !key || !/^\d+$/.test(pid ?? "") || rest.length > 5) return 2;
     const det = await import("./reviewdetach.js");
     await det.runWatchdog(
-      { dir, key, pid: Number(pid) },
+      { dir, key, pid: Number(pid), ...(start !== undefined ? { start } : {}) },
       {
         now: Date.now,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        alive: (p) => {
-          try {
-            process.kill(p, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        alive: det.processAlive,
         kill: (pgid, sig) => process.kill(-pgid, sig),
       },
     );
@@ -936,13 +986,19 @@ export async function cmdReview(
       dir: claimed.dir,
       key: claimed.key,
       run: async (out) => {
-        code = await cmdReview([...claimed.argv, "--json"], true, {
+        // The arguments `start` recorded are the review's own, `--json`
+        // already taken off by the bin: JSON is this call's `json` flag, and
+        // a `--json` token handed back would be refused as unknown.
+        code = await cmdReview([...claimed.argv], true, {
           out,
           runsDir: join(claimed.dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),
           // The contract the run was started under: a review it cannot state
           // is refused before it spends anything.
           ...(claimed.contract !== undefined ? { contract: claimed.contract } : {}),
+          // The target the claim locked: the arguments are read again here,
+          // and one that names another target now is refused.
+          confirmTarget: det.confirmLocked(claimed.key),
         });
         return code;
       },
@@ -967,6 +1023,9 @@ export async function cmdReview(
           runsDir: join(dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),
           ...(started !== undefined ? { contract: started } : {}),
+          // The target the start locked: the arguments are read again here,
+          // and one that names another target now is refused.
+          confirmTarget: det.confirmLocked(key),
         });
         return code;
       },
@@ -990,7 +1049,10 @@ export async function cmdReview(
   // The model env of the install's secrets dir, where pi looks for a
   // provider's key beside this process's own environment (src/modelenv.ts):
   // the route `qcr model` names is the one this review runs on. It is handed
-  // to pi's credential lookup alone, never to a tool.
+  // to pi's credential lookup alone, never to a tool. A `--debug-pi` round's
+  // pi is a child process, whose lookup reads its env: it is started on this
+  // env with the model env over it, and its bash draws only the round's
+  // allowlist from that env (src/engine/debugpi.ts DEBUG_BASH_ALLOWLIST).
   const { oneShotModelEnv } = await import("./modelenv.js");
   const { sandboxRoot } = await import("./config.js");
   const modelEnv = oneShotModelEnv(loaded.cfg.github.secrets_dir, sandboxRoot(), {
@@ -1019,7 +1081,10 @@ export async function cmdReview(
   // A stop that arrives while the route is being resolved, before any runtime
   // is built, already ends the run as an SDK stop.
   markSdkRoute();
+  // A preview stops on SIGINT or SIGTERM and removes what it made (previewStop).
+  const stop = rest.includes("--preview") ? previewStop(process) : undefined;
   return runReviewCli(rest, json, {
+    ...(stop ? { signal: stop.signal } : {}),
     cwd: process.cwd(),
     readStdin,
     route,
@@ -1093,12 +1158,18 @@ export async function cmdReview(
     get ecosystem() {
       return configContext().ecosystem;
     },
-    runtime: (host, cfg) => selectReviewRuntime(cfg, host),
+    runtime: (host, cfg, run) => selectReviewRuntime(cfg, host, run?.live),
     // A round inside interactive pi needs the whole terminal.
     ...(interactive && process.stdout.isTTY
       ? {
-          debugPi: async (spec: RoundSpec): Promise<OneShotResult> =>
-            (await import("./engine/debugpi.js")).runDebugRound(spec),
+          debugPi: async (
+            spec: RoundSpec,
+            env?: Readonly<Record<string, string | undefined>>,
+          ): Promise<OneShotResult> =>
+            (await import("./engine/debugpi.js")).runDebugRound(
+              spec,
+              env !== undefined ? { env } : {},
+            ),
         }
       : {}),
     runsDir: io.runsDir ?? join(stateHome(), "review", "runs"),
@@ -1107,5 +1178,6 @@ export async function cmdReview(
     memory: loaded.path === null ? null : (io.memory?.(loaded.path) ?? null),
     timeoutMs: 60 * 60_000,
     log: (l) => console.error(l),
-  });
+    ...(io.confirmTarget !== undefined ? { confirmTarget: io.confirmTarget } : {}),
+  }).finally(() => stop?.release());
 }

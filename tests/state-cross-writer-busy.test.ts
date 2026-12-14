@@ -11,6 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
+import { LEVERS_DEFAULTS } from "../src/config.js";
+import { LessonLedger } from "../src/lessonledger.js";
+import { drainLever, pauseLever } from "../src/levers.js";
 import { StateStore } from "../src/state.js";
 
 const HOLD_MS = 300;
@@ -78,6 +81,67 @@ describe("state.db: a second writer holding the lock briefly", () => {
     worker = await holdWriteLock(path, HOLD_MS);
     expect(() => store.observeTriggerLevel(1, "label", true)).not.toThrow();
     await done(worker);
+  });
+
+  // A command delivery's effect, its charge and its receipt commit in one
+  // transaction (src/commandeffects.ts). Deferred, it read the receipt first
+  // and threw SQLITE_BUSY on the upgrade, and the command watcher filed the
+  // drain-on or pause file as failed for good.
+  // MUTATION: drop `.immediate()` from atomicCommandEffect — this fails.
+  it("a delivered drain-on and pause wait for the lock instead of throwing SQLITE_BUSY", async () => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-busy-"));
+    const path = join(dir, "state.db");
+    store = new StateStore(path);
+    store.upsertPr({
+      number: 7,
+      state: "queued",
+      head_sha: "sha7",
+      title: "PR 7",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const deps = { store, levers: LEVERS_DEFAULTS, timezone: "UTC" };
+    let worker = await holdWriteLock(path, HOLD_MS);
+    const drained = await drainLever(
+      { ...deps, deliveryKey: "operator/drain/1" },
+      true,
+      "operator",
+      undefined,
+      async () => {},
+    );
+    await done(worker);
+    expect(drained).toMatchObject({ ok: true, draining: true });
+    worker = await holdWriteLock(path, HOLD_MS);
+    const paused = pauseLever(
+      { ...deps, deliveryKey: "operator/pause/1" },
+      7,
+      "fixture",
+      "operator",
+      undefined,
+    );
+    await done(worker);
+    expect(paused).toMatchObject({ ok: true, paused: 7 });
+  });
+
+  // The kill switch reads the standing value, then writes: deferred, a
+  // second writer made it throw, and the operator's command was consumed
+  // with the switch unchanged. MUTATION: drop `.immediate()` from
+  // LessonLedger.apply — this fails.
+  it("the operator's lesson kill switch waits for the lock instead of throwing SQLITE_BUSY", async () => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-busy-"));
+    const path = join(dir, "state.db");
+    store = new StateStore(path);
+    const ledger = new LessonLedger(store);
+    const worker = await holdWriteLock(path, HOLD_MS);
+    const t0 = performance.now();
+    const res = ledger.apply({ action: "off" }, "operator/lessons-off.json");
+    const waited = performance.now() - t0;
+    await done(worker);
+    expect(res).toMatchObject({ changed: true, lessons_off: true });
+    expect(ledger.lessonsOff()).toBe(true);
+    expect(waited).toBeGreaterThanOrEqual(HOLD_MS - 50);
   });
 
   it("retrySessionCommandAfterFence waits for the lock instead of throwing SQLITE_BUSY", async () => {

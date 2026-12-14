@@ -105,6 +105,27 @@ describe("transcriptFile", () => {
     expect(transcriptFile("solo")).toBe("solo.jsonl");
   });
 
+  // MUTATION: return `${base}.jsonl` for every id (drop the hash branch of
+  // transcriptFile) — `r3/a#1` and `r3/a_1` share a file and this fails.
+  it("two different case ids never share a file", () => {
+    const ids = [
+      "r3/a#1",
+      "r3/a_1",
+      "r3/a/b",
+      "r3/a.b",
+      "r3/a b",
+      "r3/a_b",
+      "x.y",
+      "x_y",
+      "r/a//b",
+      "r/a/_/b",
+    ];
+    const files = ids.map((id) => transcriptFile(id));
+    expect(new Set(files).size).toBe(ids.length);
+    // The ordinary spellings stay readable.
+    expect(transcriptFile("r3/a#1")).toBe("r3/a_1.jsonl");
+  });
+
   it("never names a path outside its directory", () => {
     for (const id of ["../x", "r/../../etc/passwd", "./.", "..", "r/..", "/abs/x", "a//b"]) {
       const rel = transcriptFile(id);
@@ -133,6 +154,54 @@ describe("the case runner keeps the event stream", () => {
     expect(await run("r1/row-1/validate", tdir)).toMatchObject({
       transcript: "r1/row-1.validate.jsonl",
     });
+  });
+
+  it("a character split across two pipe chunks reaches the answer, the transcript and the failure reason whole", async () => {
+    const answer = "Ünïcode — résumé ✓ 漢字 🙂";
+    const stream = Buffer.from(
+      `${JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: answer }],
+          usage: { cost: { total: 0.01 } },
+        },
+      })}\n`,
+    );
+    const why = Buffer.from("FATAL: ✓ 漢字 🙂\n");
+    /** Writes `bytes` one byte at a time, so every multi-byte character is
+     * cut between two chunks, as a pipe may deliver it. */
+    const spawnBytes =
+      (out: Buffer, err: Buffer, code: number): SpawnFn =>
+      () => {
+        const child = new EventEmitter() as EventEmitter & ReturnType<SpawnFn>;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(child, { stdout, stderr, kill: () => true });
+        setTimeout(() => {
+          for (let i = 0; i < out.length; i++) stdout.write(out.subarray(i, i + 1));
+          for (let i = 0; i < err.length; i++) stderr.write(err.subarray(i, i + 1));
+          setTimeout(() => child.emit("close", code), 5);
+        }, 0);
+        return child;
+      };
+    const tdir = join(dir, "transcripts");
+    const out = await piCaseRunner({
+      agentsDir: COMPANION_AGENTS_DIR,
+      cwd: "/workspace",
+      transcriptDir: tdir,
+      spawn: spawnBytes(stream, Buffer.alloc(0), 0),
+      invocation: { command: "pi", prefix: [] },
+    }).run(spec("r1/row-1"), new AbortController().signal);
+    expect(out).toMatchObject({ ok: true, output: answer, transcript: "r1/row-1.jsonl" });
+    expect(readFileSync(join(tdir, "r1/row-1.jsonl"))).toEqual(stream);
+    const failed = await piCaseRunner({
+      agentsDir: COMPANION_AGENTS_DIR,
+      cwd: "/workspace",
+      spawn: spawnBytes(Buffer.alloc(0), why, 1),
+      invocation: { command: "pi", prefix: [] },
+    }).run(spec("r1/row-2"), new AbortController().signal);
+    expect(failed).toMatchObject({ ok: false, reason: "pi exited 1: FATAL: ✓ 漢字 🙂" });
   });
 
   it("keeps none without a dir, and a dir it cannot write never fails the case", async () => {

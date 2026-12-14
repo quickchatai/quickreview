@@ -41,16 +41,24 @@
 // branch: its code path is the one that was here before the switch.
 import { existsSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { openVikingBaseUrl, type OpenVikingConfig } from "../config.js";
 import { probeHealth, type FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
 import type { OpenVikingHealth, OpenVikingStatus, ProcSample } from "./types.js";
 
+/** The slice of a child's output stream this module uses: its chunks, and the
+ * end of the stream (which flushes a final line that has no newline). */
+export interface SupervisedStream {
+  on(event: "data", cb: (chunk: unknown) => void): unknown;
+  on(event: "end", cb: () => void): unknown;
+}
+
 /** The slice of ChildProcess this module uses — the whole spawn seam. */
 export interface SupervisedChild {
   readonly pid?: number | undefined;
-  stdout: { on(event: "data", cb: (chunk: unknown) => void): unknown } | null;
-  stderr: { on(event: "data", cb: (chunk: unknown) => void): unknown } | null;
+  stdout: SupervisedStream | null;
+  stderr: SupervisedStream | null;
   on(event: "exit", cb: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
   on(event: "error", cb: (err: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
@@ -67,20 +75,30 @@ export type SpawnFn = (
 export type Schedule = (fn: () => void, ms: number) => () => void;
 
 /** How long a SIGTERM'd child gets before SIGKILL on daemon shutdown. */
-const STOP_GRACE_MS = 5_000;
+export const STOP_GRACE_MS = 5_000;
 
 /** A supervised child's stdout and stderr, line-buffered: each complete,
  * non-blank line (trailing whitespace trimmed) goes to `onLine`; a partial
- * chunk waits for the rest of its line. */
+ * chunk waits for the rest of its line. Bytes are decoded as UTF-8 per
+ * stream, so a character split across two chunks is joined, not mangled. */
 export function foldChildLines(child: SupervisedChild, onLine: (line: string) => void): void {
   for (const stream of [child.stdout, child.stderr]) {
     if (!stream) continue;
     let buffer = "";
+    const decoder = new StringDecoder("utf8");
     stream.on("data", (chunk: unknown) => {
-      buffer += String(chunk);
+      buffer += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) if (line.trim()) onLine(line.trimEnd());
+    });
+    // The last line of a dying child often has no newline: say it at the end
+    // of the stream instead of dropping the diagnostic that explains the exit.
+    stream.on("end", () => {
+      buffer += decoder.end();
+      const last = buffer;
+      buffer = "";
+      if (last.trim()) onLine(last.trimEnd());
     });
   }
 }
@@ -90,6 +108,29 @@ export function foldChildLines(child: SupervisedChild, onLine: (line: string) =>
 export function restartDelayMs(ladder: readonly number[], attempt: number): number {
   const rungs = ladder.length > 0 ? ladder : [5000];
   return rungs[Math.min(attempt, rungs.length - 1)]!;
+}
+
+/** The restart accounting both supervisors share: the ladder position, the
+ * reset once a child outlived the reset window, and the restart count. */
+export class RestartBackoff {
+  private attempt = 0;
+  restarts = 0;
+  constructor(
+    private readonly ladder: readonly number[],
+    private readonly resetAfterMs: number,
+  ) {}
+  /** A child that survived the reset window is not crash-looping: start the
+   * ladder over, so an unrelated crash months later retries in a second. */
+  exited(upMs: number): void {
+    if (upMs >= this.resetAfterMs) this.attempt = 0;
+  }
+  /** The delay before the next restart, counting it. */
+  next(): { delay: number; attempt: number } {
+    const delay = restartDelayMs(this.ladder, this.attempt);
+    this.attempt += 1;
+    this.restarts += 1;
+    return { delay, attempt: this.attempt };
+  }
 }
 
 /** Stop a child: SIGTERM, then SIGKILL after `STOP_GRACE_MS`; resolves at its
@@ -116,7 +157,11 @@ export function terminateChild(child: SupervisedChild, schedule: Schedule): Prom
       finish();
     });
     try {
-      child.kill("SIGTERM");
+      // false: the signal was not sent (already gone) — nothing to wait for.
+      if (!child.kill("SIGTERM")) {
+        cancelKill();
+        finish();
+      }
     } catch {
       cancelKill();
       finish();
@@ -157,7 +202,7 @@ export interface SupervisorDeps {
   onLivenessRestart?: (detail: string) => void;
 }
 
-const defaultSchedule: Schedule = (fn, ms) => {
+export const defaultSchedule: Schedule = (fn, ms) => {
   const t = setTimeout(fn, ms);
   t.unref?.();
   return () => clearTimeout(t);
@@ -183,9 +228,9 @@ export class OpenVikingSupervisor {
   private child: SupervisedChild | null = null;
   private childPid: number | undefined;
   private startedAt: number | null = null;
-  private attempt = 0;
-  private restarts = 0;
+  private readonly backoff: RestartBackoff;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private started = false;
   private unavailable = false;
 
@@ -198,7 +243,9 @@ export class OpenVikingSupervisor {
   private livenessSince: number | null = null;
   /** The current child has answered `/health` at least once. */
   private answeredSinceSpawn = false;
-  /** The child a liveness restart is stopping (never stopped twice). */
+  /** The child a liveness restart is stopping, kept until a new child is
+   * spawned: one still running after its SIGKILL is never stopped, counted
+   * or reported twice. */
   private livenessStopping: SupervisedChild | null = null;
   private livenessRestarts = 0;
   private proc: ProcSample | undefined;
@@ -210,6 +257,10 @@ export class OpenVikingSupervisor {
 
   constructor(deps: SupervisorDeps) {
     this.cfg = deps.cfg;
+    this.backoff = new RestartBackoff(
+      deps.cfg.restart_backoff_ms,
+      deps.cfg.restart_reset_after_s * 1000,
+    );
     this.log = deps.log;
     this.spawnFn = deps.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
     this.fetchFn = deps.fetchFn;
@@ -303,6 +354,7 @@ export class OpenVikingSupervisor {
     this.livenessFailures = 0;
     this.livenessSince = null;
     this.answeredSinceSpawn = false;
+    this.livenessStopping = null;
     const args = [
       "--config",
       this.cfg.config_file,
@@ -331,17 +383,12 @@ export class OpenVikingSupervisor {
         // and leaves `pid` unset. An error on a child that HAS a pid (a failed
         // kill) is not an exit: the live process stays tracked.
         if (this.child !== child || child.pid !== undefined) return;
-        this.child = null;
-        this.childPid = undefined;
-        this.startedAt = null;
-        this.sampler.reset();
-        this.proc = undefined;
-        this.health = null;
+        this.clearChildState();
         this.scheduleRestart();
       });
       child.on("exit", (code, signal) => this.onExit(code, signal));
       this.log(
-        `openviking: server started (pid ${child.pid ?? "?"}) on ${this.cfg.host}:${this.cfg.port}`,
+        `openviking: server started (pid ${child.pid ?? "?"}) on ${this.bindHost}:${this.cfg.port}`,
       );
     } catch (err) {
       this.child = null;
@@ -358,8 +405,10 @@ export class OpenVikingSupervisor {
     foldChildLines(child, (line) => this.log(`openviking: ${line}`));
   }
 
-  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
-    const upMs = this.startedAt !== null ? this.now().getTime() - this.startedAt : 0;
+  /** Drop everything cached about the tracked child: one place, so a new
+   * piece of per-child state is cleared on the spawn-error and exit paths
+   * alike. */
+  private clearChildState(): void {
     this.child = null;
     this.childPid = undefined;
     this.startedAt = null;
@@ -367,11 +416,14 @@ export class OpenVikingSupervisor {
     this.proc = undefined;
     this.health = null;
     this.notReadyPolls = 0;
+  }
+
+  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
+    const upMs = this.startedAt !== null ? this.now().getTime() - this.startedAt : 0;
+    this.clearChildState();
     this.lastExit = { code, signal, at: this.now().toISOString() };
     if (this.stopping) return;
-    // A child that survived the reset window is not crash-looping: start the
-    // ladder over, so an unrelated crash months later retries in a second.
-    if (upMs >= this.cfg.restart_reset_after_s * 1000) this.attempt = 0;
+    this.backoff.exited(upMs);
     this.log(
       `openviking: server exited (code=${code ?? "null"} signal=${signal ?? "null"}) after ${Math.round(upMs / 1000)}s`,
     );
@@ -380,10 +432,8 @@ export class OpenVikingSupervisor {
 
   private scheduleRestart(): void {
     if (this.stopping) return;
-    const delay = restartDelayMs(this.cfg.restart_backoff_ms, this.attempt);
-    this.attempt += 1;
-    this.restarts += 1;
-    this.log(`openviking: restarting in ${delay}ms (attempt ${this.attempt})`);
+    const { delay, attempt } = this.backoff.next();
+    this.log(`openviking: restarting in ${delay}ms (attempt ${attempt})`);
     this.cancelRestart = this.schedule(() => this.spawnChild(), delay);
   }
 
@@ -400,6 +450,10 @@ export class OpenVikingSupervisor {
   async poll(): Promise<void> {
     const wasReady = this.health?.ready ?? false;
     const child = this.child;
+    // Under `local` the server is this supervisor's child. With none tracked
+    // (a restart backoff, a failed spawn) whatever answers the port is some
+    // other listener: nothing is probed, and the cleared cache stays cleared.
+    if (!this.remote && child === null) return;
     let health: OpenVikingHealth;
     try {
       health = await probeHealth({
@@ -435,7 +489,12 @@ export class OpenVikingSupervisor {
     this.proc = this.childPid !== undefined ? this.sampler.sample(this.childPid) : undefined;
     if (this.health.ready && !wasReady) {
       try {
-        this.onReady?.();
+        // An async callback type-checks against `() => void`: its rejection
+        // is logged here too, never an unhandled rejection.
+        const out: unknown = this.onReady?.();
+        if (out instanceof Promise) {
+          out.catch((err: unknown) => this.log("openviking: onReady callback rejected", err));
+        }
       } catch (err) {
         this.log("openviking: onReady callback threw", err);
       }
@@ -475,9 +534,7 @@ export class OpenVikingSupervisor {
     } catch (err) {
       this.log("openviking: onLivenessRestart callback threw", err);
     }
-    void terminateChild(child, this.schedule).finally(() => {
-      if (this.livenessStopping === child) this.livenessStopping = null;
-    });
+    void terminateChild(child, this.schedule);
   }
 
   /** The `openviking` block of status.json. Synchronous, cached, total. */
@@ -491,7 +548,7 @@ export class OpenVikingSupervisor {
         ready: this.health?.ready ?? false,
         not_ready_polls: this.notReadyPolls,
         pinned_version: this.cfg.version,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
       const version = this.health?.version;
       if (this.livenessRestarts > 0) base.liveness_restarts = this.livenessRestarts;
@@ -521,15 +578,21 @@ export class OpenVikingSupervisor {
         reachable: false,
         ready: false,
         pinned_version: this.cfg.version,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
     }
   }
 
   /** SIGTERM, then SIGKILL after the grace window. Bounded, so daemon shutdown
    * can await it without risking a hang. */
-  async stop(): Promise<void> {
-    if (this.stopping) return;
+  stop(): Promise<void> {
+    // A second caller gets the stop already in flight, so it returns only once
+    // the child is gone, never before.
+    this.stopPromise ??= this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<void> {
     this.stopping = true;
     this.cancelRestart?.();
     this.cancelRestart = null;

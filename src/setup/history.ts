@@ -6,10 +6,12 @@
 // companion's own words.
 //
 // The boundary this module exists for: the raw comments are colleagues' names
-// and words, and they never leave the state home. The companion may read them
-// (that is how it condenses), but what goes onward — to reviewer memory as
-// `#history` entries, and to the repo portrait through `readHistoryThemes` —
-// is only the validated theme list. A theme that quotes a raw comment (eight
+// and words. The digest that holds them stays in the state home. The
+// companion reads it a page at a time (that is how it condenses), and a page
+// carries no login — each author is a `reviewer-N` stand-in — so the page
+// text in the companion's own session transcript names nobody. What goes
+// onward — to reviewer memory as `#history` entries, and to the repo
+// portrait through `readHistoryThemes` — is only the validated theme list. A theme that quotes a raw comment (eight
 // words running) or names a comment's author is REFUSED, with the reason, so
 // the companion rewrites it; nothing is silently trimmed into something the
 // companion did not say. The quote check is a belt, not a proof: a paraphrase
@@ -22,7 +24,7 @@
 // than piles up (the survey's rule); a pinned, `#manual` or `source=manual` one is the
 // operator's and is left alone.
 import { dehash, parseEventTags, parseHashTags } from "../memory/eventtags.js";
-import { normalizeTag, refOf, type MemoryStore } from "../memory/store.js";
+import { normalizeTag, refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import { parseDigest, type ReviewHistoryDigest } from "../reviewhistory.js";
 import type { StateFs } from "./engine.js";
 
@@ -101,7 +103,9 @@ export interface HistorySummary {
   rounds: number;
   feedback: number;
   problems: string[];
-  /** Nothing in any half — a repo with no merged-PR reviews, rounds or feedback. */
+  /** Nothing in any half, read by a pull with no problems — a repo with no
+   * merged-PR reviews, rounds or feedback. A pull that read nothing and had
+   * problems is not empty: what it missed is unknown. */
   empty: boolean;
 }
 
@@ -118,13 +122,33 @@ export function summarize(d: ReviewHistoryDigest): HistorySummary {
     rounds: d.rounds.length,
     feedback: d.feedback.length,
     problems: d.problems,
-    empty: d.human.comments.length === 0 && d.rounds.length === 0 && d.feedback.length === 0,
+    empty:
+      d.human.comments.length === 0 &&
+      d.rounds.length === 0 &&
+      d.feedback.length === 0 &&
+      d.problems.length === 0,
   };
 }
 
+/** Each comment author's stand-in name, `reviewer-N`, numbered in order of
+ * first appearance (human comments, then feedback) and keyed by the
+ * lower-cased login — the same for every page of one digest. */
+function authorAliases(d: ReviewHistoryDigest): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const login of [
+    ...d.human.comments.map((c) => c.author),
+    ...d.feedback.map((f) => f.author),
+  ]) {
+    const key = (login ?? "").toLowerCase();
+    if (key !== "" && !out.has(key)) out.set(key, `reviewer-${out.size + 1}`);
+  }
+  return out;
+}
+
 /** One page of one half, rendered as lines the companion reads in context.
- * Raw text, by design: this is the condensing step, inside the state home's
- * boundary. */
+ * Raw comment text, by design: this is the condensing step. No login is on
+ * the page: each author is its `reviewer-N` stand-in, in the author slot and
+ * in an `@mention` inside a body. */
 export function historyPage(
   d: ReviewHistoryDigest,
   section: HistorySection,
@@ -133,25 +157,44 @@ export function historyPage(
 ): { total: number; offset: number; lines: string[] } {
   const lim = Math.max(1, Math.min(HISTORY_PAGE_MAX, Math.floor(limit)));
   const off = Math.max(0, Math.floor(offset));
-  const one = (s: string | null): string => (s ?? "").replace(/\s+/g, " ").trim();
-  let all: string[];
+  const aliases = authorAliases(d);
+  const alias = (login: string): string => aliases.get(login.toLowerCase()) ?? "reviewer";
+  const one = (s: string | null): string =>
+    (s ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(
+        /@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?![A-Za-z0-9-])/g,
+        (m, login: string) => {
+          const a = aliases.get(login.toLowerCase());
+          return a === undefined ? m : `@${a}`;
+        },
+      );
+  // Only the page's own items are formatted: the slice comes first.
+  const page = <T>(items: readonly T[], line: (item: T) => string) => ({
+    total: items.length,
+    offset: off,
+    lines: items.slice(off, off + lim).map(line),
+  });
   if (section === "human") {
-    all = d.human.comments.map(
+    return page(
+      d.human.comments,
       (c) =>
-        `#${c.pr} ${c.kind}${c.path ? ` ${c.path}` : ""} [${c.state}] @${c.author}: ${one(c.body)}`,
+        `#${c.pr} ${c.kind}${c.path ? ` ${c.path}` : ""} [${c.state}] ${alias(c.author)}: ${one(c.body)}`,
     );
-  } else if (section === "rounds") {
-    all = d.rounds.map(
+  }
+  if (section === "rounds") {
+    return page(
+      d.rounds,
       (r) =>
         `#${r.pr} round ${r.round_no}${r.backfilled ? " (imported)" : ""} ${r.verdict ?? "—"} ${r.finished_at ?? ""}: ${one(r.summary) || "(no summary)"}`,
     );
-  } else {
-    all = d.feedback.map(
-      (f) =>
-        `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` @${f.author}` : ""}: ${one(f.body) || "(no text)"}`,
-    );
   }
-  return { total: all.length, offset: off, lines: all.slice(off, off + lim) };
+  return page(
+    d.feedback,
+    (f) =>
+      `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` ${alias(f.author)}` : ""}: ${one(f.body) || "(no text)"}`,
+  );
 }
 
 // ---- themes: validation and the leak belt ----
@@ -187,13 +230,21 @@ function* shinglesOf(w: readonly string[]): Generator<string> {
 /**
  * What a theme's text gives away, or [] when it gives nothing: a run of
  * QUOTE_WORDS words out of any raw comment, or a comment author's login —
- * `@login` always, and the bare login when it cannot pass for an ordinary word
- * (four characters or more, or carrying a digit or a hyphen).
+ * `@login` always (the whole mention, never a prefix of a longer one), and
+ * the bare login when it cannot pass for an ordinary word (four characters or
+ * more, or carrying a digit or a hyphen).
  */
 export function leakChecker(d: ReviewHistoryDigest): (text: string) => string[] {
   const shingles = new Set<string>();
   for (const raw of rawTexts(d)) for (const s of shinglesOf(words(raw))) shingles.add(s);
-  const authors = authorsOf(d);
+  // Each login with its @mention: the whole login, so `@type` is not found in
+  // `@types/node` or `@type-checker`.
+  const authors = new Map(
+    [...authorsOf(d)].map((login) => [
+      login,
+      new RegExp(`@${login.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9-])`),
+    ]),
+  );
   return (text) => {
     const out: string[] = [];
     const tw = words(text);
@@ -205,10 +256,10 @@ export function leakChecker(d: ReviewHistoryDigest): (text: string) => string[] 
     }
     const lower = text.toLowerCase();
     const tokens = new Set(lower.split(/[^a-z0-9_-]+/).filter(Boolean));
-    for (const login of authors) {
+    for (const [login, mention] of authors) {
       const distinctive = login.length >= 4 || /[\d-]/.test(login);
-      if (lower.includes(`@${login}`) || (distinctive && tokens.has(login))) {
-        out.push(`names a comment author (${login}) — themes are about the code, not who said it`);
+      if (mention.test(lower) || (distinctive && tokens.has(login))) {
+        out.push(`names a comment author (${login}) — write about the code, not who said it`);
       }
     }
     return out;
@@ -313,12 +364,17 @@ function readThemesFile(fs: StateFs): { file: HistoryThemesFile | null; error: s
  * Save the companion's themes: validated, checked against the digest they came
  * from for anything raw, then written to the state home and — when this
  * assembly has memory — to reviewer memory as `#history` entries, replacing
- * the earlier unpinned ones. Refused outright when there is no digest to have
- * condensed from, or a themes file this version cannot read is in the way.
+ * the earlier unpinned ones. `digest` is the `generated_at` of the digest the
+ * companion condensed; the save is refused when the state home holds another
+ * one (a pull in between), when there is no digest to have condensed from, or
+ * a themes file this version cannot read is in the way. An empty list is
+ * refused from a pull that had problems: what it missed is unknown, and
+ * saving nothing would retire the saved themes.
  */
 export async function saveHistoryThemes(
   deps: SaveThemesDeps,
   raw: unknown,
+  digest: unknown,
 ): Promise<SaveThemesResult> {
   const read = readDigest(deps.state);
   if (read.state === "absent") {
@@ -330,6 +386,23 @@ export async function saveHistoryThemes(
     };
   }
   if (read.state === "unreadable") return { ok: false, errors: [read.error] };
+  const key = typeof digest === "string" ? digest.trim() : "";
+  if (key === "") {
+    return {
+      ok: false,
+      errors: [
+        "no `digest` — quote the generated_at of the digest the themes were condensed from (the history view shows it)",
+      ],
+    };
+  }
+  if (key !== read.digest.generated_at) {
+    return {
+      ok: false,
+      errors: [
+        `the themes were condensed from the digest of ${key}, but the state home now holds the digest of ${read.digest.generated_at} — read the history again and condense what it says now`,
+      ],
+    };
+  }
   const n = normalizeThemes(raw);
   if (!n.ok) return n;
   const leaksOf = leakChecker(read.digest);
@@ -337,6 +410,15 @@ export async function saveHistoryThemes(
     leaksOf(`${t.title} ${t.summary}`).map((l) => `themes[${i}] ${l}`),
   );
   if (leaks.length > 0) return { ok: false, errors: leaks };
+  if (n.themes.length === 0 && read.digest.problems.length > 0) {
+    return {
+      ok: false,
+      errors: [
+        "an empty theme list from a pull that had problems — what it missed is unknown, and saving nothing would retire " +
+          "the saved themes. Save the themes you found, or ask the owner to run `qcr history pull` again",
+      ],
+    };
+  }
   const prior = readThemesFile(deps.state);
   if (prior.error !== null) return { ok: false, errors: [prior.error] };
 
@@ -362,13 +444,7 @@ export async function saveHistoryThemes(
     // but only the HEADER says what an entry is: a feedback comment reading
     // "keep #history out of billing" is not an earlier theme to retire, and
     // a theme that mentions "#manual" is not the owner's own entry.
-    const sweeper = deps.memory as MemoryStore & {
-      sweep?: () => Promise<{
-        entries: Awaited<ReturnType<MemoryStore["read"]>>;
-        unread: string[];
-      }>;
-    };
-    const snapshot = typeof sweeper.sweep === "function" ? await sweeper.sweep() : null;
+    const snapshot = await sweepIfAble(deps.memory);
     const incomplete = snapshot !== null && snapshot.unread.length > 0;
     if (incomplete)
       memory.problems.push(

@@ -8,6 +8,7 @@
 // the last-painted-frame surface — no second state channel and no VM access.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { effortTicketsRel } from "../trackerid.js";
 
 export interface TrackerTicket {
   id: string;
@@ -66,7 +67,7 @@ export function readEffortTickets(root: string, effort: string): TrackerTicket[]
   const effortDir = join(root, "efforts", effort);
   if (!existsSync(effortDir))
     throw new Error(`tracker effort '${effort}' does not exist under ${root}`);
-  const dir = join(effortDir, "tickets");
+  const dir = join(root, effortTicketsRel(effort));
   if (!existsSync(dir)) return [];
   const tickets: TrackerTicket[] = [];
   for (const name of readdirSync(dir)) {

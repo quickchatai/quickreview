@@ -71,14 +71,9 @@ def main():
         with opener.open(req, timeout=60) as response:
             return json.load(response)
 
-    query = '''query($owner:String!,$name:String!,$number:Int!,$filesCursor:String,$threadsCursor:String){
-      repository(owner:$owner,name:$name){pullRequest(number:$number){
-        title state headRefOid baseRefName author{login}
-        files(first:100,after:$filesCursor){nodes{path additions deletions} pageInfo{hasNextPage endCursor}}
-        reviews(last:10){nodes{author{login} state submittedAt}}
-        reviewThreads(first:100,after:$threadsCursor){nodes{id isResolved isOutdated path line
-          comments(last:2){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}
-      }}}'''
+    # one text, shared with src/ghread.ts (scripts/gh-queries/)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh-queries", "pr-context.graphql"), encoding="utf-8") as fh:
+        query = fh.read()
     variables = {"owner": owner, "name": name, "number": int(number), "filesCursor": None, "threadsCursor": None}
     active = {"files": "filesCursor", "reviewThreads": "threadsCursor"}
     gathered = {key: [] for key in active}

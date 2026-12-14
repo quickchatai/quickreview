@@ -91,6 +91,8 @@ interface World {
   stored: Known<readonly string[]>;
   user: Known<string | null>;
   repo: Known<string | null>;
+  /** The repository's open pull requests (default: #1 and #2). */
+  pulls?: Known<readonly OpenPull[]>;
   /** What is on PATH, for the first-run checks and gh. */
   path: Set<string>;
   recent: Known<readonly string[]>;
@@ -185,7 +187,7 @@ function adapters(w: World, holds: Setup["holds"]): HomeAdapters {
     login: { providers: async () => w.stored },
     github: {
       user: async () => w.user,
-      openPulls: async () => known([pull(1), pull(2)]),
+      openPulls: async () => w.pulls ?? known([pull(1), pull(2)]),
       openInBrowser: async () => ({ ok: true }),
     },
     repo: { repo: async () => w.repo },
@@ -427,6 +429,19 @@ describe("a step already true is skipped, with what was found", () => {
     const s = await openSetup(fresh({ creds: NORTH, user: unknown("gh failed: HTTP 502") }));
     expect(row(s, "Connect GitHub")).toMatch(/\? {2}Connect GitHub/);
     expect(s.text()).toMatch(/Unknown — can't tell: gh failed: HTTP 502\./);
+  });
+
+  // MUTATION: let nextId take the first pending step, unknown or not (only
+  // the login skipped) — alt+n re-checks GitHub and this fails.
+  it("the next step is the gap a read showed, never an Unknown ahead of it", async () => {
+    const s = await openSetup(fresh({ creds: NORTH, user: unknown("gh failed: HTTP 502") }));
+    expect(row(s, "Connect GitHub")).toMatch(/\? {2}Connect GitHub\s+unknown/);
+    expect(row(s, "Choose a repository")).toMatch(/▸ {2}Choose a repository\s+alt\+n choose/);
+    await s.pi.key("alt+n");
+    expect(s.selects.map((x) => x.title)).toEqual([
+      "Choose a repository: your recently pushed ones",
+    ]);
+    expect(await s.pi.tool("home_setup_next")).toMatch(/^Which repository\?/);
   });
 });
 
@@ -945,6 +960,61 @@ describe("Choose a repository", () => {
     expect(s.writes).toEqual([]);
     expect(open(s)[0]!.options).toMatchObject({ anchor: "center" });
   });
+
+  // The card reads the list ahead only once gh is signed in, and keeps no
+  // answer it could not read: either one alone keeps this green.
+  it("a list gh could not give before its sign-in is read again after it", async () => {
+    const w = fresh({
+      creds: NORTH,
+      user: known(null),
+      recent: unknown("gh is signed out: run `gh auth login`"),
+    });
+    const s = await openSetup(w);
+    w.user = known("octo");
+    w.recent = known(["acme/widgets", "acme/gadgets"]);
+    await s.pi.key("alt+n");
+    expect(row(s, "Connect GitHub")).toMatch(/✓ {2}Connect GitHub/);
+    await s.pi.key("alt+n");
+    expect(s.selects).toEqual([
+      {
+        title: "Choose a repository: your recently pushed ones",
+        options: ["acme/widgets", "acme/gadgets", PASTE_REPO],
+      },
+    ]);
+  });
+
+  // MUTATION: keep the first answer of recent() whatever it was (`??=` over
+  // the read) — the signed-out answer outlives the sign-in and this fails.
+  it("a tool's ask for the list while gh is signed out keeps nothing: the next ask reads it", async () => {
+    const w = fresh({
+      creds: NORTH,
+      user: known(null),
+      recent: unknown("gh is signed out: run `gh auth login`"),
+    });
+    const s = await openSetup(w);
+    expect(await s.pi.tool("home_choose_repo")).toMatch(
+      /The recent ones are unknown: gh is signed out/,
+    );
+    w.user = known("octo");
+    w.recent = known(["acme/widgets"]);
+    expect(await s.pi.tool("home_choose_repo")).toMatch(/Recently pushed: acme\/widgets\./);
+  });
+
+  // MUTATION: count `ordered()` whatever the list's slot holds in chooseRepo
+  // — "0 open pull requests" is said of a list nobody read, and this fails.
+  it("a pull request list that can't be read is unknown after the pick, never 0 open", async () => {
+    const w = ready();
+    w.pulls = unknown("GitHub answered HTTP 502");
+    const s = await openSetup(w);
+    s.answers.select = "acme/widgets";
+    await s.pi.key("alt+n");
+    expect(open(s)[0]!.options).toMatchObject({ anchor: "top-right" });
+    const text = flat(s.lines());
+    expect(text).not.toMatch(/0 open pull requests/);
+    expect(text).toMatch(
+      /You're set, but acme\/widgets's open pull requests are unknown: GitHub answered HTTP 502\./,
+    );
+  });
 });
 
 describe("the card's keys", () => {
@@ -1047,6 +1117,15 @@ describe("the repository write (setupadapters.ts)", () => {
     expect((parse(r.text) as Record<string, Record<string, unknown>>)["github"]!["repo"]).toBe(
       "acme/widgets",
     );
+  });
+
+  // MUTATION: drop the TomlPatchError catch in renderRepoConfig — this fails (it throws).
+  it("refuses, with nothing written, an edit the patch cannot land where the config reads it", () => {
+    // [github] defined by dotted keys at the root: the branch cannot be added
+    // under a [github] header without redefining the table.
+    const r = renderRepoConfig('dry_run = true\ngithub.repo = "acme/widgets"\n', "", choice);
+    expect(r).toMatchObject({ ok: false });
+    expect(r.ok ? "" : r.why).toMatch(/does not parse.*nothing was written/);
   });
 
   it("a config that is not TOML is refused, and the template that dropped dry_run too", () => {

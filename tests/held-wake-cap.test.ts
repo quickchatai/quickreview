@@ -10,7 +10,8 @@
 //   - what the cap evicts goes PUSH recheck nudges first (oldest first) — the
 //     one class a sweep re-raises — then every other ordinary wake, oldest
 //     first, a ci or base-advance recheck among them (only the push recheck
-//     has a reconcile backstop);
+//     is re-raised from its trigger; a ci/base one keeps its saved payload,
+//     which the receipt sweep delivers again);
 //   - an evicted push releases its claim for the existing reconcile backstop;
 //     a CI/base question remains owed independently of its capped active wake;
 //   - a backlog of author replies is delivered in chunks, never one unbounded
@@ -30,8 +31,10 @@ import {
   stampPrompt,
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
+import { IPC_VERSION, MAX_LINE_BYTES, encodeMessage } from "../src/ipc/protocol.js";
 import {
   AUTHOR_REPLY_DROPPED_KIND,
+  HeldWakeHandoff,
   MAX_AUTHOR_REPLIES_PER_DELIVERY,
   RECHECK_WAKE_DROPPED_KIND,
   flushHeldWakes,
@@ -213,6 +216,38 @@ describe("the held-wake cap", () => {
     expect(injected[1]).not.toContain(`comment-1.json`);
   });
 
+  it("a burst of long author replies is split so each delivery fits the line the worker reads", async () => {
+    // MUTATION: drop the wire-size bound from leadingDeliveryCount (src/wakes.ts) — this fails
+    // ~300 KB of UTF-8 each (more as JSON): three of them are over the worker's 1 MiB line.
+    const long = (c: number): string => `${authorReply(c)}\n\n${"\u017c\n".repeat(100_000)}`;
+    const total = 4;
+    for (let c = 1; c <= total; c++) await wakeOrHold(deps(), PR, long(c), "author_reply");
+    store.db.prepare("UPDATE rounds SET status='done' WHERE pr=?").run(PR);
+
+    const handoff = new HeldWakeHandoff(store);
+    const deliveries: string[] = [];
+    for (let batches = handoff.take(PR); batches.length > 0; batches = handoff.take(PR)) {
+      // `wakes.take`'s answer as the daemon sends it; the worker's decoder refuses a longer line.
+      const line = encodeMessage({
+        v: IPC_VERSION,
+        type: "response",
+        id: "1",
+        ok: true,
+        body: { batches },
+      });
+      expect(Buffer.byteLength(line) - 1).toBeLessThanOrEqual(MAX_LINE_BYTES);
+      deliveries.push(batches[0]!.message);
+      handoff.ack(PR, batches[0]!.id);
+    }
+    expect(deliveries.length).toBeGreaterThan(1);
+    // Every reply goes out once, oldest first.
+    const order = deliveries.flatMap((m) =>
+      [...m.matchAll(/comment-(\d+)\.json/g)].map((x) => Number(x[1])),
+    );
+    expect(order).toEqual([1, 2, 3, 4]);
+    expect(store.heldWakes(PR)).toEqual([]);
+  });
+
   it("an author reply dropped by the store would be loud — a WAKE anomaly, never a silent row", async () => {
     // The store never selects one; this is the belt over that guarantee.
     const hold = store.holdWakeWithIdentity.bind(store);
@@ -296,6 +331,67 @@ describe("an evicted recheck is asked again by the reconcile backstop (#5362 ④
 
     await pass();
     expect(pushes).toEqual([PR]); // asked again — never silently dropped
+  });
+
+  // A recheck held behind a round goes out on that round's own worker after its
+  // turns (`wakes.take`), which acks it once the session took it. No command
+  // carries its marker, so the receipt sweep's command read answers "never
+  // delivered": the ack itself must count as the delivery.
+  // MUTATION: drop the markRecheckReceipt in HeldWakeHandoff.ack — this fails.
+  it("a recheck the round's own worker delivered and acked is not asked again", async () => {
+    store.recordReviewedHead(PR, { head_sha: NEW, verdict: "APPROVE", round_no: 4 });
+    store.upsertPr({ ...store.getPr(PR)!, head_sha: NEW });
+    const req = { trigger: "ci" as const, head_sha: NEW, ci: { conclusion: "failure" } };
+    const fp = recheckFingerprint(req, NEW);
+    const payload = stampPrompt(`recheck ci at ${NEW}`, recheckPromptMarker(PR, fp));
+    expect(
+      store.claimRecheck(PR, fp, {
+        head_sha: NEW,
+        trigger: "ci",
+        delivery: { payload, reason: "recheck:ci" },
+      }),
+    ).toBe(true);
+    expect(
+      await wakeOrHold(deps(), PR, payload, "recheck:ci", {
+        holdOnFailure: true,
+        deferWhilePaused: true,
+      }),
+    ).toBe("held");
+
+    const handoff = new HeldWakeHandoff(store);
+    const [batch] = handoff.take(PR);
+    expect(batch?.message).toContain(recheckPromptMarker(PR, fp));
+    handoff.ack(PR, batch!.id);
+    store.finishRound(store.roundsFor(PR)[0]!.id, "APPROVE", null);
+    store.db.prepare("UPDATE rechecks SET created_at = '2020-01-01T00:00:00.000Z'").run();
+
+    const asked: string[] = [];
+    await reconcileOnce({
+      cfg,
+      store,
+      adapter: adapter(),
+      hooks: {
+        ...hooks,
+        inject: async (_pr, message) => {
+          asked.push(message);
+        },
+        // The worker took it inside the round's command: no command carries it.
+        wakeReceiptPresent: async () => false,
+      },
+    });
+    expect(asked).toEqual([]);
+    expect(store.heldWakes(PR)).toEqual([]);
+    expect(store.hasRecheck(PR, fp)).toBe(true);
+    expect(store.rechecksFor(PR)[0]?.receipt_at).toBeTruthy();
+  });
+
+  // The injecting flush hands a wake to a session-command slot, which may yet
+  // fail: there the ack is not a delivery, and the sweep still reads the command.
+  it("a recheck the daemon's flush handed to a command is still proven by that command", async () => {
+    const fp = await recheckNudge("ci", NEW, "failure");
+    store.finishRound(store.roundsFor(PR)[0]!.id, "APPROVE", null);
+    expect(await flushHeldWakes(deps(), PR)).toBe(1);
+    expect(store.rechecksFor(PR).find((c) => c.fingerprint === fp)?.receipt_at).toBeNull();
   });
 });
 

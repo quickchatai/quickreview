@@ -167,6 +167,24 @@ describe("preflight step lifecycle", () => {
     expect(readChecklist(stateDir)?.choices[UID_CHOICE_KEY]).toBeUndefined();
   });
 
+  it("refuses uid 0: a daemon started as root drops to another uid, which cannot read root's files", async () => {
+    // MUTATION: record uid 0 like any other uid — this fails.
+    const e = engine({ uid: 0 });
+    const asRoot = await e.runStep(PREFLIGHT_STEP_ID);
+    expect(asRoot.ok).toBe(false);
+    expect(asRoot.failures.find((f) => f.startsWith("uid:"))).toMatch(/root/);
+    expect(readChecklist(stateDir)?.choices[UID_CHOICE_KEY]).toBeUndefined();
+    // A uid 0 recorded before this rule is red on verification too.
+    const verified = await preflightStep().verify({
+      adapters: fakeAdapters({ uid: 0 }),
+      input: {},
+      choices: {},
+      data: { uid: 0 },
+      recordChoice: () => undefined,
+    });
+    expect(verified.checks.find((c) => c.name === "uid")).toMatchObject({ ok: false });
+  });
+
   it("asks the registry for the release image and, when it is refused, notes the login fix without failing", async () => {
     const calls: string[] = [];
     const ok = await engine({}, calls).runStep(PREFLIGHT_STEP_ID);
@@ -176,10 +194,13 @@ describe("preflight step lifecycle", () => {
     );
 
     const refused = await engine({ imagesOk: false }).runStep(PREFLIGHT_STEP_ID);
-    // a note, not a failure: the server route builds on the server and the
+    // a note, not a failure: the server route pulls on the server and the
     // laptop route's pull is the hard gate
     expect(refused.ok).toBe(true);
     const detail = refused.checks.find((c) => c.name === "images")!.detail;
+    // MUTATION: say the server route builds the image again — this fails.
+    expect(detail).not.toMatch(/\bbuild/);
+    expect(detail).toMatch(/server route pulls/);
     expect(detail).toMatch(/gh auth refresh -s read:packages/);
     expect(detail).toMatch(/docker login ghcr\.io/);
     expect(detail).toMatch(/requires authentication/);
@@ -272,6 +293,52 @@ describe("persistence", () => {
       const result = await e.runStep(PREFLIGHT_STEP_ID);
       expect(result.ok).toBe(true);
     }
+  });
+});
+
+describe("two checklists over one file", () => {
+  // The home's switch-on and Advanced each build their own engine over the
+  // same checklist, and a switch-on step (the bring-up) can run for minutes
+  // while Advanced records a choice and a step of its own.
+  const done = async () => ({ ok: true, checks: [] });
+  const chooser: OnboardingStep = {
+    id: "chooser",
+    title: "chooser",
+    explain: "x",
+    order: 10,
+    run: async (ctx) => {
+      ctx.recordChoice("route", "server");
+      return { ok: true, checks: [] };
+    },
+    verify: done,
+  };
+
+  // MUTATION: drop this.sync() from save() in packages/pi-plugin/src/setupchecklist.ts — this fails.
+  it("a save keeps what the other recorded while this one's step ran", async () => {
+    let release!: () => void;
+    const slow: OnboardingStep = {
+      id: "slow",
+      title: "slow",
+      explain: "x",
+      order: 20,
+      run: () =>
+        new Promise((r) => {
+          release = () => r({ ok: true, checks: [] });
+        }),
+      verify: done,
+    };
+    const switchOn = new OnboardingEngine([chooser, slow], fakeAdapters());
+    const advanced = new OnboardingEngine([chooser, slow], fakeAdapters());
+    const running = switchOn.runStep("slow");
+    expect((await advanced.runStep("chooser")).ok).toBe(true);
+    release();
+    expect((await running).ok).toBe(true);
+    const file = readChecklist(stateDir)!;
+    expect(file.choices.route).toBe("server");
+    expect(file.steps.chooser?.status).toBe("done");
+    expect(file.steps.slow?.status).toBe("done");
+    // The in-memory view took it in too.
+    expect(switchOn.choices().route).toBe("server");
   });
 });
 

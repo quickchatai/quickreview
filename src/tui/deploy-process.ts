@@ -9,6 +9,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -16,8 +17,65 @@ import {
 import { uptime } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
-const RELEASE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+/** The one release-version grammar: deploy.sh's X.Y.Z, optionally -prerelease. */
+export const RELEASE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+/** An ssh destination deploy.sh can be handed as QC_VM_HOST: printable, no
+ * space, and never an option (a leading `-` would reach ssh as a flag). */
+const VM_HOST_RE = /^(?!-)[\x21-\x7e]+$/;
+
+/** The deploy log's two reads: its size, and a byte range of it. */
+export interface LogIo {
+  /** The size in bytes, or undefined while the file cannot be stat'ed (the
+   * detached child has not opened it yet). */
+  size(path: string): number | undefined;
+  /** Up to `length` bytes from `position`. */
+  read(path: string, position: number, length: number): Buffer;
+}
+
+export const FS_LOG_IO: LogIo = {
+  size: (path) => {
+    try {
+      return statSync(path).size;
+    } catch {
+      return undefined;
+    }
+  },
+  read: (path, position, length) => {
+    const fd = openSync(path, "r");
+    try {
+      const buf = Buffer.alloc(length);
+      return buf.subarray(0, readSync(fd, buf, 0, length, position));
+    } finally {
+      closeSync(fd);
+    }
+  },
+};
+
+/**
+ * Follows an append-only log by its new bytes: each `next()` reads only what
+ * was appended since the last (nothing at all when the size has not moved),
+ * where re-reading the whole file every poll would grow with the log. A
+ * UTF-8 character split across two appends comes out whole on the later call.
+ */
+export class LogTail {
+  private offset = 0;
+  private readonly decoder = new StringDecoder("utf8");
+
+  constructor(
+    private readonly path: string,
+    private readonly io: LogIo = FS_LOG_IO,
+  ) {}
+
+  next(): string {
+    const size = this.io.size(this.path);
+    if (size === undefined || size <= this.offset) return "";
+    const bytes = this.io.read(this.path, this.offset, size - this.offset);
+    this.offset += bytes.length;
+    return this.decoder.write(bytes);
+  }
+}
 
 export interface DurableDeployHandle {
   kill(): void;
@@ -26,6 +84,7 @@ export interface DurableDeployHandle {
 interface Marker {
   pid: number;
   started_at: string;
+  /** Informational only: dispatch and validation key on `pid` (0 = not yet started). */
   state?: "starting" | "running";
 }
 interface Result {
@@ -40,11 +99,16 @@ export class DurableDeployProcess {
     private readonly stateDir = join(root, "state", "tui-deploy-runs"),
     private readonly pollMs = 250,
     private readonly startupLeaseMs = 5_000,
+    private readonly logIo: LogIo = FS_LOG_IO,
   ) {}
 
+  /** `vmHost` is the VM the deploy tab read and drained: deploy.sh gets it as
+   * QC_VM_HOST, so the release lands there and never on another host its own
+   * default (the inventory's first) or the shell would pick. */
   startOrAttach(
     runId: string,
     version: string,
+    vmHost: string,
     onData: (chunk: string) => void,
     onExit: (code: number | null) => void,
   ): DurableDeployHandle {
@@ -61,6 +125,13 @@ export class DurableDeployProcess {
     if (!RELEASE_VERSION_RE.test(version)) {
       queueMicrotask(() => {
         onData(`invalid release version '${version}' (X.Y.Z, optionally -prerelease)\n`);
+        onExit(1);
+      });
+      return { kill: () => {} };
+    }
+    if (!VM_HOST_RE.test(vmHost)) {
+      queueMicrotask(() => {
+        onData(`invalid VM host ${JSON.stringify(vmHost)} (an ssh destination, never an option)\n`);
         onExit(1);
       });
       return { kill: () => {} };
@@ -99,6 +170,7 @@ export class DurableDeployProcess {
             logPath,
             resultPath,
             version,
+            vmHost,
           ],
           {
             cwd: this.root,
@@ -119,15 +191,12 @@ export class DurableDeployProcess {
       }
     }
 
-    let offset = 0;
+    const tail = new LogTail(logPath, this.logIo);
     let done = false;
     const drainLog = (): void => {
       try {
-        const text = readFileSync(logPath, "utf8");
-        if (text.length > offset) {
-          onData(text.slice(offset));
-          offset = text.length;
-        }
+        const text = tail.next();
+        if (text !== "") onData(text);
       } catch {
         // The detached child may not have opened its log yet.
       }
@@ -161,7 +230,10 @@ export class DurableDeployProcess {
           finishWith(late);
           return;
         }
-        const error = "detached deploy runner exited without a result; drain remains on";
+        // Not "the drain remains on": a runner that died after the new boot
+        // may already have had it lifted. The tab reads that from the status.
+        const error =
+          "detached deploy runner exited without a result; the TUI does not lift the drain — the daemon's status says whether it is still on";
         this.writeFailure(resultPath, error);
         finishWith(this.readResult(resultPath) ?? { code: 1, error });
         return;

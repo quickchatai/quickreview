@@ -1,12 +1,20 @@
 // `qcr live` (src/livecli.ts) and the live part of `qcr review status`
 // (src/reviewdetach.ts): both read a run's LiveEvent logs from disk.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { newRenderState, renderLiveEvent, runLive, type LiveCliDeps } from "../src/livecli.js";
-import { liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
+import {
+  flushLiveRender,
+  newRenderState,
+  renderLiveEvent,
+  runLive,
+  type LiveCliDeps,
+} from "../src/livecli.js";
+import { HEARTBEAT_FILE } from "@quickchatai/pi-quickreview/src/heartbeat.js";
+import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { createLiveWriter } from "@quickchatai/pi-quickreview/src/live/writer.js";
+import { CONTAINER_BEAT_STALE_MS } from "../src/containerbeat.js";
 import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "live-cli-"));
@@ -15,8 +23,22 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 let n = 0;
 const sha = "e".repeat(64);
 
+/** A round's main log with its session start and one turn begun. */
+function writeLog(roundDir: string, key: string): void {
+  const sink = createLiveWriter({ dir: roundDir, env: {} }).main({
+    key,
+    round: 1,
+    pr: 7,
+    session: key,
+  });
+  sink.feed({ type: "agent_start" });
+  sink.close();
+}
+
 /** A registry home with one run whose work dir holds a live round. */
-function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
+function registry(
+  opts: { settle?: boolean; exit?: boolean; container?: string; pidStart?: string } = {},
+): {
   home: string;
   runId: string;
   runRoot: string;
@@ -34,7 +56,9 @@ function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
       key: "pr:o/r#7",
       label: "PR o/r#7",
       argv: [],
-      pid: 4242,
+      pid: opts.container !== undefined ? null : 4242,
+      ...(opts.container !== undefined ? { container: opts.container } : {}),
+      ...(opts.pidStart !== undefined ? { pid_start: opts.pidStart } : {}),
       started_at: 1,
     }),
   );
@@ -200,6 +224,179 @@ describe("qcr live", () => {
     expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
   });
 
+  it("with no run id, reads the run started last, whatever its id sorts as", async () => {
+    // Two runs of one second: the ids sort by their random tail, not by start.
+    const home = join(tmp, `home${n++}`);
+    const run = (id: string, startedAt: number, key: string): void => {
+      const dir = join(home, "runs", id);
+      const roundDir = liveRoundDir(join(dir, "work", "w"), key, 1);
+      writeLog(roundDir, key);
+      writeFileSync(
+        join(dir, "run.json"),
+        JSON.stringify({ run_id: id, key, label: key, argv: [], pid: 1, started_at: startedAt }),
+      );
+    };
+    run("20261001100000-ffffff", 1_000, "review-older");
+    run("20261001100000-000000", 2_000, "review-newer");
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([], false, deps)).toBe(0);
+    expect(lines.join("\n")).toMatch(/session review-newer/);
+    expect(lines.join("\n")).not.toMatch(/review-older/);
+  });
+
+  it("of a run with two work roots, reads the round written last", async () => {
+    const { home, runId } = registry({ settle: true });
+    const work = join(home, "runs", runId, "work");
+    // a root that sorts after the run's own, holding an older log
+    const older = liveRoundDir(join(work, "zz-older"), "review-old", 1);
+    writeLog(older, "review-old");
+    const past = new Date(Date.now() - 3_600_000);
+    utimesSync(join(older, LIVE_MAIN_FILE), past, past);
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([runId], false, deps)).toBe(0);
+    expect(lines.join("\n")).toMatch(/session review-x/);
+  });
+
+  it("--follow keeps on past a turn that settled when a later turn has started", async () => {
+    const { home, runId, roundDir } = registry({ settle: true });
+    // The session took a follow-up: a second turn is running.
+    const again = createLiveWriter({ dir: roundDir, env: {} }).main({
+      key: "review-x",
+      round: 2,
+      pr: 7,
+      session: "review-x",
+    });
+    again.feed({ type: "agent_start" });
+    again.close();
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      sleep: async () => {
+        polls++;
+        if (polls > 5) throw new Error("still following");
+        if (polls === 1) {
+          const end = createLiveWriter({ dir: roundDir, env: {} }).main({
+            key: "review-x",
+            round: 2,
+            pr: 7,
+            session: "review-x",
+          });
+          end.feed({ type: "agent_settled", aborted: false });
+          end.close();
+        }
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(polls).toBe(1);
+    expect(lines.filter((l) => /agent settled/.test(l))).toHaveLength(2);
+  });
+
+  // MUTATION: drop the heartbeat check from runLive's follow loop — the
+  // follow polls the stale listing for ever and this fails.
+  it("stops following a container run whose driver's heartbeat has stopped", async () => {
+    // The wrapper's container list is what it saw when this call started:
+    // it still names a container that has since died.
+    const { home, runId } = registry({ container: "qcr-review-1" });
+    const dir = join(home, "runs", runId);
+    const beat = (at: number): void =>
+      writeFileSync(
+        join(dir, HEARTBEAT_FILE),
+        JSON.stringify({ seq: 1, at, pid: 9, deadline_at: null, pgids: [] }),
+      );
+    beat(100_000);
+    let now = 101_000;
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      alive: () => {
+        throw new Error("a container run has no pid");
+      },
+      liveContainers: () => new Set(["qcr-review-1"]),
+      now: () => now,
+      sleep: async () => {
+        polls++;
+        if (polls > 5) throw new Error("still following a dead container");
+        // the beat advanced once, then the container died
+        if (polls === 1) beat(102_000);
+        now += (CONTAINER_BEAT_STALE_MS * 2) / 3;
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    // One poll saw the beat advance within the bound; the next found it stale.
+    expect(polls).toBe(2);
+    expect(lines.at(-1)).toMatch(/stopped following: .*no heartbeat/);
+  });
+
+  // A container run's listing (QCR_LIVE_REVIEWS) is as old as the call: a
+  // follow that keeps reading it never sees the container go. Once the
+  // driver's heartbeat stops, the follow stops and says why.
+  // MUTATION: drop the heartbeat check from runLive's follow loop — the
+  // follow polls the stale listing for ever and this fails.
+  it("stops following a container run whose driver stopped beating, though the call's listing still has it", async () => {
+    const { home, runId } = registry({ container: "qcr-review-x" });
+    const clock = { t: 5_000_000 };
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      alive: () => {
+        throw new Error("a container run has no pid");
+      },
+      liveContainers: () => new Set(["qcr-review-x"]),
+      now: () => clock.t,
+      sleep: async (ms) => {
+        clock.t += ms;
+        if (++polls > 10_000) throw new Error("still following a run nobody can see");
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(clock.t - 5_000_000).toBeGreaterThan(CONTAINER_BEAT_STALE_MS);
+    expect(lines.at(-1)).toMatch(/stopped following: .*no heartbeat/);
+  });
+
+  it("keeps following a container run whose driver beats", async () => {
+    const { home, runId, roundDir } = registry({ container: "qcr-review-x" });
+    const dir = join(home, "runs", runId);
+    const clock = { t: 5_000_000 };
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      liveContainers: () => new Set(["qcr-review-x"]),
+      now: () => clock.t,
+      sleep: async (ms) => {
+        clock.t += ms;
+        writeFileSync(
+          join(dir, HEARTBEAT_FILE),
+          JSON.stringify({ seq: ++polls, at: clock.t, pid: 1, deadline_at: null, pgids: [] }),
+        );
+        if (clock.t - 5_000_000 > 3 * CONTAINER_BEAT_STALE_MS) {
+          const more = createLiveWriter({ dir: roundDir, env: {} }).main({
+            key: "review-x",
+            round: 2,
+            pr: 7,
+            session: "review-x",
+          });
+          more.feed({ type: "agent_settled", aborted: false });
+          more.close();
+        }
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(lines.filter((l) => /agent settled/.test(l))).toHaveLength(1);
+    expect(lines.join("\n")).not.toMatch(/stopped following/);
+  });
+
+  // MUTATION: drop `run.pidStart` from livecli.ts `ended`'s alive call — the
+  // process now holding the dead driver's pid reads as the driver, the follow
+  // never ends, and this fails.
+  it("stops following a run whose driver died, though its pid is now another process's", async () => {
+    const { home, runId } = registry({ pidStart: "started-then" });
+    let polls = 0;
+    const { deps } = cliDeps(home, {
+      // pid 4242 is alive, but it is a process that started later
+      alive: (_pid, start) => start === undefined || start === "started-later",
+      sleep: async () => {
+        if (++polls > 50) throw new Error("still following a run whose driver is gone");
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+  });
+
   it("refuses clearly: no run, no log yet, bad arguments", async () => {
     const empty = cliDeps(join(tmp, "empty"));
     expect(await runLive([], false, empty.deps)).toBe(1);
@@ -258,9 +455,9 @@ describe("renderLiveEvent", () => {
     const state = newRenderState();
     const at1 = (e: object) => ({ v: 1 as const, seq: 1, at, ...e }) as never;
     renderLiveEvent(at1({ type: "message_start", role: "assistant" }), state);
+    // A line is printed once it ends: "there" may go on in the next delta.
     expect(renderLiveEvent(at1({ type: "message_delta", text: "hello\nthere" }), state)).toEqual([
       "    hello",
-      "    there",
     ]);
     expect(
       renderLiveEvent(
@@ -273,12 +470,93 @@ describe("renderLiveEvent", () => {
         }),
         state,
       ),
-    ).toEqual(["10:00:00  assistant stop · $0.2500"]);
+    ).toEqual(["    there", "10:00:00  assistant stop · $0.2500"]);
     // a message that never streamed (a process runtime) prints its text at the end
     renderLiveEvent(at1({ type: "message_start", role: "assistant" }), state);
     expect(
       renderLiveEvent(at1({ type: "message_end", role: "assistant", text: "whole" }), state),
     ).toEqual(["    whole"]);
+  });
+});
+
+describe("renderLiveEvent — the transcript reads as the assistant wrote it", () => {
+  const at = "2026-10-01T10:00:00.000Z";
+  const ev = (seq: number, e: object) => ({ v: 1 as const, seq, at, ...e }) as never;
+
+  // The writer coalesces deltas on a ~250 ms timer, so a delta can end
+  // mid-word. MUTATION: print every delta's last piece as a line of its own
+  // in renderLiveEvent — this fails.
+  it("a line split across streamed deltas prints whole, and is flushed before the next event", () => {
+    const state = newRenderState();
+    const out = [
+      ev(1, { type: "message_start", role: "assistant" }),
+      ev(2, { type: "message_delta", text: "reading src/li" }),
+      ev(3, { type: "message_delta", text: "vecli.ts now\nthen the te" }),
+      ev(4, { type: "message_delta", text: "sts" }),
+      ev(5, { type: "tool_start", id: "t", tool: "read", preview: "tests/x.ts" }),
+      ev(6, { type: "message_end", role: "assistant", stop_reason: "toolUse" }),
+    ].flatMap((e) => renderLiveEvent(e, state));
+    expect(out).toEqual([
+      "    reading src/livecli.ts now",
+      "    then the tests",
+      "10:00:00  tool read tests/x.ts",
+      "10:00:00  assistant toolUse",
+    ]);
+    // What a log ends on mid-line is still shown.
+    const tail = newRenderState();
+    renderLiveEvent(ev(1, { type: "message_delta", text: "cut off" }), tail);
+    expect(flushLiveRender(tail)).toEqual(["    cut off"]);
+    expect(flushLiveRender(tail)).toEqual([]);
+  });
+
+  // pi stamps a cost of 0 on a call of a model it has no price for (src/usage.ts
+  // addLineUsage): tokens at $0 are unknown spend, never free.
+  // MUTATION: print `$${cost.toFixed(4)}` for every usage in renderLiveEvent — this fails.
+  it("an unpriced assistant call reads as unknown spend, never $0.0000", () => {
+    const end = (usage: object) =>
+      renderLiveEvent(
+        ev(1, { type: "message_end", role: "assistant", stop_reason: "stop", usage }),
+        newRenderState(),
+      );
+    expect(end({ input: 900, output: 40, cache_read: 0, cost_usd: 0 })).toEqual([
+      "10:00:00  assistant stop · cost unknown (unpriced)",
+    ]);
+    expect(end({ input: 900, output: 40, cache_read: 0, cost_usd: 0.0123 })).toEqual([
+      "10:00:00  assistant stop · $0.0123",
+    ]);
+    // No tokens, no spend: a zero that is a real zero.
+    expect(end({ input: 0, output: 0, cache_read: 0, cost_usd: 0 })).toEqual([
+      "10:00:00  assistant stop · $0.0000",
+    ]);
+  });
+
+  // isEvent checks only the envelope (v, seq, at, type): a body may still be
+  // malformed. MUTATION: drop the try/catch around renderEvent in
+  // renderLiveEvent — this fails.
+  it("a malformed event body is named and skipped; the rest of the log still reads", async () => {
+    const home = join(tmp, `malformed${n++}`);
+    const dir = liveRoundDir(home, "review-m", 1);
+    mkdirSync(dir, { recursive: true });
+    const events = [
+      { seq: 1, type: "agent_start" },
+      { seq: 2, type: "tool_update", id: "t", tool: "lens", n: 1 },
+      { seq: 3, type: "queue_update" },
+      { seq: 4, type: "message_end", role: "assistant", usage: { cost_usd: "x" } },
+      { seq: 5, type: "agent_settled", aborted: false },
+    ];
+    writeFileSync(
+      join(dir, "main.jsonl"),
+      events.map((e) => `${JSON.stringify({ v: 1, at, ...e })}\n`).join(""),
+    );
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([dir], false, deps)).toBe(0);
+    expect(lines).toEqual([
+      "10:00:00  agent started",
+      "10:00:00  (unreadable tool_update event #2 skipped)",
+      "10:00:00  (unreadable queue_update event #3 skipped)",
+      "10:00:00  (unreadable message_end event #4 skipped)",
+      "10:00:00  agent settled",
+    ]);
   });
 });
 

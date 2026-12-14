@@ -129,6 +129,39 @@ describe("the tolerant reader — the live store's legacy shapes", () => {
     ).toBeNull();
   });
 
+  // The import puts its provenance line in front of the source's own header,
+  // and that source header is still a header. MUTATION: drop the source
+  // header's event-tag check in parseLesson — the imported record reads as a
+  // lesson of unknown kind and the balance counts it.
+  it("an imported #rejected-proposal is a record, not a lesson the balance counts", () => {
+    const source =
+      "#rejected-proposal #eod-learning [[pr-5312]] proposal: drop the migration lens — rejected.";
+    expect(parseLesson(source)).toBeNull();
+    const imported = `#imported #learning import-key:sha1:dddddddddddddddd — from pi-memory 2026-08-19 [01a#3]\n${source}`;
+    expect(parseLesson(imported)).toBeNull();
+    const kept = [imported, "#refuted #eod-learning\n\ntype: refuted — a lesson."]
+      .map(parseLesson)
+      .filter((p) => p !== null);
+    expect(lessonBalance(kept)).toMatchObject({ dont_raise: 1, unknown: 0 });
+  });
+
+  // MUTATION: read `lens=` from the provenance line only — the imported
+  // lesson names no lens and is delivered to every lens.
+  it("an imported lesson keeps the lens= its source header named", () => {
+    const source = "#false-positive #eod-learning lens=pass-security [[pr-5308]] prove each sink.";
+    expect(parseLesson(source)).toMatchObject({ kind: "dont-raise", lens: ["pass-security"] });
+    const p = parseLesson(
+      `#imported #learning import-key:sha1:eeeeeeeeeeeeeeee — from pi-memory 2026-08-19 [01a#4]\n${source}`,
+    );
+    expect(p).toMatchObject({ kind: "dont-raise", lens: ["pass-security"] });
+    // a `lens=` in the source's BODY is still prose
+    expect(
+      parseLesson(
+        "#imported #learning import-key:sha1:ffffffffffffffff — from pi-memory 2026-08-19 [01a#5]\n#false-positive note about lens=pass-ui here",
+      )?.lens,
+    ).toEqual([]);
+  });
+
   it("the `# type=… lens=…` header shape", () => {
     const p = parseLesson(
       "# type=false-positive date=2026-08-28 lens=security,data-safety\n\nLesson: prove each sink.",

@@ -26,7 +26,7 @@ vi.stubEnv(
   resolve(dirname(fileURLToPath(import.meta.url)), "fixtures", "config.toml"),
 );
 
-const { runReviewCli, parseReviewArgs, providerRows, REVIEW_USAGE, reviewHelp } =
+const { runReviewCli, parseReviewArgs, previewStop, providerRows, REVIEW_USAGE, reviewHelp } =
   await import("../src/reviewcli.js");
 const { MEASURED } = await import("@quickchatai/pi-quickreview/src/measured.js");
 type ModelRoute = import("@quickchatai/pi-quickreview/src/modelroute.js").ModelRoute;
@@ -217,6 +217,51 @@ describe("qcr review: the preview and the price", () => {
     expect(o.preview.estimate_usd).toBeGreaterThan(0);
     expect(o.preview.key).toMatch(/^[0-9a-f]{16}$/);
     expect(o.preview.base).toBe("main");
+  });
+
+  // MUTATION: drop the signal from runReviewCli's ReviewIo (src/reviewcli.ts)
+  // - the stopped preview runs on and prices the branch, and this fails.
+  it("a stopped preview ends stopped, exit 1, and leaves no run behind", async () => {
+    const h = harness({ repo: mkRepo("previewstop"), piBin: "false" });
+    const stop = new AbortController();
+    stop.abort();
+    expect(await runReviewCli(["--preview"], true, { ...h.deps, signal: stop.signal })).toBe(1);
+    expect(JSON.parse(h.lines[0]!)).toMatchObject({ ok: false, stopped: true });
+    expect(existsSync(h.deps.runsDir)).toBe(false);
+  });
+
+  // The home cancels the price of the PR under its cursor with SIGTERM
+  // (src/home/reviews.ts qcrChild): the preview hears it as its stop, so it
+  // removes the PR's scratch repository before it exits.
+  // MUTATION: make previewStop exit on the first signal (src/reviewcli.ts) -
+  // the preview dies before its cleanup, and this fails.
+  it("previewStop: the first SIGINT or SIGTERM stops the preview, a second exits at once", () => {
+    for (const sig of ["SIGTERM", "SIGINT"] as const) {
+      const handlers = new Map<string, Array<() => void>>();
+      const exits: number[] = [];
+      const proc = {
+        on: (e: string, f: () => void) => handlers.set(e, [...(handlers.get(e) ?? []), f]),
+        off: (e: string, f: () => void) =>
+          handlers.set(
+            e,
+            (handlers.get(e) ?? []).filter((g) => g !== f),
+          ),
+        exit: (code?: number) => {
+          exits.push(code ?? 0);
+        },
+      } as unknown as Parameters<typeof previewStop>[0];
+      const fire = (e: string): void => (handlers.get(e) ?? []).forEach((f) => f());
+      const stop = previewStop(proc);
+      expect(stop.signal.aborted).toBe(false);
+      fire(sig);
+      expect(stop.signal.aborted, sig).toBe(true);
+      expect(exits, sig).toEqual([]);
+      fire(sig);
+      expect(exits, sig).toEqual([130]);
+      stop.release();
+      expect(handlers.get("SIGINT"), sig).toEqual([]);
+      expect(handlers.get("SIGTERM"), sig).toEqual([]);
+    }
   });
 
   it("a branch with nothing against its base is refused, exit 1", async () => {
@@ -793,6 +838,38 @@ describe("qcr review --uncommitted", () => {
     expect(() => parseReviewArgs(["--uncommitted", "--base", "main"])).toThrow(/usage: qcr review/);
     expect(() => parseReviewArgs(["--uncommitted", "branch"])).toThrow(/usage: qcr review/);
   });
+
+  // `branch` names a target as a PR does: the two together are ambiguous,
+  // never read as the PR.
+  // MUTATION: drop the branch-with-a-PR refusal from parseReviewArgs — this fails.
+  it("refuses the branch target with a PR, in either order", () => {
+    for (const rest of [
+      ["branch", "12"],
+      ["12", "branch"],
+      ["branch", "https://github.com/o/r/pull/12"],
+    ])
+      expect(() => parseReviewArgs(rest), rest.join(" ")).toThrow(/choose one target/);
+  });
+
+  // Only the positional names the branch target: an option's value that
+  // happens to read `branch` (a base ref, a report file, a profile) is the
+  // option's, and leaves the target alone.
+  // MUTATION: test `rest.includes("branch")` for the target again — this fails.
+  it("never takes an option's value `branch` for the branch target", () => {
+    expect(parseReviewArgs(["--uncommitted", "--out", "branch"])).toMatchObject({
+      uncommitted: true,
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--uncommitted", "--profile", "branch"])).toMatchObject({
+      uncommitted: true,
+      profile: "branch",
+    });
+    expect(parseReviewArgs(["--diff", "p.patch", "--out", "branch"])).toMatchObject({
+      diff: "p.patch",
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--base", "branch"])).toMatchObject({ base: "branch" });
+  });
 });
 
 describe("qcr review --diff", () => {
@@ -1101,6 +1178,7 @@ describe("qcr review <PR>", () => {
     path: "src/a.ts",
     line: 2,
     body: "**b is a magic number**\n\n<!-- qcr:f=1:f1 -->",
+    user: { login: "quickreview[bot]", type: "Bot" },
   };
 
   it("skips the findings the bot already posted on the PR, in every destination", async () => {
@@ -1286,6 +1364,29 @@ describe("qcr review --debug-pi", () => {
     expect(existsSync(pi.calls)).toBe(false);
   });
 
+  // `qcr review` builds its runtime per run: the request's live log goes
+  // with it, so the one-shot's lens passes log beside its main log.
+  // MUTATION: call `runtime(routed?.host() ?? {}, cfg)` without the run in runReviewCli — this fails.
+  it("hands the run's live log to the runtime it builds", async () => {
+    const repo = mkRepo("live-runtime");
+    setLimit(repo, 1000);
+    const pi = happyPi("live-runtime");
+    const h = harness({ repo, piBin: pi.bin });
+    const runs: unknown[] = [];
+    const code = await runReviewCli([], false, {
+      ...h.deps,
+      runtime: (_host, _cfg, run) => {
+        runs.push(run);
+        return piCliRuntime({ bin: pi.bin });
+      },
+    });
+    expect(code, h.text()).toBe(0);
+    expect(runs).toHaveLength(1);
+    const run = runs[0] as { runDir: string; live?: Record<string, unknown> };
+    expect(run.live).toMatchObject({ root: run.runDir, round: 1, pr: 0 });
+    expect(run.live!["key"]).toBe(run.live!["session"]);
+  });
+
   it("runs the round through the debug host, not the runtime: no cap and no live log, the outputs are read as any round's", async () => {
     const repo = mkRepo("debug-run");
     setLimit(repo, 1000);
@@ -1311,6 +1412,39 @@ describe("qcr review --debug-pi", () => {
     expect(h.text()).toMatch(/c breaks the build/);
     // the real runtime path was never taken (piBin "false" would have failed it)
     expect(h.text()).not.toMatch(/could not run/);
+  });
+
+  // Interactive pi meters nothing and has no deadline (src/engine/debugpi.ts):
+  // a priced debug round is never promised the hard stop a review gets, in
+  // the price line before it starts or in the help.
+  // MUTATION: keep `cap` for a debug round in reviewapi.ts's price line — this fails.
+  it("promises no hard stop: the price line and the help say a debug round is ended in pi", async () => {
+    const repo = mkRepo("debug-nocap");
+    setLimit(repo, 1000);
+    const pi = happyPi("debug-nocap");
+    const { runOneShot } = await import("@quickchatai/pi-quickreview/src/oneshot.js");
+    const h = harness({ repo, piBin: "false" });
+    const specs: Array<Record<string, unknown>> = [];
+    const code = await runReviewCli(["--debug-pi"], false, {
+      ...h.deps,
+      debugPi: async (spec) => {
+        specs.push(spec as unknown as Record<string, unknown>);
+        return runOneShot({ ...spec, runtime: piCliRuntime({ bin: pi.bin }) });
+      },
+    });
+    expect(code, h.text()).toBe(0);
+    const priceLine = h.lines.find((l) => /^\s*price: /.test(l)) ?? "";
+    expect(priceLine).toMatch(/\$\d/);
+    expect(priceLine).not.toMatch(/stops/);
+    expect(priceLine).toMatch(/debug round has no dollar stop and no time limit/);
+    expect(specs[0]!["capUsd"]).toBeUndefined();
+    // a review still stops hard at the cap shown
+    const plain = harness({ repo, piBin: pi.bin });
+    expect(await runReviewCli(["--full"], false, plain.deps)).toBe(0);
+    expect(plain.text()).toMatch(/the run stops hard at \$/);
+
+    const help = reviewHelp().replace(/\s+/g, " ");
+    expect(help).toMatch(/--debug-pi[^]*no spending cap and no time limit/);
   });
 });
 

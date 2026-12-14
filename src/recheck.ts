@@ -63,13 +63,14 @@ import {
   type PartialWritePolicy,
 } from "@quickchatai/pi-quickreview/src/settledread.js";
 import type {
+  DeltaGap,
   FileClass,
   RecheckOrder,
   RecheckTrigger,
   TrivialReason,
 } from "@quickchatai/pi-quickreview/src/recheckorder.js";
 // The order the core renders is its own (packages/pi-plugin/src/recheckorder.ts).
-export type { FileClass, RecheckOrder, RecheckTrigger, TrivialReason };
+export type { DeltaGap, FileClass, RecheckOrder, RecheckTrigger, TrivialReason };
 
 /** A changed file as the compare/files APIs report it. */
 export type DeltaFile = PrFileEntry & { previous_filename?: string };
@@ -77,9 +78,15 @@ export type DeltaFile = PrFileEntry & { previous_filename?: string };
 /** A file list as the adapter hands it over. `truncated` means GitHub's own
  * cap cut it short (a compare's 300 files, a PR's 3,000): the list is a
  * floor, and nothing may be concluded from a file's ABSENCE from it.
- * `unread` means the read failed and the list is empty for that reason
- * alone (`unreadDelta`). */
-export type DeltaList = readonly DeltaFile[] & { truncated?: boolean; unread?: boolean };
+ * `diverged` means the compared range is not linear (a force push, a rebase):
+ * the list is the merge-base diff of its head — whole as an ownership answer,
+ * but not the change between the two trees. `unread` means the read failed
+ * and the list is empty for that reason alone (`unreadDelta`). */
+export type DeltaList = readonly DeltaFile[] & {
+  truncated?: boolean;
+  diverged?: boolean;
+  unread?: boolean;
+};
 
 /** The delta of a range GitHub could not list: no files, and significant by
  * construction — nothing is known about what it holds. */
@@ -98,6 +105,9 @@ export interface DeltaClassification {
   significant: FileClass[];
   /** The delta was cut short by GitHub — significant whatever it shows. */
   truncated?: true;
+  /** The delta's range is not linear, so its list is not the change since
+   * the reviewed head — significant whatever it shows. */
+  diverged?: true;
   /** The delta could not be read at all — significant, with no files. */
   unread?: true;
 }
@@ -131,6 +141,12 @@ function baseName(path: string): string {
   return path.split("/").pop() ?? path;
 }
 
+/** The directory a path sits in ("" at the root). */
+function dirName(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
 /**
  * Split a migration filename into its number and the rest: `0042_add_foo.py`
  * → `{ num: "0042", rest: "add_foo.py" }`. Null when the file is not a
@@ -142,11 +158,26 @@ export function migrationName(path: string): { num: string; rest: string } | nul
   return { num: m[1] as string, rest: m[2] as string };
 }
 
-/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`. */
+/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`,
+ * in the same directory. The directory is the migration's app: the same name
+ * under another one is a migration moved between apps, never a renumber. */
 export function isMigrationRenumber(from: string, to: string): boolean {
   const a = migrationName(from);
   const b = migrationName(to);
-  return a !== null && b !== null && a.rest === b.rest && a.num !== b.num;
+  return (
+    a !== null &&
+    b !== null &&
+    a.rest === b.rest &&
+    a.num !== b.num &&
+    dirName(from) === dirName(to)
+  );
+}
+
+/** What a renumber keeps: the migration's directory (its app) and its name
+ * without the number. A delete and an add pair up only on the same one. */
+function renumberKey(path: string): string | null {
+  const m = migrationName(path);
+  return m ? `${dirName(path)}/${m.rest}` : null;
 }
 
 /** One hunk of a unified diff: the text git prints after its `@@ … @@`
@@ -309,10 +340,16 @@ function slashSpans(lines: string[]): string {
 
 /** The class of a character for token joining: two characters of one class
  * that whitespace separates would read as ONE token once it is dropped —
- * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). Null for
- * a character no neighbour joins with (brackets, separators, quotes). */
-function joinClass(ch: string): "word" | "op" | null {
-  if (/[\w$]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
+ * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). A quote
+ * joins with a word: a string prefix is one token with its literal (`b"x"`
+ * is bytes, `b "x"` a name beside a string). In a shell script every
+ * character but a metacharacter is a word, quotes included, so every blank
+ * between two of them is an argument boundary (`rm "$d" x` against
+ * `rm "$d"x`, `a=1` against `a = 1`). Null for a character no neighbour joins
+ * with (brackets, separators; in a shell, `|&;()`). */
+function joinClass(ch: string, shell: boolean): "word" | "op" | null {
+  if (shell) return /[\s|&;()]/.test(ch) ? null : "word";
+  if (/[\w$"'`]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
   if (/[+\-*/%&|^!~<>=?:.@#]/.test(ch)) return "op";
   return null;
 }
@@ -334,7 +371,8 @@ const RESTRICTED_WORD_END = /(?:^|[^\w$])(?:return|throw|break|continue|yield|as
  * holds nowhere else, so compared beside `squash` this form can only make a
  * delta less trivial, never more.
  */
-function tokenSeams(lines: string[]): string {
+function tokenSeams(lines: string[], path: string | undefined): string {
+  const shell = path !== undefined && isShellFile(baseName(path));
   let out = "";
   let gap = false;
   let lineBreak = false;
@@ -345,8 +383,8 @@ function tokenSeams(lines: string[]): string {
     if (text === "") return;
     const prev = out.slice(-1);
     if (gap && prev !== "") {
-      const cls = joinClass(prev);
-      const seam = cls !== null && cls === joinClass(text.charAt(0));
+      const cls = joinClass(prev, shell);
+      const seam = cls !== null && cls === joinClass(text.charAt(0), shell);
       const ends =
         lineBreak &&
         (seam ||
@@ -440,7 +478,7 @@ function mayTouchMultilineLiteral(hunk: Hunk, path: string | undefined): boolean
  * list both `formattingOnly` and `digitsOnly` compare.
  */
 function whitespaceForms(lines: string[], path: string | undefined): string[] {
-  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines)];
+  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines, path)];
   if (selectorWhitespace(path)) forms.push(collapsed(lines));
   return forms;
 }
@@ -534,15 +572,26 @@ function jsonDepthDelta(text: string): number {
   return delta;
 }
 
+/** Every change block replaces as many lines as it adds — a value moved, not
+ * a line removed or added. A release bump has that shape; a version removed,
+ * or added where there was none, does not. */
+function replacesLineForLine(patch: string): boolean {
+  return parseHunks(patch)
+    .flatMap(changeBlocks)
+    .every((b) => b.removed.length === b.added.length);
+}
+
 /** Every changed line is the release-version key itself — the release-bump
- * shape. The key must also be the package's own, proven from what the hunk
- * shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
+ * shape: each change block replaces version lines with as many version lines
+ * (`replacesLineForLine`). The key must also be the package's own, proven
+ * from what the hunk shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
  * `version = "2"` under `[dependencies.serde]` is a dependency requirement —
  * and in a JSON manifest it is a key of the top-level object, which the hunk
  * proves only when it starts at the file's first line (`"version"` under
  * `"config"` is configuration, not the release). A line whose place the patch
  * does not show is not proven to be the release. */
 export function versionOnly(patch: string, path?: string): boolean {
+  if (!replacesLineForLine(patch)) return false;
   if (path !== undefined && ["VERSION", "version.txt"].includes(baseName(path))) {
     const lines = parseHunks(patch).flatMap((h) => h.lines);
     const version = /^v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?$/;
@@ -604,10 +653,14 @@ export function ownedBy(
 }
 
 /** The PR's own files as an ownership set — or undefined, "ownership not
- * consulted", when the list was truncated: a PR-owned file past GitHub's cap
- * would otherwise read as a base-merge file, which is trivial. */
+ * consulted", when the list was truncated or unread: a PR-owned file past GitHub's cap
+ * would otherwise read as a base-merge file, which is trivial. A `diverged`
+ * list is whole: `<base>...<head>` is the merge-base diff, which is what the
+ * PR owns, and a base that advanced beside the PR is the ordinary case. */
 export function ownershipSet(own: DeltaList): Set<string> | undefined {
-  if (own.truncated) return undefined;
+  // An unread list is empty for the read's failure alone: it is not known-empty
+  // ownership, which would read every changed file as a base merge.
+  if (own.truncated || own.unread) return undefined;
   return new Set(
     own.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename])),
   );
@@ -624,7 +677,7 @@ export function classifyFile(file: DeltaFile, opts: ClassifyOpts = {}): FileClas
   });
 
   // A hand-resolved merge conflict is never trivial, wherever the file lives.
-  if (opts.resolvedFiles?.has(name))
+  if (opts.resolvedFiles && ownedBy(file, opts.resolvedFiles))
     return { filename: name, class: "significant", reason: "content" };
 
   if (opts.prFiles && !ownedBy(file, opts.prFiles)) return trivial("base-merge");
@@ -639,14 +692,20 @@ export function classifyFile(file: DeltaFile, opts: ClassifyOpts = {}): FileClas
       return trivial("migration-renumber");
     return { filename: name, class: "significant", reason: "content" };
   }
-  if (file.previous_filename && churn === 0) return trivial("pure-rename");
+  // A copy keeps its source and adds a file the reviewed head did not have:
+  // only a rename moves one.
+  if (file.previous_filename && file.status !== "copied" && churn === 0)
+    return trivial("pure-rename");
 
   if (LOCKFILES.has(baseName(name))) return trivial("version-bump");
   if (VERSION_MANIFESTS.has(baseName(name)) && patch && versionOnly(patch, name))
     return trivial("version-bump");
 
   if (patch && formattingOnly(patch, name)) return trivial("formatting");
-  if (!patch && churn === 0) return trivial("no-content-change");
+  // No patch and no line churn is also what GitHub reports for a replaced
+  // binary and for a mode change: only its own "unchanged" proves nothing
+  // changed.
+  if (!patch && churn === 0 && file.status === "unchanged") return trivial("no-content-change");
 
   return { filename: name, class: "significant", reason: "content" };
 }
@@ -661,16 +720,15 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
   const removedMigrations = new Map<string, DeltaFile>();
   for (const f of files) {
     if (f.status !== "removed") continue;
-    const m = migrationName(f.filename);
-    if (m) removedMigrations.set(m.rest, f);
+    const k = renumberKey(f.filename);
+    if (k !== null) removedMigrations.set(k, f);
   }
   const renumbered = new Set<string>();
   for (const f of files) {
     if (f.status !== "added") continue;
-    const m = migrationName(f.filename);
-    const partner = m ? removedMigrations.get(m.rest) : undefined;
-    if (!m || !partner) continue;
-    if (migrationName(partner.filename)?.num === m.num) continue;
+    const k = renumberKey(f.filename);
+    const partner = k !== null ? removedMigrations.get(k) : undefined;
+    if (!partner || !isMigrationRenumber(partner.filename, f.filename)) continue;
     // The names only say it MIGHT be a renumber; the content must say it is.
     // GitHub reports a rename as delete + add exactly when similarity is low,
     // so the pair is trivial only when the removed file's text and the added
@@ -685,10 +743,11 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
     renumbered.add(partner.filename);
   }
 
+  const resolved = opts.resolvedFiles ?? new Set<string>();
   const classified = files.map((f): FileClass => {
     // A hand-resolved conflict beats every trivial rule, renumber included:
     // classifyFile alone decides it.
-    if (renumbered.has(f.filename) && !opts.resolvedFiles?.has(f.filename)) {
+    if (renumbered.has(f.filename) && !ownedBy(f, resolved)) {
       // Ownership still wins: a migration that arrived with the base is a
       // base-merge file whatever its number does.
       const owned = !opts.prFiles || opts.prFiles.has(f.filename);
@@ -700,6 +759,13 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
     }
     return classifyFile(f, opts);
   });
+  // A resolution that kept the reviewed side whole leaves its file with no
+  // net change, so the compare does not list it — and the base change it
+  // dropped is exactly what that hides. Every resolved file is asked for.
+  const listed = new Set(files.flatMap((f) => [f.filename, f.previous_filename ?? f.filename]));
+  for (const name of resolved)
+    if (!listed.has(name))
+      classified.push({ filename: name, class: "significant", reason: "content" });
   const significant = classified.filter((f) => f.class === "significant");
   // A truncated delta is significant by construction: the files GitHub did not
   // return may be exactly the PR-owned edit, and "all visible files trivial"
@@ -707,6 +773,10 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
   if (files.unread) return { class: "significant", files: classified, significant, unread: true };
   if (files.truncated)
     return { class: "significant", files: classified, significant, truncated: true };
+  // A non-linear range is listed against its merge base, not against the
+  // reviewed head: nothing it shows, an empty list included, is this delta.
+  if (files.diverged)
+    return { class: "significant", files: classified, significant, diverged: true };
   const cls: DeltaClass =
     classified.length === 0 ? "empty" : significant.length > 0 ? "significant" : "trivial";
   return { class: cls, files: classified, significant };
@@ -723,6 +793,11 @@ export type NoopReason =
   | "stale-head"
   | "pr-not-open"
   | "unchanged-head"
+  /** An adverse CI result for a head the PR row has not observed yet, which
+   * GitHub says is (or may be) the live head: not obsolete, so it is kept,
+   * never settled — the caller hands it back to be asked once the row has
+   * caught up. */
+  | "head-unobserved"
   | "empty-delta"
   | "trivial-delta"
   | "already-rechecked"
@@ -870,7 +945,9 @@ export function planRecheck(input: RecheckPlanInput): RecheckPlan {
     class: classification.class,
     evidence: classification.truncated
       ? `GitHub truncated the delta at ${classification.files.length} file(s) — the unseen remainder may hold changes this review has not seen`
-      : `${classification.significant.length} changed file(s) this review has not seen`,
+      : classification.diverged
+        ? "the compared range is not linear (a force push or a rebase since the reviewed head) — GitHub listed its files against their merge base, not the change since the review"
+        : `${classification.significant.length} changed file(s) this review has not seen`,
     classification,
   };
 }
@@ -886,19 +963,46 @@ export function recheckDecisionFile(pr: number, headSha: string): string {
 export const RECHECK_FILE_RE = /^pr-(\d+)-recheck-([0-9a-f]{7,40})\.json$/i;
 
 /** The runaway-guard identity of one recheck question: (trigger, head, ci
- * conclusion, base target). Shared by runRecheck's claim and the reconcile
- * backstop's has-this-been-asked check. */
+ * conclusion, base range). Shared by runRecheck's claim and the reconcile
+ * backstop's has-this-been-asked check. A base advance's evidence is its
+ * range, `<before>..<after>`: two pushes that end at one commit (a push, a
+ * rewind, the same commit pushed again) are two questions, and a trivial
+ * answer for one range does not answer the other. A redelivered advance has
+ * the same range, so it is still asked once. */
 export function recheckFingerprint(
   req: {
     trigger: RecheckTrigger;
     head_sha?: string;
     ci?: { conclusion?: string | null } | null;
-    base?: { after?: string } | null;
+    base?: { before?: string; after?: string } | null;
   },
   headOverride?: string,
 ): string {
   const head = headOverride ?? req.head_sha ?? "";
-  return [req.trigger, head, req.ci?.conclusion ?? "", req.base?.after ?? ""].join(":");
+  const base = req.base
+    ? req.base.before
+      ? `${req.base.before}..${req.base.after ?? ""}`
+      : (req.base.after ?? "")
+    : "";
+  return [req.trigger, head, req.ci?.conclusion ?? "", base].join(":");
+}
+
+/** What a classified delta's file list does not show, over the range it was
+ * read from — undefined when the list is the whole delta, or the range is one
+ * commit (nothing can be missing from it). */
+export function deltaGap(
+  classification: DeltaClassification,
+  range: { from: string; to: string },
+): DeltaGap | undefined {
+  if (range.from.toLowerCase() === range.to.toLowerCase()) return undefined;
+  const why = classification.unread
+    ? "unread"
+    : classification.truncated
+      ? "truncated"
+      : classification.diverged
+        ? "diverged"
+        : null;
+  return why ? { why, from: range.from, to: range.to } : undefined;
 }
 
 /** Fallback renderer (stub-wired daemon, unit tests): the order as JSON. */
@@ -1065,6 +1169,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     store.oweBaseRecheck(req.pr, req.base, cause, baseRecheckRetryMs);
     store.logEvent("recheck_base_owed", req.pr, {
       branch: req.base.branch,
+      before: req.base.before,
       after: req.base.after,
       reason: plan.action === "noop" ? plan.reason : plan.action,
       cause,
@@ -1081,6 +1186,17 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
 
   if (!cfg.recheck.enabled || !triggerEnabled(cfg, req.trigger))
     return done({ action: "noop", reason: "disabled", class: "empty" });
+  // A base advance without its range cannot be compared: refuse it loudly
+  // rather than classify the wrong commits.
+  if (req.trigger === "base_advance" && !req.base) {
+    store.logAnomaly(
+      "recheck_base_range_missing",
+      req.pr,
+      null,
+      "base_advance recheck requested without its before/after range — refused",
+    );
+    return done({ action: "noop", reason: "no-delta-source", class: "empty" });
+  }
   // Cheapest refusal first: ping-pong owns the author reply.
   if (req.trigger === "author_reply")
     return done(planRecheck({ ...emptyPlanInput(req), standing: "APPROVE" }));
@@ -1102,7 +1218,11 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
 
   const head = req.head_sha || row.head_sha;
   if (head.toLowerCase() !== row.head_sha.toLowerCase())
-    return done({ action: "noop", reason: "stale-head", class: "empty" });
+    return done({
+      action: "noop",
+      reason: (await rowLagsHead(deps, req, head)) ? "head-unobserved" : "stale-head",
+      class: "empty",
+    });
   const lastReviewed = mark!.head_sha;
   // Refuse before spending a single API call on a head we already decided.
   if (unchangedHeadNoop(req.trigger, head, lastReviewed, req.ci))
@@ -1145,8 +1265,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     const owed = req.trigger === "base_advance" && req.base !== undefined && !askUnread;
     if (owed && req.base) {
       store.oweBaseRecheck(req.pr, req.base, String(err), baseRecheckRetryMs);
-      owedAt =
-        store.owedBaseRecheck(req.pr, req.base.branch, req.base.after)?.next_attempt_at ?? "";
+      owedAt = store.owedBaseRecheck(req.pr, req.base)?.next_attempt_at ?? "";
     }
     store.logEvent("recheck_delta_failed", req.pr, {
       trigger: req.trigger,
@@ -1176,14 +1295,14 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
   }
 
   // Conflict resolutions are never trivial: ask git which files in this
-  // delta's merges were hand-resolved.
-  const resolvedFiles = await verifyMerges(
-    store,
-    deps.resolvedFilesInMerges,
-    range.from,
-    range.to,
-    req.pr,
-  );
+  // delta's merges were hand-resolved. A base advance's merges are the base
+  // branch's own — none is a resolution of this PR's, and the files the
+  // advance changed that the PR owns are already judged on their content —
+  // so it asks nothing.
+  const resolvedFiles =
+    req.trigger === "base_advance"
+      ? []
+      : await verifyMerges(store, deps.resolvedFilesInMerges, range.from, range.to, req.pr);
 
   const plan = planRecheck({
     trigger: req.trigger,
@@ -1205,13 +1324,16 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
   // When the delta itself upholds (empty/trivial), the never-posted approval
   // moves with the head, so green CI at the NEW head releases it. A
   // significant delta carries only after the session's explicit uphold
-  // (watcher below).
+  // (watcher below). Only a delta read over the reviewed head's range speaks
+  // for the head: a base advance compared two base commits, so its trivial
+  // answer leaves the PR's own unanswered push where it was.
   if (plan.action === "noop") {
     if (
       (plan.reason === "empty-delta" || plan.reason === "trivial-delta") &&
       head !== lastReviewed
     ) {
-      carryWithheldMark(store, req.pr, head, `recheck-noop:${plan.reason}`, log);
+      if (req.trigger !== "base_advance")
+        carryWithheldMark(store, req.pr, head, `recheck-noop:${plan.reason}`, log);
       // A trivial/empty answer is terminal for this head: claim it, so the
       // reconcile backstop (below in reconcile.ts) never re-classifies the
       // same question every sweep. No wake goes out, so no receipt token can
@@ -1239,6 +1361,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
       classification: plan.classification,
     });
 
+  const gap = deltaGap(plan.classification, range);
   const order: RecheckOrder = {
     pr: req.pr,
     title: row.title,
@@ -1254,6 +1377,9 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
         ? `the base branch \`${req.base.branch}\` advanced ${range.from.slice(0, 12)}→${range.to.slice(0, 12)}; ${plan.evidence}`
         : plan.evidence,
     files: plan.classification.files,
+    // A list that is not the whole delta marks what it does not show for
+    // review: the session is limited to what the order marks.
+    ...(gap ? { delta_gap: gap } : {}),
     resolved_files: resolvedFiles,
     decision_file: recheckDecisionFile(req.pr, head),
     issued_at: now().toISOString(),
@@ -1298,10 +1424,22 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
       );
     if (standingVerdict(store.reviewedHead(req.pr)) !== "APPROVE")
       return done({ action: "noop", reason: "no-standing-approval", class: "empty" });
+    // A close that landed while the reads ran: a closed PR is asked nothing.
+    if (store.getPr(req.pr)?.state === "closed")
+      return done({ action: "noop", reason: "pr-not-open", class: "empty" });
     // A pause that landed while the reads ran: a push question is asked again
-    // by the reconcile backstop once it lifts.
+    // by the reconcile backstop once it lifts; a CI or base-advance question
+    // is claimed and its nudge held until the resume (`deferWhilePaused`).
     if (req.trigger === "push" && store.getPr(req.pr)?.paused)
       return done({ action: "noop", reason: "paused", class: "empty" });
+    // A drain that began while the reads ran refuses the nudge exactly as one
+    // already standing did: nothing claimed, nothing published. The question
+    // comes back the way the early refusal's does — the reconcile backstop
+    // re-raises a push, an inbox delivery the drain interrupted is not
+    // completed and runs again after the lift, and an owed base advance stays
+    // owed. Read in the same synchronous stretch as the claim below.
+    if (store.drainState().draining)
+      return done({ action: "noop", reason: "draining", class: "empty" });
     claimed = store.db.transaction(() => {
       if (
         !store.claimRecheck(req.pr, fingerprint, {
@@ -1388,7 +1526,25 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
   return { ...plan, delivered, order };
 }
 
-function triggerEnabled(cfg: Config, trigger: RecheckTrigger): boolean {
+/**
+ * Is a trigger's head, which the PR row does not hold, the PR's live head the
+ * row has not observed yet (rather than an obsolete one)? Asked only of an
+ * adverse CI result — nothing else asks that question again; a push and a
+ * benign result have the reconcile push backstop — and answered by GitHub's
+ * live head: the row lagging proves nothing. A head read that fails is
+ * "maybe", so the result is kept, not dropped.
+ */
+async function rowLagsHead(deps: RecheckDeps, req: RecheckRequest, head: string): Promise<boolean> {
+  if (req.trigger !== "ci" || !ciIsAdverse(req.ci?.conclusion) || !deps.adapter.getPr) return false;
+  try {
+    return (await deps.adapter.getPr(req.pr)).head_sha.toLowerCase() === head.toLowerCase();
+  } catch (err) {
+    (deps.log ?? ((): void => {}))(`recheck: #${req.pr} live head unreadable`, err);
+    return true;
+  }
+}
+
+export function triggerEnabled(cfg: Config, trigger: RecheckTrigger): boolean {
   switch (trigger) {
     case "push":
       return cfg.recheck.on_push;
@@ -1512,9 +1668,10 @@ export async function retryOwedBaseRechecks(deps: RecheckDeps): Promise<number> 
     if (store.drainState().draining) break;
     const advance = { branch: owed.branch, before: owed.before_sha, after: owed.after_sha };
     const settle = (why: string): void => {
-      store.settleBaseRecheck(owed.pr, owed.branch, owed.after_sha);
+      store.settleBaseRecheck(owed.pr, advance);
       store.logEvent("recheck_base_owed_settled", owed.pr, {
         branch: owed.branch,
+        before: owed.before_sha,
         after: owed.after_sha,
         attempts: owed.attempts,
         why,
@@ -1638,7 +1795,9 @@ export interface RecheckWatcherDeps {
  * Consumes `verdict/pr-<n>-recheck-<head12>.json`. It touches GitHub not at
  * all: on `uphold` there is nothing to say, and on `request_changes` the
  * session has already posted the review through the gated scripts — the daemon
- * only moves the lifecycle state.
+ * only moves the lifecycle state, and only on the post route's record that
+ * this change request went out (`changeRequestLanded`): a decision whose
+ * review never reached GitHub moves nothing.
  *
  * Neither outcome moves the reviewed-head mark to a new head. The mark
  * records what was really REVIEWED and posted; an upheld recheck posted
@@ -1796,11 +1955,38 @@ export class RecheckWatcher {
     );
   }
 
+  /**
+   * Whether this decision's change request reached GitHub (or, in a dry-run
+   * install, the gate's record): a REQUEST_CHANGES the daemon's post route
+   * sent at the decision's head after the question at that head was first
+   * asked. A post at the same head is not enough. A recheck held behind a
+   * round is delivered on that round's own worker and posts under the
+   * round's key, so once the round had posted, the round's receipt answered
+   * the change request and nothing was sent; a guard's refusal sends nothing
+   * either. Neither leaves this record.
+   */
+  private changeRequestLanded(pr: number, head: string): boolean {
+    const { store } = this.deps;
+    const asked = store
+      .rechecksFor(pr)
+      .find((claim) => claim.head_sha.toLowerCase() === head.toLowerCase());
+    return store.reviewPostLanded(pr, {
+      event: "REQUEST_CHANGES",
+      head_sha: head,
+      since: asked?.created_at ?? null,
+    });
+  }
+
   private superseded(pr: number, head: string): boolean {
     const { store } = this.deps;
     const mark = store.reviewedHead(pr);
-    if (!mark || mark.head_sha.toLowerCase() === head.toLowerCase()) return false;
-    if (mark.head_sha.toLowerCase() === store.getPr(pr)?.head_sha.toLowerCase()) return true;
+    if (!mark) return false;
+    // A decision at the head the mark already stands on (an adverse CI result,
+    // a base advance) is superseded only by a review completed after its
+    // question was asked; below, the claim's age decides for every head.
+    const sameHead = mark.head_sha.toLowerCase() === head.toLowerCase();
+    if (!sameHead && mark.head_sha.toLowerCase() === store.getPr(pr)?.head_sha.toLowerCase())
+      return true;
     const claims = store
       .rechecksFor(pr)
       .filter((claim) => claim.head_sha.toLowerCase() === head.toLowerCase());
@@ -1861,6 +2047,22 @@ export class RecheckWatcher {
           file: name,
           head_sha: d.head_sha,
         });
+        this.archive(name);
+        return true;
+      }
+      if (d.outcome === "request_changes" && !this.changeRequestLanded(pr, d.head_sha)) {
+        // Nothing of this decision reached GitHub, so nothing of it applies:
+        // what stands there is the review that stood before, and the
+        // lifecycle, the mark, the withheld approval and the findings rows
+        // all stay as that review left them.
+        this.deps.store.logEvent("recheck_change_request_unposted", pr, {
+          file: name,
+          head_sha: d.head_sha,
+          reason: d.reason ?? null,
+        });
+        this.deps.log?.(
+          `recheck: #${pr} request_changes at ${d.head_sha.slice(0, 7)} has no posted change request — the PR stays where its posted review left it`,
+        );
         this.archive(name);
         return true;
       }

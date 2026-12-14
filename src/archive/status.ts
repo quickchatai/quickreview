@@ -1,5 +1,5 @@
 import { isObj } from "./admission.js";
-// status.json `archive` (docs/archiving.md §11): the closed-PR
+// status.json `archive`: the closed-PR
 // archiver as a person reads it — `qcr status`'s one line, `qcr archive
 // status`. The block is the WRITER's promise; `readArchiveStatus` is total
 // over whatever JSON is there and answers absent / unreadable / read, never a
@@ -80,7 +80,7 @@ export interface ArchiveDisk {
   headroom: number;
 }
 
-/** The DB phase (docs/archiving.md §9): what the last run of the
+/** The DB phase: what the last run of the
  * event and delivery mover did, and the archive databases. Null until the
  * DB phase has run (never in plan mode). */
 export interface ArchiveDbStatus {
@@ -105,7 +105,7 @@ export interface ArchiveDbStatus {
   months_sealed: number;
 }
 
-/** The file phase (docs/archiving.md §7): what the last run of
+/** The file phase: what the last run of
  * the per-PR archiver did. Null until it has run (never in plan mode). */
 export interface ArchiveFilesStatus {
   last_run_at: string;
@@ -128,7 +128,7 @@ export interface ArchiveFilesStatus {
   verify_failures: number;
 }
 
-/** One store's last pass (docs/archiving.md §5): the overseer's
+/** One store's last pass: the overseer's
  * non-current transcripts (`overseer`), pi's global session store
  * (`pi_global`). Null until that store's pass has run (never in plan mode). */
 export interface ArchiveStoreStatus {
@@ -181,6 +181,8 @@ export interface ArchiveStatus {
   /** Free bytes on both mounts at the last check, and the headroom kept. */
   disk: ArchiveDisk | null;
   verify_failures_24h: number | null;
+  /** `pending`: reopened PRs whose archived files are not back and whose
+   * restore is not running in the daemon. */
   restores: { pending: number; done: number; failed: number } | null;
   /** Closed PRs past the window that the rule holds: a count, the first 20. */
   held_prs: { count: number; first: Array<{ pr: number; reason: string }> } | null;
@@ -625,7 +627,7 @@ export function livePhrase(s: ArchiveStatus): string {
 
 /** How many reopened PRs wait for their archived files to come back, and
  * who will bring them: in mode `on` a birth or the next tick; in any other
- * mode nothing does (§8.3), so the phrase names the verb. ""
+ * mode nothing does, so the phrase names the verb. ""
  * when none waits (or restores could not be counted). */
 export function pendingRestorePhrase(s: ArchiveStatus): string {
   const n = s.restores?.pending ?? 0;
@@ -636,7 +638,7 @@ export function pendingRestorePhrase(s: ArchiveStatus): string {
 }
 
 /**
- * What in the archive block needs a PERSON (docs/archiving.md §11) — the
+ * What in the archive block needs a PERSON — the
  * board's banner and the companion's view: held for disk (low, or UNKNOWN), a
  * restore that failed, a reopened PR no tick or birth will restore (mode not
  * `on`; until it is restored its archived receipts read UNKNOWN and its
@@ -655,10 +657,14 @@ export function archiveAttention(s: ArchiveStatus): string[] {
     );
   if (s.verify_failures_24h !== null && s.verify_failures_24h >= 3)
     out.push(`${s.verify_failures_24h} VERIFY FAILURES in 24h`);
-  if (s.live?.over_cap)
+  if (s.live?.over_cap) {
+    const { bytes, cap_bytes: cap } = s.live;
     out.push(
-      `worker logs ${fmtBytes(s.live.bytes)} past the ${fmtBytes(s.live.cap_bytes ?? 0)} cap (state/live + state/lens)`,
+      cap === null
+        ? `worker logs at ${fmtBytes(bytes)}, over their cap (state/live + state/lens)`
+        : `worker logs at ${fmtBytes(bytes)}, ${fmtBytes(Math.max(0, bytes - cap))} past the ${fmtBytes(cap)} cap (state/live + state/lens)`,
     );
+  }
   return out;
 }
 

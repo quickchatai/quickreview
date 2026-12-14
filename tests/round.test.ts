@@ -482,6 +482,75 @@ describe("prepareRound", () => {
   });
 });
 
+describe("prepareRound and an earlier attempt", () => {
+  // Every task dir a round sanctions for launch_plan is cleared before the
+  // round writes: a stale optional or sweep task of an earlier attempt would
+  // launch as this round's.
+  // MUTATION: drop "tasks-optional" or "tasks-sweep" from the cleared dirs in
+  // prepareRound — the stale task survives and this fails.
+  it("clears every sanctioned task dir of an earlier attempt", () => {
+    const outDir = join(tmp, "out-stale-dirs");
+    for (const dir of ["tasks", "tasks-optional", "tasks-sweep", "tasks-post"]) {
+      mkdirSync(join(outDir, dir), { recursive: true });
+      writeFileSync(join(outDir, dir, "09-stale.md"), "stale");
+    }
+    prepareRound(
+      {
+        root: mkRoot(tmp, "root-stale-dirs"),
+        agentDir: join(tmp, "agent"),
+        tree: mkTree(tmp, "tree-stale-dirs"),
+        files: FILES,
+        target: TARGET,
+        outDir,
+        cfg: benchConfig(""),
+        ecosystem: ecosystemFor("none"),
+        timeoutMs: 10 * 60_000,
+        prompts: {
+          system: "system",
+          order: "order",
+          plannedLenses: [],
+          passPlan: [],
+          taskFiles: [],
+        },
+      },
+      undefined,
+    );
+    for (const dir of ["tasks", "tasks-optional", "tasks-sweep", "tasks-post"])
+      expect(existsSync(join(outDir, dir, "09-stale.md"))).toBe(false);
+  });
+
+  // MUTATION: drop LENS_LEDGER_FILE from the cleared files in prepareRound -
+  // the stale ledger stays and this fails.
+  it("clears the earlier attempt's lens ledger so its cost is not this attempt's", () => {
+    const outDir = join(tmp, "out-ledger");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "lens-ledger.jsonl"), '{"stale":true}\n');
+    prepareRound(
+      {
+        root: mkRoot(tmp, "root-ledger"),
+        agentDir: join(tmp, "agent"),
+        tree: mkTree(tmp, "tree-ledger"),
+        files: FILES,
+        target: TARGET,
+        outDir,
+        cfg: benchConfig(""),
+        ecosystem: ecosystemFor("none"),
+        timeoutMs: 10 * 60_000,
+        prompts: {
+          system: "system",
+          order: "order",
+          plannedLenses: [],
+          passPlan: [],
+          taskFiles: [],
+          extraFiles: [],
+        },
+      },
+      undefined,
+    );
+    expect(existsSync(join(outDir, "lens-ledger.jsonl"))).toBe(false);
+  });
+});
+
 describe("runRound and a stop", () => {
   /** A round spec under `id`, stopped by `signal`. */
   const stopSpec = (id: string, signal: AbortSignal): RoundSpec => {

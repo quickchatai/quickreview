@@ -10,7 +10,7 @@
 import type { WhyPayload } from "../cli.js";
 import type { TuiConfig } from "../config.js";
 import type { AlertBadge } from "./alerts.js";
-import type { MessageOutcome } from "./msg.js";
+import { prOfSession, type MessageOutcome } from "./msg.js";
 import {
   boardBarHeight,
   boardKeys,
@@ -23,7 +23,7 @@ import {
 import { barHitKey, NO_LIVE_KEYS, registeredKeys, type LiveKeys } from "./cmdbar.js";
 import { decodeInputKey, decodeKey, type BoardKey } from "./keys.js";
 import type { Tab } from "./tabs.js";
-import { visiblePrs, type BoardFilter } from "./filters.js";
+import { isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { formatEvent, moveSelection, reselect, type EventLine } from "./model.js";
 import { TripleCtrlC } from "./chord.js";
 import { MOUSE_OFF, MOUSE_ON, MouseDecoder, hitTest, type MouseEvent, type Zone } from "./mouse.js";
@@ -36,6 +36,7 @@ import {
   cleanCopiedBlock,
   cloneFrame,
   composeColumn,
+  dropLastGrapheme,
   fit,
   sliceDisplay,
   spliceDisplay,
@@ -47,7 +48,13 @@ import { PiMirror } from "./pipane.js";
 import { TranscriptViewer, paneSurface, surfaceSession, type PaneSurface } from "./viewer.js";
 import type { ControlOutcome, ControlRequest } from "./livecontrol.js";
 import type { Command } from "../commands.js";
-import { newViewerInput, viewerInputKey, type ViewerInput } from "./viewerinput.js";
+import {
+  newViewerInput,
+  releaseViewerInput,
+  restoreDraft,
+  viewerInputKey,
+  type ViewerInput,
+} from "./viewerinput.js";
 import { PANE_ESCAPE, isEndKey, keysToTmux } from "./termmirror.js";
 import { Poller } from "./poll.js";
 import { parseRoundProgress } from "@quickchatai/pi-quickreview/src/round-progress.js";
@@ -93,6 +100,13 @@ export interface TabHooks {
    * keystroke. Derived from the tab's state, never a constant.
    */
   keys: (app: App) => LiveKeys;
+  /**
+   * The companion column has just taken the keyboard from this tab. A
+   * confirmation armed on "any other key cancels" is cancelled here: the
+   * keys typed next go to pi, and the tab must not wait, armed, for the
+   * operator to come back and press its confirm key meaning something else.
+   */
+  blur?: (app: App) => void;
 }
 
 export interface AppHooks {
@@ -124,9 +138,13 @@ export interface AppHooks {
   /** The board's `I` — ask the companion to run its setup skill
    * (an inject into its own column, src/tui/setupentry.ts) and focus it. */
   setup?: (app: App) => void;
-  /** Open a URL in the user's browser (default: xdg-open, detached). */
-  openUrl?: (url: string) => void;
-  /** First-launch marker (read, write). Default: state/tui-help-shown. */
+  /** Open a URL in the user's browser (default: xdg-open, detached). `false`
+   * means it did not open it and has said why on the notice line
+   * (src/tui/openurl.ts `browserOpenerFor`); callers go through
+   * `App.openInBrowser`, which then claims nothing. */
+  openUrl?: (url: string) => boolean | void;
+  /** First-launch marker (read, write); `index.ts` keeps it at
+   * `tuiHelpMarker()`. A throw from either is absorbed by run(). */
   helpSeen?: { get(): boolean; set(): void };
   /** Called after every poll and every events refresh — the ambient
    * feed writer hangs off this (daemon-owned cadence). */
@@ -135,7 +153,8 @@ export interface AppHooks {
    * that startup (build/up/rollover/spawn) and focus the column on success. */
   companionEnsure?: (app: App) => Promise<void>;
   /** Start ./scripts/deploy.sh release <version> after the deploy tab has
-   * engaged the daemon drain and observed a fresh zero-running-round snapshot.
+   * engaged the daemon drain and observed a fresh zero-running-round snapshot,
+   * on the VM this app reads (`deployHost(app.cfg)`, the one it drained).
    * Streams output back into the tab; the handle aborts a stuck release. */
   deployRun?: (
     app: App,
@@ -216,7 +235,8 @@ export class App {
   private selectedPr: number | undefined;
   private detailSeq = 0;
   private progressSeq = 0;
-  private eventsSeq = 0;
+  /** An events read is in flight: a poll that finds one lets it answer. */
+  private eventsReading = false;
   /** Stale-while-revalidate detail cache: paint the last known payload
    * instantly on selection, refresh over ssh behind it. */
   private readonly detailCache = new Map<number, { payload: WhyPayload; fetched_at: number }>();
@@ -290,8 +310,21 @@ export class App {
 
   /** A round (or an answer) is running for the PR: the viewer's ⏎ steers it. */
   private roundRunning(pr: number): boolean {
-    const runtime = this.runtimeOf(pr);
-    return runtime === "worker" || runtime === "answer";
+    return this.runningRound(pr) !== undefined;
+  }
+
+  /** What is running for the PR, as a token that changes when another round
+   * or answer starts — an abort confirmed for one must never reach the next.
+   * Undefined: nothing runs. An answer carries no round: its token is the
+   * command it serves (status.json `current_answer`), or the runtime alone
+   * from an older daemon that does not name it. */
+  private runningRound(pr: number): string | undefined {
+    const row = this.view.snapshot?.prs.find((p) => p.number === pr);
+    if (row?.runtime === "answer")
+      return row.current_answer ? `answer:${row.current_answer.command_id}` : "answer";
+    if (row?.runtime !== "worker") return undefined;
+    const round = row.current_round;
+    return round ? `${row.runtime}:r${round.round_no}@${round.started_at}` : row.runtime;
   }
 
   /** The viewer's input line per PR: a draft survives moving to another PR. */
@@ -305,9 +338,10 @@ export class App {
     return pr !== undefined && this.surfaceOf(pr).kind === "viewer";
   }
 
-  /** Read the PR pane's source now: the transcript logs or the tmux capture. */
+  /** Read the PR pane's source now: the transcript logs or the tmux capture.
+   * An offered row has neither: nothing is read for it. */
   private refreshPane(pr: number | undefined): Promise<void> {
-    if (pr === undefined) return Promise.resolve();
+    if (pr === undefined || this.isOffered(pr)) return Promise.resolve();
     return this.viewerOn(pr) ? this.viewer.refresh(pr) : this.pi.refresh(pr);
   }
 
@@ -333,6 +367,11 @@ export class App {
   /** Whether that pane was the viewer when it took the keyboard: a PR whose
    * runtime flips surface under the operator's hands gets the keyboard back. */
   private piFocusViewer = false;
+  /** The pi terminal the pane mirrored when it took the keyboard (undefined
+   * for the viewer). Keys are typed into THAT session: a PR whose debug round
+   * became a takeover, or the reverse, has a different pi behind the same
+   * pane, and keys typed at one never reach the other. */
+  private piFocusSession: PiTerminalSession | undefined;
   /** While focused the capture runs far faster than the poll tick, so typing
    * echoes back at something close to terminal speed. */
   private piTimer: NodeJS.Timeout | undefined;
@@ -345,6 +384,7 @@ export class App {
     if (this.view.piFocus && this.piFocusPr === pr) return;
     this.piFocusPr = pr;
     this.piFocusViewer = this.viewerOn(pr);
+    this.piFocusSession = this.sessionFor(pr);
     this.view.piFocus = true;
     this.sidebar?.blur(); // one keyboard owner at a time
     this.syncPiPane();
@@ -365,8 +405,13 @@ export class App {
     if (this.piTimer) clearInterval(this.piTimer);
     this.piTimer = undefined;
     if (!this.view.piFocus) return;
+    // A pending abort prompt was asked of this keyboard: it goes with it.
+    const held = this.piFocusPr;
+    const line = held !== undefined ? this.viewerInputs.get(held) : undefined;
+    if (held !== undefined && line) this.viewerInputs.set(held, releaseViewerInput(line));
     this.view.piFocus = false;
     this.piFocusPr = undefined;
+    this.piFocusSession = undefined;
     this.syncPiPane();
     if (notice !== undefined) this.view.noticeLine = notice;
     this.selectPane(this.selectedPr); // follow resumes where the list is
@@ -385,6 +430,9 @@ export class App {
     if (pr === undefined) return;
     const groups = keysToTmux(buf);
     if (groups.length === 0) return;
+    // The terminal these keys were typed at, fixed now, not when their turn in
+    // the queue comes: by then the PR's runtime may name another pi.
+    const typedInto = this.piFocusSession;
     if (this.paneOffset(pr) !== 0) {
       this.setPaneOffset(pr, 0);
       this.syncPiPane();
@@ -402,12 +450,19 @@ export class App {
       .then(async () => {
         for (const parts of groups) {
           if (this.paneSendDropped) return;
-          // Only a pi terminal takes keys. A PR whose debug round or takeover
-          // ended under the operator's hands has none: drop, and say so.
+          // Only the pi terminal the keys were typed at takes them. A PR whose
+          // debug round or takeover ended under the operator's hands has none,
+          // and one whose debug round became a takeover (or the reverse) has
+          // a different pi behind the same pane: drop, and say so.
           const session = this.sessionFor(pr);
-          if (session === undefined) {
+          if (session === undefined || typedInto === undefined) {
             this.paneSendDropped = true;
             this.notice(`✖ #${pr}: no pi terminal any more — input dropped`);
+            return;
+          }
+          if (session !== typedInto) {
+            this.paneSendDropped = true;
+            this.notice(`✖ #${pr}: ${typedInto} is now ${session} — input typed at it dropped`);
             return;
           }
           const res = await this.ssh(this.cfg.ssh_host, sendKeysArgv(this.cfg, session, parts), {
@@ -503,14 +558,47 @@ export class App {
     this.input.resume();
     this.input.on("data", this.onData);
     this.out.on("resize", this.onResize);
-    if (this.hooks.helpSeen && !this.hooks.helpSeen.get()) {
+    // The first-launch key map is a convenience, and its marker is a file:
+    // one that cannot be read shows the map, one that cannot be written shows
+    // it again next launch — neither is ever a TUI that does not open.
+    const helpSeen = this.hooks.helpSeen;
+    let seen = true;
+    try {
+      seen = helpSeen?.get() ?? true;
+    } catch {
+      seen = false;
+    }
+    if (!seen) {
       this.view.help = true;
-      this.hooks.helpSeen.set();
+      try {
+        helpSeen?.set();
+      } catch {
+        /* unwritable marker: the key map shows again next launch */
+      }
     }
     this.repaint();
+    // Work that had to wait for the first frame, now that it is written.
+    for (const fn of this.firstFrameQueue.splice(0)) {
+      try {
+        fn();
+      } catch {
+        /* a deferred start reports itself; it never breaks the TUI's start */
+      }
+    }
     this.poller.start();
     await new Promise<void>((resolve) => (this.quitResolve = resolve));
     this.teardown();
+  }
+
+  private readonly firstFrameQueue: Array<() => void> = [];
+
+  /** Run `fn` right after run() paints the first frame — at once when that
+   * has happened. For work wired in phase 0 that is external (a command, a
+   * spawn, a remote read) or writes a notice: nothing of the kind may precede
+   * the first frame (AGENTS.md invariant 9; tests/tui-startup.test.ts). */
+  whenPainted(fn: () => void): void {
+    if (this.started) fn();
+    else this.firstFrameQueue.push(fn);
   }
 
   /** Set once teardown has restored the terminal. From then on nothing may
@@ -639,11 +727,18 @@ export class App {
   /** True while something other than the board owns the terminal or holds
    * unsaved user input. Used to REFUSE a remote-driven action (index.ts), so
    * it never fights the operator for the keyboard. The hot reload deliberately
-   * does NOT consult it — every build reloads (see reload.ts). */
+   * does NOT consult it — every build reloads (see reload.ts).
+   *
+   * A modal counts — the help overlay (the key map) and the quit prompt: each
+   * owns the NEXT keystroke as its answer, so an action's synthesized key
+   * would only dismiss help or answer the prompt, and the action would read
+   * as done when nothing happened. */
   isBusy(): boolean {
     return (
       this.suspended ||
       this.view.inputBox !== undefined ||
+      this.view.help ||
+      this.view.confirmQuit === true ||
       this.view.piFocus === true ||
       this.sidebar?.focused === true
     );
@@ -676,7 +771,9 @@ export class App {
       this.view.dryRun = snap.dry_run;
       const sorted = visiblePrs(this.view);
       this.view.selected = reselect(sorted, this.selectedPr, this.view.selected);
-      this.selectedPr = sorted[this.view.selected]?.number;
+      // A selected PR that closed moves the selection to the next row: what
+      // belonged to it goes, as on every other route the selection moves by.
+      this.pointAt(sorted[this.view.selected]?.number);
     }
     this.view.health = this.poller.health();
     void this.refreshEvents();
@@ -686,11 +783,14 @@ export class App {
     if (this.tab === "board" && !this.suspended) void this.refreshProgress();
     // A PR whose runtime flipped the pane's surface under a focused keyboard
     // (a worker round ended, a debug round began) hands it back: the same
-    // keys would now mean something else.
+    // keys would now mean something else. So does one whose pi terminal is
+    // another session now (a debug round became a takeover, or the reverse):
+    // the keys would reach a pi the operator was not typing at.
     if (
       this.view.piFocus &&
       this.piFocusPr !== undefined &&
-      this.viewerOn(this.piFocusPr) !== this.piFocusViewer
+      (this.viewerOn(this.piFocusPr) !== this.piFocusViewer ||
+        this.sessionFor(this.piFocusPr) !== this.piFocusSession)
     )
       this.blurPiPane(
         `#${this.piFocusPr}'s pane changed what it shows — keyboard back on the board`,
@@ -707,9 +807,19 @@ export class App {
   }
 
   private async refreshEvents(): Promise<void> {
-    const seq = ++this.eventsSeq;
-    const res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
-    if (this.stopped || !res.ok || seq !== this.eventsSeq) return; // a newer read superseded this one
+    // One read at a time. Starting one every tick and keeping only the newest
+    // answer discarded EVERY answer while a read took longer than a tick, and
+    // the strip never moved; with one in flight there is no newer read for an
+    // older answer to overwrite either.
+    if (this.eventsReading) return;
+    this.eventsReading = true;
+    let res: Awaited<ReturnType<SshRunner>>;
+    try {
+      res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
+    } finally {
+      this.eventsReading = false;
+    }
+    if (this.stopped || !res.ok) return;
     try {
       const parsed = JSON.parse(res.stdout) as {
         events: Array<{ ts: string; kind: string; pr: number | null; payload: string | null }>;
@@ -752,10 +862,12 @@ export class App {
   }
 
   /** Read the selected PR's detail. Served from cache at once; the fetch is
-   * skipped while the cache is fresh, unless `force` (the operator's `r`). */
+   * skipped while the cache is fresh, unless `force` (the operator's `r`).
+   * An offered row has no detail to read — `why` would reach GitHub for a
+   * pane that shows the PR list's own fields. */
   async refreshDetail(opts: { force?: boolean } = {}): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    if (pr === undefined || this.isOffered(pr)) return;
     const cached = this.detailCache.get(pr);
     const now = Date.now();
     if (cached) {
@@ -790,7 +902,8 @@ export class App {
 
   private async refreshProgress(): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    // An offered row has no round to report on.
+    if (pr === undefined || this.isOffered(pr)) return;
     const seq = ++this.progressSeq;
     const res = await this.ssh(this.cfg.ssh_host, progressArgv(this.cfg, pr), { timeoutMs: 3_000 });
     if (seq !== this.progressSeq || pr !== this.selectedPr) return;
@@ -834,13 +947,24 @@ export class App {
     return true;
   }
 
+  /** Point the selection at `pr`, dropping what belonged to the PR it leaves.
+   * Every route that moves the selection runs this — a key, the mouse, a
+   * filter, the companion, and a poll that finds the selected PR gone. */
+  private pointAt(pr: number | undefined): void {
+    if (pr !== this.selectedPr) {
+      this.msgDraft = undefined; // a cancelled draft belongs to the PR it was typed for
+      this.view.detailScroll = 0; // another PR's detail starts at its top
+    }
+    this.selectedPr = pr;
+    // Another PR's progress is never shown, not even while this one's read is pending.
+    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+  }
+
   /** The selection now points at `pr`: everything that shows the selected PR
    * follows it — the progress panel (another PR's is never shown), the
    * detail, and the mirrored session. */
   private selectionMoved(pr: number | undefined): void {
-    if (pr !== this.selectedPr) this.msgDraft = ""; // a cancelled draft belongs to the PR it was typed for
-    this.selectedPr = pr;
-    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+    this.pointAt(pr);
     // An offered row (not tracked yet) has no detail, round or session to
     // read: its pane is the PR list's own fields and the way to review it.
     if (pr !== undefined && this.offeredSelected()) {
@@ -851,6 +975,21 @@ export class App {
     void this.refreshDetail();
     void this.refreshProgress();
     this.followSelection();
+  }
+
+  /** The wheel over the board's detail column while the detail is longer than
+   * the column: read on through it, three lines a notch. False when the
+   * pointer is elsewhere or the detail fits (the wheel then keeps its board
+   * meaning). The geometry is the last painted frame's. */
+  private scrollDetail(x: number, y: number, delta: number): boolean {
+    const meta = this.lastFrame?.meta;
+    const listW = meta?.["listW"];
+    const bodyRows = meta?.["bodyRows"];
+    const max = meta?.["detailMax"] ?? 0;
+    if (listW === undefined || bodyRows === undefined || max <= 0) return false;
+    if (x < listW + 3 || y < 2 || y > bodyRows + 1) return false;
+    this.view.detailScroll = Math.min(Math.max(0, (this.view.detailScroll ?? 0) + delta * 3), max);
+    return true;
   }
 
   /** Move the events overlay's scroll, clamped to its lines. */
@@ -892,7 +1031,9 @@ export class App {
 
   /** The session the open input box targets; draft survives Esc. */
   private msgSession: string | undefined;
-  private msgDraft = "";
+  /** The cancelled message and the session it was typed for: Esc keeps it,
+   * and only that session's box gets it back. */
+  private msgDraft: { session: string; text: string } | undefined;
   /** When set, the input box belongs to a tab prompt (memory edits,
    * proposal-reject reasons) — submit goes here, not to sendMessage. */
   private inputSubmit: ((text: string) => void) | undefined;
@@ -900,11 +1041,27 @@ export class App {
   openMessageBox(session: string): void {
     this.msgSession = session;
     this.inputSubmit = undefined;
-    const pr = /^pr-(\d+)$/.exec(session)?.[1];
+    const pr = prOfSession(session);
     this.view.inputBox = {
       target: pr ? `#${pr} (a message to its session)` : session,
-      text: this.msgDraft,
+      text: this.msgDraft?.session === session ? this.msgDraft.text : "",
     };
+    this.repaint();
+  }
+
+  /** A quick-message that definitively did not land (refused, failed, no
+   * sender) is the session's draft again, as the viewer's input line gives
+   * its own back: into the box if it is open for that session and empty, or
+   * kept for the box's next opening. Never over a draft typed or kept since,
+   * and never once the board has moved off the PR — navigation drops a
+   * draft, and the text belonged to the PR it was typed for. */
+  private giveBackMessage(session: string, text: string): void {
+    const box = this.view.inputBox;
+    if (box && !this.inputSubmit && this.msgSession === session) {
+      if (box.text === "") box.text = text;
+    } else if (this.msgDraft === undefined && this.selectedSession() === session) {
+      this.msgDraft = { session, text };
+    } else return;
     this.repaint();
   }
 
@@ -923,7 +1080,10 @@ export class App {
         box.text += key.ch;
         break;
       case "backspace":
-        box.text = box.text.slice(0, -1);
+        // One character as the operator sees it, as the viewer's input line
+        // does: a grapheme cluster — never half a surrogate pair, a lone
+        // skin-tone modifier or half a flag.
+        box.text = dropLastGrapheme(box.text);
         break;
       case "alt-enter":
         box.text += "\n";
@@ -931,7 +1091,8 @@ export class App {
       case "escape":
         if (this.inputSubmit)
           this.inputSubmit = undefined; // tab prompts keep no draft
-        else this.msgDraft = box.text; // preserved until board navigation
+        else if (this.msgSession !== undefined)
+          this.msgDraft = { session: this.msgSession, text: box.text }; // preserved until board navigation
         this.view.inputBox = undefined;
         break;
       case "enter": {
@@ -944,10 +1105,22 @@ export class App {
           if (text.length > 0) submit(text);
           break;
         }
-        this.msgDraft = "";
+        this.msgDraft = undefined;
         if (text.length > 0 && session) {
-          if (this.hooks.sendMessage) void this.hooks.sendMessage(session, text, this);
-          else this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+          // ⏎ emptied the box at once; a message that definitively did not
+          // land comes back to retry. One that may have landed (queued,
+          // unconfirmed) does not: a retry could deliver it twice.
+          if (this.hooks.sendMessage)
+            void Promise.resolve(this.hooks.sendMessage(session, text, this)).then(
+              (outcome) => {
+                if (outcome?.state === "undelivered") this.giveBackMessage(session, text);
+              },
+              () => {},
+            );
+          else {
+            this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+            this.giveBackMessage(session, text);
+          }
         }
         break;
       }
@@ -963,8 +1136,14 @@ export class App {
   private openGithub(pr?: number): void {
     const n = pr ?? this.selectedPrNumber();
     if (n === undefined || !this.view.repo) return;
-    this.hooks.openUrl?.(prUrl(this.view.repo, n));
-    this.notice(`opened #${n} on GitHub`);
+    this.openInBrowser(prUrl(this.view.repo, n), `opened #${n} on GitHub`);
+  }
+
+  /** Hand `url` to the operator's browser and say `opened` — unless the
+   * opener did not open it, in which case its own word on why stands. */
+  openInBrowser(url: string, opened = `opened ${url}`): void {
+    if (this.hooks.openUrl?.(url) === false) return;
+    this.notice(opened);
   }
 
   /** The selected row's PR number. Public because `selectedSession()` is the
@@ -977,6 +1156,13 @@ export class App {
   /** Is the selected row an offered one (open on GitHub, not tracked yet)? */
   private offeredSelected(): boolean {
     return visiblePrs(this.view)[this.view.selected]?.offered === true;
+  }
+
+  /** Is `pr` an offered row? It has no detail, round or session to read, so
+   * the reads that follow the selection (the poll's, `r`'s, a resume's) skip
+   * it, as selecting it does. */
+  private isOffered(pr: number): boolean {
+    return visiblePrs(this.view).some((p) => p.number === pr && p.offered === true);
   }
 
   /** A PR verb on an offered row: there is no session or round to act on. */
@@ -1007,8 +1193,16 @@ export class App {
   }
 
   /** Synthesize a keypress through the normal input path — the command bar's
-   * buttons and any tab code that wants "exactly what the key would do". */
+   * buttons and any tab code that wants "exactly what the key would do".
+   *
+   * A synthesized key is a VERB, a button's. While an input box owns the
+   * keyboard the key would be typed into the draft (and `⏎` would submit
+   * it), so it is refused, and the notice says how to get the keyboard back. */
   pressKey(key: string): void {
+    if (this.view.inputBox) {
+      this.notice("an input is open — ⏎ submits, Esc cancels, then the button answers");
+      return;
+    }
     this.handleInput(Buffer.from(key, "utf8"));
   }
 
@@ -1025,7 +1219,14 @@ export class App {
    */
   liveKeys(): LiveKeys {
     if (this.tab === "board") return boardKeys(this.view);
-    return this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    const live = this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    // A live alert owns ⏎ on every tab (handleInput): a tab's own ⏎ button
+    // names where ⏎ goes now, as the board's does.
+    if (this.view.alertFocus !== true) return live;
+    return {
+      ...live,
+      bar: live.bar.map((b) => (b.key === "\r" ? { ...b, label: "⏎ companion" } : b)),
+    };
   }
 
   /** Every printable the current frame claims — the companion column gets
@@ -1036,7 +1237,7 @@ export class App {
 
   private handleMouse(ev: MouseEvent): void {
     // The quit prompt is modal for the mouse as it is for the keyboard: a
-    // click is its "any other key" (cancel), and nothing under the prompt —
+    // press is its "any other key" (cancel), and nothing under the prompt —
     // a PR row, a GitHub link, the pi pane, the companion column, a tab's
     // zones — ever sees it. Wheel, drag and release are swallowed.
     if (this.view.confirmQuit) {
@@ -1101,22 +1302,37 @@ export class App {
       return;
     }
     if (ev.kind === "release") {
-      // A press with no drag is a plain click and has already been handled;
-      // there is nothing to copy and the anchor just goes away.
+      // A press released with no drag between is a CLICK, and it acts now, at
+      // the cell it was pressed on. Acting on the press itself fired the
+      // [button] (or row, or link) a copy drag merely started from: the drag's
+      // first motion arrives after the press, too late to take it back.
+      const click = this.selection ? undefined : this.selAnchor;
       if (this.selection) this.copySelection();
       else this.selAnchor = undefined;
       this.selFrame = undefined;
       this.selPane = undefined;
+      if (click) this.handlePointer({ kind: "click", x: click.x, y: click.y });
       return;
     }
-    // A new press starts a possible selection and clears the last highlight.
+    // A press starts a possible selection and clears the last highlight. What
+    // it was — a click, or the start of a drag — is known only at release.
     if (ev.kind === "click") {
       this.selAnchor = { x: ev.x, y: ev.y };
       if (this.selection) {
         this.selection = undefined;
         this.repaint();
       }
+      return;
     }
+    this.handlePointer(ev);
+  }
+
+  /** A finished click (a press released in place — `handleMouse`) or a wheel
+   * notch: whatever it lands on answers. */
+  private handlePointer(
+    ev: Extract<MouseEvent, { kind: "click" | "wheel-up" | "wheel-down" }>,
+  ): void {
+    const cols = this.out.columns ?? 80;
     // The command bar answers first, on every tab: a click on one of its
     // buttons IS that keypress, wherever it lands. EXCEPT while an input box
     // is open — a synthesized key would be typed into the box, and [⏎]
@@ -1238,10 +1454,8 @@ export class App {
       // moves the selection (and the mirror follows it).
       if (this.view.eventsFocus) {
         this.scrollEvents(delta);
-      } else {
-        const sorted = visiblePrs(this.view);
-        this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
-        this.selectionMoved(sorted[this.view.selected]?.number);
+      } else if (!this.scrollDetail(ev.x, ev.y, delta)) {
+        this.moveBoardSelection(delta);
       }
       this.repaint();
       return;
@@ -1262,6 +1476,8 @@ export class App {
           // ⏎ does. If the pane WAS focused, the click above already handed the
           // keyboard back, and that is the whole meaning of it.
           if (paneWasFocused) return;
+          // An offered row has no session: refused here as ⏎ refuses it.
+          if (this.refuseOffered()) return;
           this.focusPiPane();
           this.repaint();
           return;
@@ -1283,7 +1499,7 @@ export class App {
         // A lens row of the progress panel, with the transcript viewer in the pane.
         const pr = this.selectedPr;
         if (!this.viewerOn(pr)) return;
-        if (this.viewer.selectLens(pr, action.lens, action.nth)) {
+        if (this.viewer.selectLens(pr, action.round, action.lens, action.nth)) {
           this.syncPiPane();
           this.repaint();
           void this.viewer.refresh(pr);
@@ -1307,10 +1523,17 @@ export class App {
       return;
     }
     if (this.suspended) return;
-    const { events, rest } = this.mouse.feed(buf);
-    for (const ev of events) this.handleMouse(ev);
-    if (rest.length === 0) return;
-    buf = rest;
+    // In the order typed: a key that came before a click in the same read
+    // acts on what was selected when it was typed, never on the clicked row.
+    for (const part of this.mouse.feed(buf).parts) {
+      if (this.suspended || this.stopped) return;
+      if (part.kind === "mouse") this.handleMouse(part.event);
+      else this.handleKeys(part.bytes);
+    }
+  }
+
+  /** The key bytes of one read, mouse reports already taken out. */
+  private handleKeys(buf: Buffer): void {
     if (this.view.inputBox) {
       this.handleMessageBoxKey(buf);
       return;
@@ -1374,10 +1597,23 @@ export class App {
     // the keyboard, and the menu you actually wanted never opens. Seeding it
     // makes `/` behave like every other printable — focus, then reach pi.
     if (raw === "/" && this.sidebar?.available()) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
+    // A live alert owns ⏎ until it is followed or dismissed, from wherever you
+    // are — before any tab's own ⏎ (the scan plan's would write a start
+    // request): the point of an alert is that the next thing you do is talk
+    // to the companion.
+    if (key.kind === "enter" && this.view.alertFocus) {
+      this.openCompanion();
+      return;
+    }
+    // Esc acknowledges a live alert from wherever you are, in one press —
+    // before a tab's own Esc (the scan plan's "back") can take the key. The
+    // key still goes on: the tab's Esc acts too, as the board's closes the
+    // events overlay in the same press.
+    if (key.kind === "escape" && this.view.alertFocus) this.view.alertFocus = false;
     // `\` is plain text for pi like any other unclaimed printable: the column
     // is always at its full width and the layout never changes shape.
     // The installed surface gets first crack at every key — including the
@@ -1399,7 +1635,7 @@ export class App {
       raw !== "\b" &&
       !(raw.length === 1 && this.registeredKeys().has(raw))
     ) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
@@ -1409,14 +1645,8 @@ export class App {
     // back, and `u` would unwedge a PR nobody was looking at. A verb with no
     // meaning on the current surface must do nothing; the printable
     // spellings are unregistered off the board, so they reach the companion
-    // column instead of dying here. The one exception is a live
-    // alert, which owns ⏎ from wherever you are.
-    if (
-      this.tab !== "board" &&
-      BOARD_ONLY_VERBS.has(key.kind) &&
-      !(key.kind === "enter" && this.view.alertFocus)
-    )
-      return;
+    // column instead of dying here. (A live alert's ⏎ was answered above.)
+    if (this.tab !== "board" && BOARD_ONLY_VERBS.has(key.kind)) return;
 
     switch (key.kind) {
       case "quit":
@@ -1435,10 +1665,8 @@ export class App {
           this.scrollEvents(delta);
           break;
         }
-        const sorted = visiblePrs(this.view);
-        this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
-        this.msgDraft = ""; // board navigation drops a cancelled draft
-        this.selectionMoved(sorted[this.view.selected]?.number);
+        this.msgDraft = undefined; // board navigation drops a cancelled draft
+        this.moveBoardSelection(delta);
         break;
       }
       case "escape":
@@ -1461,12 +1689,7 @@ export class App {
         break;
       case "attach":
       case "enter": {
-        // A live alert owns ⏎ until it is followed or dismissed — the point of
-        // an alert is that the next thing you do is talk to the companion.
-        if (key.kind === "enter" && this.view.alertFocus) {
-          this.openCompanion();
-          return;
-        }
+        // (A live alert's ⏎ was answered before the tab saw it.)
         // ⏎ on a PR row focuses the board's EMBEDDED pane. Nothing may take
         // the whole TUI (AGENTS.md invariant 10, the fixed layout). With no PR
         // selected there is nothing to focus, and nothing else to open.
@@ -1507,7 +1730,7 @@ export class App {
       case "newer":
         // `[ ]` step the viewer's streams — registered only while it is up.
         if (this.tab === "board" && this.viewerOn(this.selectedPr))
-          this.stepViewer(this.selectedPr, "stream", key.kind === "older" ? -1 : 1);
+          this.stepViewerKey(this.selectedPr, key.kind === "older" ? "[" : "]");
         return;
       case "char":
         // `< >` step the viewer's rounds.
@@ -1516,11 +1739,11 @@ export class App {
           this.tab === "board" &&
           this.viewerOn(this.selectedPr)
         ) {
-          this.stepViewer(this.selectedPr, "round", key.ch === "<" ? -1 : 1);
+          this.stepViewerKey(this.selectedPr, key.ch);
           return;
         }
         // F clears the board filter — the indicator promises it.
-        if (key.ch === "F" && this.tab === "board" && this.view.boardFilter != null) {
+        if (key.ch === "F" && this.tab === "board" && !isEmptyBoardFilter(this.view.boardFilter)) {
           this.setBoardFilter(null);
           break;
         }
@@ -1555,12 +1778,37 @@ export class App {
         : effect.kind === "message"
           ? { kind: "message", pr, text: effect.text, may_post: effect.may_post }
           : { kind: effect.kind, pr, text: effect.text };
+    // ⏎ cleared the draft at once; a send that definitively did not land
+    // gives it back to retry. One that may have landed (queued, unacked)
+    // does not: a retry could deliver it twice.
+    const giveBack = (): void => {
+      if (effect.t !== "send") return;
+      this.viewerInputs.set(pr, restoreDraft(this.viewerInputOf(pr), effect.text));
+      this.syncPiPane();
+    };
     const send = this.hooks.liveControl;
     if (!send) {
       this.view.noticeLine = `✖ ${req.kind} #${pr} not sent (no control route wired)`;
+      giveBack();
       return;
     }
-    void send(req, this).then(() => this.repaint());
+    void send(req, this).then((outcome) => {
+      if (outcome?.state === "refused" || outcome?.state === "failed") giveBack();
+      this.repaint();
+    });
+  }
+
+  /** Move the board selection through the filtered list (wheel and keys alike). */
+  private moveBoardSelection(delta: number): void {
+    const sorted = visiblePrs(this.view);
+    this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
+    this.selectionMoved(sorted[this.view.selected]?.number);
+  }
+
+  /** The one binding table for viewer stepping: `[ ]` streams, `< >` rounds. */
+  private stepViewerKey(pr: number, ch: "[" | "]" | "<" | ">"): void {
+    const what = ch === "[" || ch === "]" ? "stream" : "round";
+    this.stepViewer(pr, what, ch === "[" || ch === "<" ? -1 : 1);
   }
 
   /** Step the viewer's stream (`[ ]`) or round (`< >`) and read what it now shows. */
@@ -1581,7 +1829,8 @@ export class App {
     const raw = buf.toString("utf8");
     // The input line first: it takes text, ⏎, Alt-⏎, Alt-p and the abort
     // prompt. The navigation keys below are the line's only when it is empty.
-    const typed = viewerInputKey(this.viewerInputOf(pr), raw, this.roundRunning(pr));
+    const round = this.runningRound(pr);
+    const typed = viewerInputKey(this.viewerInputOf(pr), raw, round !== undefined, round);
     if (typed.handled) {
       this.viewerInputs.set(pr, typed.state);
       this.applyViewerEffect(pr, typed.effect);
@@ -1589,8 +1838,8 @@ export class App {
       this.repaint();
       return;
     }
-    if (raw === "[" || raw === "]") return this.stepViewer(pr, "stream", raw === "[" ? -1 : 1);
-    if (raw === "<" || raw === ">") return this.stepViewer(pr, "round", raw === "<" ? -1 : 1);
+    if (raw === "[" || raw === "]" || raw === "<" || raw === ">")
+      return this.stepViewerKey(pr, raw);
     if (raw === "\x1b[5~") this.viewer.page(pr, 1);
     else if (raw === "\x1b[6~") this.viewer.page(pr, -1);
     else if (raw === "\x1b[A") this.viewer.setOffset(pr, this.viewer.offsetFor(pr) + 1);
@@ -1631,8 +1880,18 @@ export class App {
   focusCompanion(): void {
     if (!this.sidebar) return;
     if (this.view.piFocus) this.blurPiPane();
-    this.sidebar.focus();
+    this.sidebarTakesKeyboard();
     this.repaint();
+  }
+
+  /** The one way the companion column takes the keyboard from a tab: the
+   * tab hears it first (`TabHooks.blur`), so a confirmation it armed on "any
+   * other key cancels" is cancelled by the keys that now go to pi — never
+   * left waiting for the operator's return. */
+  private sidebarTakesKeyboard(seed = ""): void {
+    if (!this.sidebar?.available()) return;
+    this.tabHooks()?.blur?.(this);
+    this.sidebar.focus(seed);
   }
 
   /**

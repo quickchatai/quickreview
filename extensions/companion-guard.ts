@@ -2,8 +2,8 @@
 //
 // The companion boundary is partly structural: no GitHub
 // WRITE credential (its token is read-only), no App key, no gh binary in the
-// image. It does hold the owner's full ssh to the VM and may deploy, and this
-// guard cannot see inside a remote shell. Three
+// image, no ssh agent, no ~/.ssh and no docker.sock (docs/host-wrapper.md). This
+// guard cannot see inside a shell command string. Three
 // bright lines would otherwise be held by PROMPT alone; this extension turns
 // them into tool_call vetoes the model cannot talk itself past:
 //
@@ -25,7 +25,8 @@
 //      `provision`, `verify`, each with or without `--dry-run`); any other
 //      mode is refused by name.
 //   3. Rule 11 — the shared checkout is other actors' desk too: `git stash`,
-//      `git reset --hard`, `git checkout --`/`git checkout .`, `git restore`
+//      `git reset --hard`, `git checkout --`/`git checkout .`/`git checkout
+//      <path>`, `git restore`
 //      (worktree-discarding form) and `git clean` destroy uncommitted work
 //      that is not recoverable from the reflog. The companion commits; it
 //      never discards.
@@ -40,8 +41,8 @@
 // sessions have their own gate, and subagent children load
 // only the global settings extensions (this rides argv) so leaves never pay
 // for this hook.
-import { readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionFactory,
@@ -51,6 +52,7 @@ import {
   shellWords,
   splitShellSegments,
 } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
+import { toolPath } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 
 export interface BashRule {
   pattern: RegExp;
@@ -145,24 +147,56 @@ export const BASH_RULES: BashRule[] = [
   },
 ];
 
-/** `git checkout <tree-ish> <path>…` without `--`: two or more operands and no
- * branch-creating or tracking option, so the extras are paths. */
-function checkoutHasPathOperands(args: string[]): boolean {
+/** The operands of `git checkout`, or null when a branch-creating or tracking
+ * option makes them a branch and its start point. */
+function checkoutOperands(args: string[]): string[] | null {
   const operands: string[] = [];
   for (const arg of args) {
     if (arg.startsWith("-")) {
-      if (/^-[bBt]|^--(orphan|track|no-track|detach)\b/.test(arg)) return false;
+      if (/^-[bBt]|^--(orphan|track|no-track|detach)\b/.test(arg)) return null;
       continue;
     }
     operands.push(arg);
   }
-  return operands.length >= 2;
+  return operands;
+}
+
+/** An operand only a path can be: it starts `/`, `./` or `../`, one of its
+ * `/`-separated parts begins with a dot, or it holds a glob character outside
+ * a `^{…}` revision. No branch or commit is spelled that way. */
+function pathShaped(operand: string): boolean {
+  if (/^\.{0,2}\//.test(operand)) return true;
+  if (operand.split("/").some((part) => part.startsWith("."))) return true;
+  return !operand.includes("{") && /[*?[]/.test(operand);
+}
+
+/** `git checkout` that restores files: two or more operands (`<tree-ish>
+ * <path>…`), or one operand that is a path — by its shape, or because it
+ * names something that exists in the checkout (`exists`, given the operand as
+ * git resolves it, under a `-C` dir when there is one). */
+function checkoutRestoresPaths(
+  args: string[],
+  exists: ((path: string) => boolean) | undefined,
+): boolean {
+  const operands = checkoutOperands(args);
+  if (operands === null) return false;
+  if (operands.length >= 2) return true;
+  const [only] = operands;
+  return only !== undefined && (pathShaped(only) || exists?.(only) === true);
+}
+
+export interface BashBlockOptions {
+  /** Whether a path, relative to the command's working directory, exists:
+   * how a lone `git checkout <operand>` is told apart from a branch switch.
+   * Omitted: only the operand's shape decides. */
+  exists?: (path: string) => boolean;
 }
 
 /** First matching bash rule's reason, or undefined when the command is fine. */
 export function bashBlockReason(
   command: string,
   rules: BashRule[] = BASH_RULES,
+  options: BashBlockOptions = {},
 ): string | undefined {
   if (rules === BASH_RULES) {
     for (const segment of splitShellSegments(command)) {
@@ -171,13 +205,15 @@ export function bashBlockReason(
       // a word. Apply the same segment-aware checks to that literal payload.
       for (const word of words) {
         if (/\bgit\s/.test(word) && word.length < segment.length) {
-          const reason = bashBlockReason(word, rules);
+          const reason = bashBlockReason(word, rules, options);
           if (reason) return reason;
         }
       }
       for (let i = 0; i < words.length; i++) {
         if (!/(?:^|\/)git$/.test(words[i]!)) continue;
         let at = i + 1;
+        // The directory `-C` moves git to, relative to the command's own.
+        let dir: string | null = null;
         while (at < words.length && words[at]!.startsWith("-")) {
           const option = words[at++]!;
           if (
@@ -191,8 +227,12 @@ export function bashBlockReason(
               "--attr-source",
               "--super-prefix",
             ].includes(option)
-          )
+          ) {
+            const value = words[at];
+            if (option === "-C" && value !== undefined)
+              dir = dir !== null && !isAbsolute(value) ? join(dir, value) : value;
             at++;
+          }
           if (option === "--") break;
         }
         const verb = words[at];
@@ -228,8 +268,13 @@ export function bashBlockReason(
           if (!staged || worktree)
             return "rule 11: git restore that touches the worktree discards uncommitted changes. Use --staged or -S alone to change only the index.";
         }
-        if (verb === "checkout" && (args.includes("--") || checkoutHasPathOperands(args)))
-          return "rule 11: git checkout with path operands discards uncommitted changes in the shared checkout.";
+        const exists = options.exists;
+        const inDir = exists && ((p: string): boolean => exists(dir !== null ? join(dir, p) : p));
+        if (
+          verb === "checkout" &&
+          (args.includes("--") || checkoutRestoresPaths(args, inDir || undefined))
+        )
+          return "rule 11: git checkout with path operands discards uncommitted changes in the shared checkout. To switch to a branch named like a file, use git switch.";
         // Apply the existing bright lines after consuming git's global options.
         const normalized = `git ${words.slice(at).join(" ")}`;
         for (const rule of rules) if (rule.pattern.test(normalized)) return rule.reason;
@@ -321,14 +366,30 @@ export function frozenPaths(read: ManifestRead): Set<string> {
   return frozen;
 }
 
+/** The file a write/edit tool's `path` opens, as pi resolves it (unicode
+ * spaces normalised, one leading `@` dropped, `~` expanded against `home`, a
+ * `file://` URL decoded, then taken against `cwd`). A spelling pi cannot
+ * resolve here (a `~` with no home given, an undecodable URL) is taken as
+ * written. */
+function toolTarget(path: string, cwd: string, home: string | undefined): string {
+  try {
+    return toolPath(path, cwd, home);
+  } catch {
+    return isAbsolute(path) ? path : resolve(cwd, path);
+  }
+}
+
 /** Veto reason for a write/edit target, or undefined when allowed. `path` is
- * whatever the tool got — absolute or cwd-relative. */
+ * whatever the tool got — absolute or cwd-relative, in any spelling pi's file
+ * tools accept; it is judged by the file pi opens for it. `cwd` is the
+ * session's (default `root`), `home` the one pi expands `~` against. */
 export function writeBlockReason(
   path: string,
   root: string,
   frozen: Set<string>,
+  at: { cwd?: string; home?: string } = {},
 ): string | undefined {
-  const abs = isAbsolute(path) ? path : resolve(root, path);
+  const abs = toolTarget(path, at.cwd ?? root, at.home);
   const rel = relative(root, abs);
   if (rel.startsWith("..")) return undefined; // outside the repo — mounts enforce their own modes
   if (!frozen.has(rel)) return undefined;
@@ -345,14 +406,17 @@ export function writeBlockReason(
 export interface CompanionGuardConfig {
   /** The checkout whose seed manifest and frozen paths the guard reads. */
   root: string;
+  /** The home pi expands a `~` path against. Omitted: a `~` path is judged
+   * as written. */
+  home?: string;
 }
 
-/** The root the env describes: QCR_ROOT, else `cwd`. */
+/** The root the env describes: QCR_ROOT, else `cwd`; and HOME. */
 export function companionGuardConfigFromEnv(
   env: NodeJS.ProcessEnv,
   cwd: string,
 ): CompanionGuardConfig {
-  return { root: env.QCR_ROOT ?? cwd };
+  return { root: env.QCR_ROOT ?? cwd, ...(env.HOME ? { home: env.HOME } : {}) };
 }
 
 /** The factory that vetoes the companion's bright-line calls. The env shim is
@@ -366,17 +430,21 @@ function registerCompanionGuard(pi: ExtensionAPI, config: CompanionGuardConfig):
   let frozen: Set<string> | undefined;
   let warnedDegraded = false;
 
-  pi.on("tool_call", (event) => {
+  pi.on("tool_call", (event, ctx) => {
     // `arguments` is not on pi 1.4.0's ToolCallEvent; the probe stays for a
     // pi that names the field that way (VERIFY-ON-PIN).
     const ev = event as ToolCallEvent & { arguments?: Record<string, unknown> };
     const input = (ev.input ?? ev.arguments) as
       { command?: unknown; path?: unknown; file_path?: unknown } | undefined;
+    // The session's cwd, which pi's tools resolve a relative path against.
+    const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : root;
 
     if (ev.toolName === "bash") {
       const cmd = input?.command;
       if (typeof cmd !== "string") return;
-      const reason = bashBlockReason(cmd);
+      const reason = bashBlockReason(cmd, BASH_RULES, {
+        exists: (p) => existsSync(resolve(cwd, p)),
+      });
       if (reason) return { block: true, reason: `companion-guard: ${reason}` };
       return;
     }
@@ -404,7 +472,10 @@ function registerCompanionGuard(pi: ExtensionAPI, config: CompanionGuardConfig):
     }
     const target = input?.path ?? input?.file_path;
     if (typeof target !== "string") return;
-    const reason = writeBlockReason(target, root, set);
+    const reason = writeBlockReason(target, root, set, {
+      cwd,
+      ...(config.home !== undefined ? { home: config.home } : {}),
+    });
     if (reason) return { block: true, reason: `companion-guard: ${reason}` };
     return;
   });

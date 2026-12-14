@@ -18,7 +18,9 @@ import {
 } from "@quickchatai/pi-quickreview/src/guards.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import { renderedFooter } from "@quickchatai/pi-quickreview/src/reviewrender.js";
-import type { PrFileEntry } from "../src/github.js";
+import { standingVerdict } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import { GitHubRequestError, type PrFileEntry } from "../src/github.js";
+import { blockedPrAuthor } from "../src/pr-conversation.js";
 import { StateStore } from "../src/state.js";
 import { applyEvent } from "../src/statemachine.js";
 import { applyInterpretation } from "../src/webhook.js";
@@ -62,6 +64,8 @@ class FakeGuardAdapter implements GuardAdapter {
   pr = { state: "open" as "open" | "closed", merged: false, head_sha: HEAD, author: "alice" };
   reviews: Array<{ id: number; user: string; state: string; commit_id: string }> = [];
   failGetPr = false;
+  /** Thrown by getPr when set: the read's own failure. */
+  getPrError: Error | null = null;
   getPrCalls = 0;
 
   async getPr(): Promise<{
@@ -71,6 +75,7 @@ class FakeGuardAdapter implements GuardAdapter {
     author: string;
   }> {
     this.getPrCalls++;
+    if (this.getPrError) throw this.getPrError;
     if (this.failGetPr) throw new Error("GET /pulls/5180 → 502");
     return this.pr;
   }
@@ -577,14 +582,105 @@ describe("the reviewed-head mark (state)", () => {
     });
   });
 
-  it("re-stamping the same head keeps fields it was not given", () => {
-    store.recordReviewedHead(7, { head_sha: HEAD, verdict: "APPROVE", round_no: 2 });
+  it("the verdict watcher's stamp at the posted head keeps the post's event", () => {
     store.recordReviewedHead(7, { head_sha: HEAD, posted_event: "COMMENT" });
+    store.recordReviewedHead(7, { head_sha: HEAD, verdict: "APPROVE", round_no: 2 });
     expect(store.reviewedHead(7)).toMatchObject({
       verdict: "APPROVE",
       round_no: 2,
       posted_event: "COMMENT",
     });
+  });
+
+  // A decision posted at a head reviewed before replaces the earlier one, as
+  // on GitHub: the earlier review's verdict and round are not this one's, and
+  // the mark reads what was just posted until the verdict watcher records
+  // this round's verdict.
+  // MUTATION: carry `prev.verdict` into every post's stamp at the same head
+  // again — the APPROVE just posted reads as the old REQUEST_CHANGES and this fails.
+  it("a decision posted at the same head does not inherit the earlier review's verdict", () => {
+    store.upsertPr({
+      number: 7,
+      state: "awaiting_author",
+      head_sha: HEAD,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    store.recordReviewedHead(7, {
+      head_sha: HEAD,
+      verdict: "REQUEST_CHANGES",
+      posted_event: "REQUEST_CHANGES",
+      round_no: 1,
+    });
+    expect(blockedPrAuthor(store, 7)).toBe("alice");
+    // Round 2's APPROVE reaches GitHub at the same head: the gate's after-step.
+    store.recordReviewedHead(7, { head_sha: HEAD, posted_event: "APPROVE" });
+    expect(store.reviewedHead(7)).toMatchObject({
+      posted_event: "APPROVE",
+      verdict: null,
+      round_no: null,
+    });
+    expect(standingVerdict(store.reviewedHead(7))).toBe("APPROVE");
+    expect(blockedPrAuthor(store, 7)).toBeUndefined();
+  });
+
+  // A COMMENT changes no reviewer's standing decision on GitHub, so the
+  // earlier one still stands on the mark.
+  it("a COMMENT posted at the same head leaves the earlier decision standing", () => {
+    store.recordReviewedHead(7, {
+      head_sha: HEAD,
+      verdict: "REQUEST_CHANGES",
+      posted_event: "REQUEST_CHANGES",
+      round_no: 1,
+    });
+    store.recordReviewedHead(7, { head_sha: HEAD, posted_event: "COMMENT" });
+    expect(store.reviewedHead(7)).toMatchObject({
+      posted_event: "COMMENT",
+      verdict: "REQUEST_CHANGES",
+      round_no: 1,
+    });
+    expect(standingVerdict(store.reviewedHead(7))).toBe("REQUEST_CHANGES");
+  });
+
+  // The review reached GitHub before its verdict file was applied: a reply
+  // the author left on it in between is new evidence the round never saw.
+  // MUTATION: refresh `reviewed_at` and clear the reply on every same-head
+  // stamp again — the verdict's stamp erases the reply and this fails.
+  it("the verdict applied after its post keeps a reply that landed between them", () => {
+    let at = Date.parse("2026-08-18T12:00:00.000Z");
+    const clocked = new StateStore(":memory:", () => new Date(at));
+    clocked.recordReviewedHead(7, { head_sha: HEAD, posted_event: "REQUEST_CHANGES" });
+    at += 60_000;
+    clocked.noteAuthorReply(7);
+    at += 60_000;
+    clocked.recordReviewedHead(7, { head_sha: HEAD, verdict: "REQUEST_CHANGES", round_no: 2 });
+    expect(clocked.reviewedHead(7)).toMatchObject({
+      verdict: "REQUEST_CHANGES",
+      round_no: 2,
+      posted_event: "REQUEST_CHANGES",
+      reviewed_at: "2026-08-18T12:00:00.000Z",
+      last_author_reply_at: "2026-08-18T12:01:00.000Z",
+    });
+    expect(hasNewEvidence(clocked.reviewedHead(7), HEAD)).toBe(true);
+  });
+
+  it("a new post at the same head answers the replies before it", () => {
+    let at = Date.parse("2026-08-18T12:00:00.000Z");
+    const clocked = new StateStore(":memory:", () => new Date(at));
+    clocked.recordReviewedHead(7, { head_sha: HEAD, posted_event: "REQUEST_CHANGES" });
+    at += 60_000;
+    clocked.noteAuthorReply(7);
+    expect(hasNewEvidence(clocked.reviewedHead(7), HEAD)).toBe(true);
+    at += 60_000;
+    clocked.recordReviewedHead(7, { head_sha: HEAD, posted_event: "APPROVE" });
+    expect(clocked.reviewedHead(7)).toMatchObject({
+      reviewed_at: "2026-08-18T12:02:00.000Z",
+      last_author_reply_at: null,
+    });
+    expect(hasNewEvidence(clocked.reviewedHead(7), HEAD)).toBe(false);
   });
 
   it("noteAuthorReply only ever moves the stamp forward", () => {
@@ -692,6 +788,35 @@ describe("guard 3 — merged or closed state is re-checked immediately before po
     adapter.failGetPr = true;
     expect((await gate.execute(reviewIntent("COMMENT"))).blocked).toBe("pr-unreadable");
     expect(executor).not.toHaveBeenCalled();
+  });
+
+  // A rate limit behind the read must reach the caller as one, with GitHub's
+  // wait: a retry that reads it as an ordinary unreadable PR comes back
+  // inside the limit. MUTATION: drop `blockedBy` from guard 3's refusal, or
+  // from the gate's blocked result — this fails.
+  it("an unreadable PR's refusal carries the failed read, GitHub's requested wait included", async () => {
+    const { gate, adapter, executor } = harness();
+    adapter.getPrError = new GitHubRequestError(
+      "GET",
+      "/repos/o/r/pulls/5180",
+      429,
+      "Too Many Requests",
+      90_000,
+    );
+    const result = await gate.execute(reviewIntent("COMMENT"));
+    expect(result).toMatchObject({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 90_000 },
+    });
+    expect(executor).not.toHaveBeenCalled();
+    // A refusal no read forced carries nothing.
+    adapter.getPrError = null;
+    adapter.pr = { ...adapter.pr, merged: true, state: "closed" };
+    expect(await gate.execute(reviewIntent("COMMENT"))).toEqual({
+      executed: false,
+      blocked: "pr-merged",
+    });
   });
 
   it.each(["open", "merged", "closed", "unreadable"])(
@@ -1748,12 +1873,14 @@ describe("the posting guards over the Node route", () => {
   }
 
   describe("the reviewed-head stamp", () => {
-    // The gate's after-step stamps the mark on a posted review: the same head
-    // keeps the verdict and round and clears the author reply; a new head
-    // replaces the row wholesale (reviewed_at aside, the stamp's own clock).
-    const stamps: Array<[string, Parameters<typeof seedMark>[1], string, string]> = [
+    // The gate's after-step stamps the mark on a posted review. At the same
+    // head a COMMENT keeps the verdict and round (it changes no standing
+    // decision on GitHub), a decision posted there replaces them, and either
+    // clears the author reply it answers; a new head replaces the row
+    // wholesale (reviewed_at aside, the stamp's own clock).
+    const stamps: Array<[string, Parameters<typeof seedMark>[1], string, string, boolean]> = [
       [
-        "the same head keeps the verdict and round, clears the author reply",
+        "a COMMENT at the same head keeps the verdict and round, clears the author reply",
         {
           head_sha: WORLD_HEAD,
           verdict: "REQUEST_CHANGES",
@@ -1762,16 +1889,30 @@ describe("the posting guards over the Node route", () => {
         },
         WORLD_HEAD,
         "COMMENT",
+        true,
+      ],
+      [
+        "a decision posted at the same head replaces the earlier one's verdict and round",
+        {
+          head_sha: WORLD_HEAD,
+          verdict: "REQUEST_CHANGES",
+          round_no: 2,
+          reply_at: "2099-01-01T00:00:00.000Z",
+        },
+        WORLD_HEAD,
+        "APPROVE",
+        false,
       ],
       [
         "a new head replaces the row wholesale",
         { head_sha: "0ldhead", verdict: "REQUEST_CHANGES", round_no: 1 },
         WORLD_HEAD,
         "REQUEST_CHANGES",
+        false,
       ],
     ];
 
-    it.each(stamps)("%s", async (_what, seed, head, event) => {
+    it.each(stamps)("%s", async (_what, seed, head, event, kept) => {
       const nodeDb = join(rig.dir, "node-state.db");
       seedMark(rig, seed, nodeDb);
       const nodeStore = new StateStore(nodeDb);
@@ -1783,12 +1924,13 @@ describe("the posting guards over the Node route", () => {
       }).after?.({ ...reviewIntent(event as "COMMENT", head), pr: 5180 }, { executed: true });
       const { reviewed_at: _b, ...nodeRow } = nodeStore.reviewedHead(5180)!;
       nodeStore.close();
-      const prior = seed.head_sha === head;
       expect(nodeRow).toMatchObject({
         head_sha: head,
         posted_event: event,
         last_author_reply_at: null,
-        ...(prior ? { verdict: seed.verdict, round_no: seed.round_no } : {}),
+        ...(kept
+          ? { verdict: seed.verdict, round_no: seed.round_no }
+          : { verdict: null, round_no: null }),
       });
     });
   });

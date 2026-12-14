@@ -12,6 +12,7 @@ import {
   readlinkSync,
   realpathSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -39,6 +40,7 @@ import {
   profileMigrateReport,
   profileSearchDirs,
   missingConfigMessage,
+  repointComposeConfig,
   repointComposeSecrets,
   secretsHome,
   secretsMigrateReport,
@@ -498,6 +500,26 @@ describe("migrateProfiles", () => {
     expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["conflict"]);
   });
 
+  // A profile's empty directory is part of what makes it load: a
+  // non-inheriting profile needs its `addenda/` even when it is empty
+  // (profiles.ts `mustBeDir`). Two copies whose files agree but whose
+  // directories do not are different profiles.
+  // MUTATION: record no entry for a directory in treeFiles — the checkout's
+  // loadable copy is "deduplicated" away and only the home's remains.
+  it("an empty directory one copy lacks is a difference, never a duplicate", () => {
+    const from = join(root, "profiles", "house");
+    const to = join(configHome(env), "profiles", "house");
+    put(join(from, "profile.toml"), "inherit = false\n");
+    mkdirSync(join(from, "addenda"));
+    put(join(to, "profile.toml"), "inherit = false\n");
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["conflict"]);
+    expect(statSync(join(from, "addenda")).isDirectory()).toBe(true);
+    // Once the home holds the directory too, the pair is a duplicate.
+    mkdirSync(join(to, "addenda"));
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["deduplicated"]);
+    expect(existsSync(from)).toBe(false);
+  });
+
   it("a home profile that is a link to the checkout's is never 'deduplicated' away (selfscan)", () => {
     const from = putProfile(root, "house", "only copy\n");
     mkdirSync(join(configHome(env), "profiles"), { recursive: true });
@@ -521,6 +543,39 @@ describe("migrateProfiles", () => {
     expect(o).toMatchObject({ kind: "aliased", name: "house", from, to });
     expect(readFileSync(join(from, "addenda", "10-rule.md"), "utf8")).toBe("only copy\n");
     expect(readFileSync(join(to, "addenda", "10-rule.md"), "utf8")).toBe("only copy\n");
+  });
+
+  // The home may depend on a checkout profile under ANOTHER name — a link
+  // `team -> <checkout>/profiles/shared`, or a home profile whose files link
+  // into it. Moving or "deduplicating" `shared` would leave that dangling, so
+  // it stays where the home reads it from, like a same-name alias.
+  // MUTATION: look for dependents only at the home entry of the same name —
+  // `shared` moves and `team` dangles.
+  it("a checkout profile the home links to under another name stays put", () => {
+    const from = putProfile(root, "shared", "shared\n");
+    const home = join(configHome(env), "profiles");
+    mkdirSync(home, { recursive: true });
+    symlinkSync(from, join(home, "team"));
+    const out = migrateProfiles({ root, env });
+    expect(out).toEqual([{ kind: "aliased", name: "shared", from, to: join(home, "team") }]);
+    expect(readFileSync(join(home, "team", "addenda", "10-rule.md"), "utf8")).toBe("shared\n");
+    expect(profileMigrateReport(out).code).toBe(0);
+
+    // A home profile whose FILES link into it, beside an identical home copy
+    // that would otherwise make it a duplicate to delete.
+    rmSync(join(home, "team"));
+    putProfile(configHome(env), "shared", "shared\n");
+    mkdirSync(join(home, "crew", "addenda"), { recursive: true });
+    symlinkSync(join(from, "addenda", "10-rule.md"), join(home, "crew", "addenda", "10-rule.md"));
+    expect(migrateProfiles({ root, env })).toEqual([
+      { kind: "aliased", name: "shared", from, to: join(home, "crew") },
+    ]);
+    expect(readFileSync(join(home, "crew", "addenda", "10-rule.md"), "utf8")).toBe("shared\n");
+
+    // Nothing in the home depends on it any more: the duplicate goes.
+    rmSync(join(home, "crew"), { recursive: true });
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["deduplicated"]);
+    expect(existsSync(from)).toBe(false);
   });
 
   it("a sibling link left dangling by an interrupted run still migrates on the re-run", () => {
@@ -592,6 +647,42 @@ describe("migrateProfiles", () => {
     expect(readFileSync(join(home, "house-real", "addenda", "10-rule.md"), "utf8")).toBe("real\n");
   });
 
+  // The compose route mounts the config home somewhere else
+  // (/opt/quickreview/config-home): a link migrate writes between two
+  // profiles of the home must name its target relative to the home, or it
+  // resolves to the host's path, which the container does not have.
+  // MUTATION: write the alias's absolute target (or the repaired descendant
+  // link's) — the reads through the moved home fail.
+  it("links between profiles of the home stay relative, so the home resolves wherever it is mounted", () => {
+    const from = join(root, "profiles");
+    put(join(from, "house-real", "addenda", "10-rule.md"), "real\n");
+    symlinkSync("house-real", join(from, "house"));
+    putProfile(root, "other", "sib\n");
+    symlinkSync(
+      join(from, "other", "addenda", "10-rule.md"),
+      join(from, "house-real", "addenda", "abs-sibling.md"),
+    );
+    expect(migrateProfiles({ root, env }).map((o) => [o.kind, o.name])).toEqual([
+      ["moved", "house"],
+      ["moved", "house-real"],
+      ["moved", "other"],
+    ]);
+    const home = join(configHome(env), "profiles");
+    expect(readlinkSync(join(home, "house"))).toBe("house-real");
+    expect(readlinkSync(join(home, "house-real", "addenda", "abs-sibling.md"))).toBe(
+      join("..", "..", "other", "addenda", "10-rule.md"),
+    );
+    // The home, mounted elsewhere: every profile still reads.
+    const mounted = join(dir, "mounted-config-home");
+    renameSync(configHome(env), mounted);
+    expect(readFileSync(join(mounted, "profiles", "house", "addenda", "10-rule.md"), "utf8")).toBe(
+      "real\n",
+    );
+    expect(
+      readFileSync(join(mounted, "profiles", "house", "addenda", "abs-sibling.md"), "utf8"),
+    ).toBe("sib\n");
+  });
+
   it("links inside a moved profile keep their referents, inside it, in a moved sibling or left behind", () => {
     const from = join(root, "profiles");
     putProfile(root, "house", "own\n");
@@ -616,10 +707,9 @@ describe("migrateProfiles", () => {
     ]);
     const home = join(configHome(env), "profiles", "house");
     for (const [at, , bytes] of links) expect(readFileSync(join(home, at), "utf8"), at).toBe(bytes);
-    // A link into a tree that moved points at the home's copy, never back into the checkout.
-    expect(readlinkSync(join(home, "addenda", "abs-inner.md"))).toBe(
-      join(home, "shared", "rule.md"),
-    );
+    // A link into a tree that moved points at the home's copy, never back into
+    // the checkout — named relative to the home, which is mounted elsewhere.
+    expect(readlinkSync(join(home, "addenda", "abs-inner.md"))).toBe("../shared/rule.md");
     expect(readlinkSync(join(home, "addenda", "rel-inner.md"))).toBe("../shared/rule.md");
     expect(realpathSync(join(home, "addenda", "abs-sibling.md"))).toBe(
       realpathSync(join(configHome(env), "profiles", "other", "addenda", "10-rule.md")),
@@ -1339,6 +1429,120 @@ describe("migrate repoints the compose .env", () => {
     expect(readdirSync(secretsHome(env)).sort()).toEqual(["app.pem", "app_id", "webhook_secret"]);
     expect(readFileSync(join(secretsHome(env), "app.pem"), "utf8")).toBe("RUNNING-PEM\n");
     expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${secretsHome(env)}\n`);
+  });
+
+  // `model-env/` is a directory of credential files the workers read one by
+  // one (src/modelenv.ts): a home `model-env/` stands in for the mounted one
+  // only when it holds every file in it, byte for byte — never because both
+  // are directories.
+  // MUTATION: let two directories pass standsIn without reading a child —
+  // the mount moves onto the empty model-env/ and the key is gone.
+  it("holds the mount while the home's model-env/ lacks a credential the legacy one has", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    mkdirSync(join(legacy(), "model-env"), { recursive: true });
+    writeFileSync(join(legacy(), "app.pem"), "PEM\n", { mode: 0o600 });
+    writeFileSync(join(legacy(), "model-env", "OPENAI_API_KEY"), "sk-1\n", { mode: 0o600 });
+    mkdirSync(join(secretsHome(env), "model-env"), { recursive: true });
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    const out: string[] = [];
+    cmdInstall(["migrate"], { root, env, log: (l) => out.push(l) });
+    // The legacy dir is kept whole, and the mount stays on it.
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(readFileSync(join(legacy(), "model-env", "OPENAI_API_KEY"), "utf8")).toBe("sk-1\n");
+    expect(readFileSync(join(legacy(), "app.pem"), "utf8")).toBe("PEM\n");
+    expect(repointComposeSecrets({ root, env })).toMatchObject({
+      kind: "held",
+      differ: ["model-env"],
+    });
+    expect(out.join("\n")).not.toMatch(/docker compose up -d/);
+
+    // Once the home's copy holds the same key, the mount follows.
+    writeFileSync(join(secretsHome(env), "model-env", "OPENAI_API_KEY"), "sk-1\n", {
+      mode: 0o600,
+    });
+    expect(repointComposeSecrets({ root, env }).kind).toBe("repointed");
+  });
+
+  // Compose expands `$VAR` in an unquoted .env value, so a secrets home whose
+  // path holds one cannot be written as the mount: with TEAM unset,
+  // `/srv/$TEAM/…` mounts `/srv//…`. Bring-up refuses such a path before it
+  // writes; migrate refuses it before it moves a credential out of the dir
+  // the stack mounts.
+  // MUTATION: drop the literal-path check from migrateSecrets — the secrets
+  // move out of the mounted dir and the .env gets the `$` path.
+  it("refuses, before moving anything, a secrets home Compose would not read literally", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    const teamEnv: InstallEnv = { ...env, XDG_CONFIG_HOME: join(dir, "srv", "$TEAM") };
+    mkdirSync(legacy(), { recursive: true });
+    writeFileSync(join(legacy(), "app.pem"), "PEM\n", { mode: 0o600 });
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env: teamEnv, log: (l) => out.push(l) })).toBe(1);
+    expect(readFileSync(join(legacy(), "app.pem"), "utf8")).toBe("PEM\n");
+    expect(existsSync(join(secretsHome(teamEnv), "app.pem"))).toBe(false);
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(out.join("\n")).toMatch(/Compose/);
+    expect(out.join("\n")).not.toMatch(/docker compose up -d/);
+    // Without a stack mounting the legacy dir, there is no .env to break.
+    rmSync(envFile);
+    expect(migrateSecrets({ env: teamEnv, root }).kind).toBe("done");
+    expect(readFileSync(join(secretsHome(teamEnv), "app.pem"), "utf8")).toBe("PEM\n");
+    // And the .env line is never written with the `$` path, whatever reaches it.
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(repointComposeSecrets({ root, env: teamEnv }).kind).toBe("unliteral");
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+  });
+
+  // A stack brought up with QCR_CONFIG naming the checkout's config.toml
+  // mounts the checkout (QCR_CONFIG_HOME=<root>). A migrate run without that
+  // override moves the file into the config home, so the mount follows the
+  // move — or, when the home's path is one Compose would not read
+  // literally, the move is refused before anything leaves the checkout.
+  // MUTATION: drop repointComposeConfig from `qcr install migrate` — the
+  // recreated stack mounts the checkout, whose config.toml is gone.
+  it("a QCR_CONFIG_HOME naming the checkout follows the config's move", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    put(join(root, "config.toml"), "x = 1\n");
+    const envFile = join(root, ".env");
+    writeFileSync(
+      envFile,
+      `QCR_VERSION=1.7.1\nQCR_CONFIG_HOME=${root}\nQCR_CONFIG_NAME=config.toml\n`,
+      {
+        mode: 0o600,
+      },
+    );
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env, log: (l) => out.push(l) })).toBe(0);
+    expect(readFileSync(join(configHome(env), "config.toml"), "utf8")).toBe("x = 1\n");
+    expect(readFileSync(envFile, "utf8")).toBe(
+      `QCR_VERSION=1.7.1\nQCR_CONFIG_HOME=${configHome(env)}\nQCR_CONFIG_NAME=config.toml\n`,
+    );
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    expect(out.join("\n")).toMatch(/QCR_CONFIG_HOME/);
+    expect(out.join("\n")).toMatch(/docker compose up -d/);
+    // A re-run has nothing left to follow.
+    expect(repointComposeConfig({ root, env }).kind).toBe("none");
+
+    // A mount the operator chose elsewhere is never touched.
+    writeFileSync(envFile, "QCR_CONFIG_HOME=/srv/qcr\n");
+    expect(repointComposeConfig({ root, env }).kind).toBe("none");
+    expect(readFileSync(envFile, "utf8")).toBe("QCR_CONFIG_HOME=/srv/qcr\n");
+  });
+
+  it("refuses to move a mounted checkout config into a home Compose would not read literally", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    const teamEnv: InstallEnv = { ...env, XDG_CONFIG_HOME: join(dir, "srv", "$TEAM") };
+    put(join(root, "config.toml"), "x = 1\n");
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_CONFIG_HOME=${root}\n`);
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env: teamEnv, log: (l) => out.push(l) })).toBe(1);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toBe("x = 1\n");
+    expect(existsSync(join(configHome(teamEnv), "config.toml"))).toBe(false);
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_CONFIG_HOME=${root}\n`);
+    expect(out.join("\n")).toMatch(/Compose/);
   });
 
   it("leaves the line while the home does not exist yet (nothing was moved)", () => {

@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
 import {
   OnboardingEngine,
   type OnboardAdapters,
@@ -55,6 +56,23 @@ function configText(): string {
   return readFileSync(join(root, "config.toml"), "utf8");
 }
 
+/** Pre-record the choices earlier steps made, through the file the engine
+ * resumes from. */
+function seedChoices(choices: Record<string, unknown>): void {
+  mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+  writeFileSync(
+    join(root, "state", "onboarding", "checklist.json"),
+    JSON.stringify({
+      version: 1,
+      created_at: "2026-08-30T10:00:00Z",
+      updated_at: "2026-08-30T10:00:00Z",
+      completed_at: null,
+      choices,
+      steps: {},
+    }),
+  );
+}
+
 function writeCreds(): void {
   writeFileSync(join(secretsDir, SECRET_FILES.appId), "4242\n");
   writeFileSync(join(secretsDir, SECRET_FILES.pem), PEM);
@@ -83,6 +101,8 @@ function harness(
     daemonRunning?: boolean;
     psFails?: boolean;
     streamCode?: number;
+    /** The restart's own answer, in place of `streamCode`. */
+    restart?: () => Promise<ProcessResult>;
   } = {},
 ): Harness {
   const runs: string[][] = [];
@@ -119,6 +139,7 @@ function harness(
   const stream: StreamRunner = {
     run: async (cmd, args) => {
       streamed.push([cmd, ...args]);
+      if (o.restart) return o.restart();
       return { code: o.streamCode ?? 0, stdout: "", stderr: "" };
     },
   };
@@ -163,6 +184,48 @@ describe("slugEdits — the pure reconciliation", () => {
 
   it("derives the bot login by the one rule", () => {
     expect(botLoginFor("acme-reviewer")).toBe("acme-reviewer[bot]");
+  });
+});
+
+describe("a switch from your own account lands here", () => {
+  // github_account records the App route but leaves config.toml on
+  // `auth = "user"` — the credential the daemon can use — until the App
+  // exists. This step has GitHub's answer for the App, so auth moves here,
+  // with app_slug and bot_login, in one write and one restart.
+  function writeUserConfig(): void {
+    writeConfig("", "dana-op");
+    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
+  }
+
+  // MUTATION: drop the [github] auth edit from slugEdits — this fails.
+  it("moves auth to the App with app_slug and bot_login, and restarts the daemon onto it", async () => {
+    writeUserConfig();
+    writeCreds();
+    seedChoices({ [CHOICE_KEYS.githubAuth]: "app" });
+    const h = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await h.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, JSON.stringify(result.failures)).toBe(true);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
+    expect(readTomlKey(configText(), "github", "app_slug")).toBe("quick-review-9f2");
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+    expect(result.checks.find((c) => c.name === "config")!.detail).toMatch(/auth = "app"/);
+    // one restart, onto the new identity
+    expect(h.streamed).toHaveLength(1);
+    expect(h.streamed.some((c) => c.includes("--force-recreate"))).toBe(true);
+  });
+
+  // MUTATION: drop the githubAuthOf(choices) === "app" condition in slugEdits — this fails.
+  it('touches auth only on the App route, and only from "user"', () => {
+    writeUserConfig();
+    const authEdits = (choices?: Record<string, unknown>) =>
+      slugEdits(configText(), "quick-review-9f2", choices).filter((e) => e.key === "auth");
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "app" }).map((e) => e.value)).toEqual(['"app"']);
+    // a config on your own account with no App route recorded is the operator's
+    expect(authEdits()).toEqual([]);
+    expect(authEdits({})).toEqual([]);
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "user" })).toEqual([]);
+    writeConfig("quick-review");
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "app" })).toEqual([]);
   });
 });
 
@@ -223,7 +286,10 @@ describe("the step", () => {
       "compose",
       "--project-directory",
       root,
-      "restart",
+      "up",
+      "-d",
+      "--no-deps",
+      "--force-recreate",
       "daemon",
     ]);
     expect(result.checks.find((c) => c.name === "daemon-restart")!.ok).toBe(true);
@@ -254,7 +320,7 @@ describe("the step", () => {
     const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
     const second = await retry.engine.runStep(APP_SLUG_STEP_ID);
     expect(second.ok).toBe(true);
-    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
   });
 
   it("a failed restart is red and says the file on disk is already correct", async () => {
@@ -263,7 +329,9 @@ describe("the step", () => {
     const h = harness({ slug: "quick-review-9f2", daemonRunning: true, streamCode: 1 });
     const result = await h.engine.runStep(APP_SLUG_STEP_ID);
     expect(result.ok).toBe(false);
-    expect(result.failures.join(" ")).toMatch(/docker compose restart daemon/);
+    expect(result.failures.join(" ")).toMatch(
+      /docker compose up -d --no-deps --force-recreate daemon/,
+    );
   });
 
   it("a failed restart stays owed: verify is red, and the next run restarts though the file already agrees", async () => {
@@ -283,9 +351,48 @@ describe("the step", () => {
     const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
     const result = await retry.engine.runStep(APP_SLUG_STEP_ID);
     expect(result.ok).toBe(true);
-    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
 
     // Paid: a further run neither restarts again nor goes red.
+    const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    expect((await settled.engine.runStep(APP_SLUG_STEP_ID)).ok).toBe(true);
+    expect(settled.streamed).toEqual([]);
+    expect((await settled.engine.verifyAll()).ok).toBe(true);
+  });
+
+  // MUTATION: drop the owed-restart marker written before the config write in
+  // src/onboard/steps/appslug.ts — this fails: the next session reads a file
+  // that agrees and reports success with the daemon still on the old login.
+  it("a run killed between the correction and the restart still owes the restart to the next session", async () => {
+    writeConfig("quick-review");
+    writeCreds();
+    let reached!: () => void;
+    const restarting = new Promise<void>((resolve) => (reached = resolve));
+    const killed = harness({
+      slug: "quick-review-9f2",
+      daemonRunning: true,
+      restart: () => {
+        reached();
+        // the process dies mid-restart: this run never returns
+        return new Promise<ProcessResult>(() => undefined);
+      },
+    });
+    void killed.engine.runStep(APP_SLUG_STEP_ID);
+    await restarting;
+    // The corrected file is on disk; the checklist was never saved.
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+
+    const verifying = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const all = await verifying.engine.verifyAll();
+    expect(all.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/never restarted/);
+
+    const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await retry.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, result.failures.join("; ")).toBe(true);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
+
+    // Paid: a further session neither restarts again nor goes red.
     const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
     expect((await settled.engine.runStep(APP_SLUG_STEP_ID)).ok).toBe(true);
     expect(settled.streamed).toEqual([]);
