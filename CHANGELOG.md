@@ -13,6 +13,19 @@
   check counts by its status, as before. `scripts/pr-checks.sh` marks such a
   row `[stale status — …]`.
 
+- **A session no longer runs into its model's higher price.** Several models
+  price a whole request at a higher rate once its input passes a size:
+  272,000 tokens on `gpt-6.3-astra` and its family, at twice the input price
+  and one and a half times the output price. pi compacts a session only near
+  the end of the model's window, which on those models is the step itself,
+  and on others reaches far past it (a 1,050,000-token window over a
+  272,000-token step). Every session QuickReview starts now gets a window
+  that ends 16,384 tokens below the step, so with pi's own reserve it
+  compacts once its next request is estimated above 239,232 tokens. The step
+  is read from pi's catalogue for whichever model runs; a step too low for a
+  review to fit under is left alone ([docs/llm-setup.md](docs/llm-setup.md),
+  "Price").
+
 ### pi 1.10.0
 
 `qcr` and the release image carry pi 1.10.0, from 1.5.2. The pi plugin still
