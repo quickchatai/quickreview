@@ -109,7 +109,8 @@ const SOURCE_WORDS: ReadonlyMap<string, string> = new Map([
   ["config", "pinned by [models] model"],
   ["choice", "chosen with qcr model use"],
   ["remembered", "the provider picked when asked"],
-  ["only-credential", "the one provider pi has a credential for"],
+  // Of the providers pi holds a credential for, the one this run can use.
+  ["only-credential", "the one provider pi has a usable credential for"],
   ["pi-provider", "the provider pi itself starts on"],
   ["credential-order", "first of several providers by their credentials"],
 ]);

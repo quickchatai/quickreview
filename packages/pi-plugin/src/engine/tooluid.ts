@@ -83,6 +83,7 @@ export function toolIsolation(
   bin: string,
   argv: string[],
   procEnv: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = existsSync,
 ): { bin: string; argv: string[]; isolated: boolean } | { refused: string } {
   const ids = toolIdsOf(procEnv);
   if (ids === null) return { bin, argv, isolated: false };
@@ -90,8 +91,15 @@ export function toolIsolation(
   // The bot's setid helper where the image names one, else setpriv itself.
   const helper = setidHelperOf(procEnv);
   if (helper !== null && "refused" in helper) return helper;
+  // Never setpriv by name: it holds the ambient SETUID/SETGID, and a PATH entry
+  // the tool uid can write must not be able to plant it.
+  const setpriv = helper?.path ?? trustedSetpriv(exists, procEnv);
+  if (setpriv === null)
+    return {
+      refused: "setpriv is in none of " + SETPRIV_PATH + ": the tool uid cannot be used",
+    };
   return {
-    bin: helper?.path ?? "setpriv",
+    bin: setpriv,
     argv: [...setprivSwitches(ids), "--", bin, ...argv],
     isolated: true,
   };
@@ -145,7 +153,7 @@ export function shareWithToolGroup(dir: string, env: NodeJS.ProcessEnv = process
   // umask) is not this process's to change, and needs no sharing.
   if (typeof process.getuid === "function" && st.uid !== process.getuid()) return;
   const gid = env["QCR_TOOL_GID"];
-  if (gid !== undefined && /^[1-9][0-9]*$/.test(gid) && st.gid !== Number(gid))
+  if (gid !== undefined && ID.test(gid) && st.gid !== Number(gid))
     chownSync(dir, st.uid, Number(gid));
   if (st.isDirectory()) {
     chmodSync(dir, (st.mode & 0o7777) | 0o070);
@@ -187,7 +195,7 @@ export const TOOL_UMASK = 0o002;
  * replaces itself with the shell on the command, so the command is still
  * `<shell> -c <command>` (one argument, the same $0) under the same pid, which
  * leads its process group. */
-const UMASK_THEN_RUN = `umask 002 && exec "$0" -c "$1"`;
+const UMASK_THEN_RUN = `umask ${TOOL_UMASK.toString(8).padStart(3, "0")} && exec "$0" -c "$1"`;
 
 /** Where setpriv is looked for: root-owned system dirs, never the model's PATH. */
 const SETPRIV_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -236,10 +244,19 @@ export function setidHelperOf(
   if (file === undefined || !file.isFile()) return refuse("not a regular file");
   const dir = stat(dirname(named));
   if (dir === undefined || !dir.isDirectory()) return refuse("its directory is not a directory");
-  for (const [what, st] of [
+  const checks: Array<[string, NonNullable<ReturnType<typeof stat>>]> = [
     ["it", file],
     ["its directory", dir],
-  ] as const) {
+  ];
+  // Every ancestor too: one the run uid can write lets it swap the directory
+  // that holds the helper.
+  for (let up = dirname(dirname(named)); ; up = dirname(up)) {
+    const st = stat(up);
+    if (st === undefined || !st.isDirectory()) return refuse(`ancestor ${up} is not a directory`);
+    checks.push([`ancestor ${up}`, st]);
+    if (up === dirname(up)) break;
+  }
+  for (const [what, st] of checks) {
     if (st.uid !== 0) return refuse(`${what} is not owned by root`);
     if ((st.mode & 0o022) !== 0) return refuse(`${what} is writable by group or others`);
   }
@@ -291,9 +308,19 @@ function shellOperations(plan: ShellPlan, inherit: readonly number[]): BashOpera
         throw new Error("Invalid timeout: must be a finite number of seconds");
       try {
         await access(cwd);
-      } catch {
-        throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        // only a missing directory is "does not exist"; a permission or other
+        // failure is named as what it is, so the repair points the right way
+        throw new Error(
+          code === "ENOENT" || code === "ENOTDIR"
+            ? `Working directory does not exist: ${cwd}\nCannot execute bash commands.`
+            : `Working directory is not accessible (${code ?? "unknown error"}): ${cwd}\nCannot execute bash commands.`,
+          { cause: e },
+        );
       }
+      // cancelled while the directory was checked: do not start the command
+      if (signal?.aborted) throw new Error("aborted");
       const { bin, argv } = plan.start(command);
       const given = env ?? process.env;
       const child = spawn(bin, argv, {

@@ -9,13 +9,21 @@
 // is Claude Code's own `total_cost_usd` (the API-price equivalent), labelled
 // apart. A slim re-score bundle has no transcripts: its case-summary.json
 // carries the price the export computed from the full case dir
-// (`bench_cost_usd`, null = unpriced), which wins for every arm.
+// (`bench_cost_usd`, null = unpriced), which wins for every arm. The run
+// archive keeps a pi case's stream as its numbers-only extract
+// (`pi-events.pruned.jsonl`), which is priced in place of the full stream.
 //
 // bench/aacr/compare.py and bench/aacr/rerun_plan.py mirror the table;
 // tests/bench-defects.test.ts holds the three equal.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { eventsCost, finiteNumber as num } from "@quickchatai/pi-quickreview/src/pricing.js";
+import {
+  EventCostMeter,
+  eventsCost,
+  LENS_LEDGER_FILE,
+  finiteNumber as num,
+  type EventsCost,
+} from "@quickchatai/pi-quickreview/src/pricing.js";
 
 /** pi's price list for the openai-codex models the priced arms run on, $ per
  * million tokens (model catalog `cost` in pi 0.99.1, unchanged at 1.0.0 — VERIFY-ON-PIN). The
@@ -66,17 +74,42 @@ export interface CaseCost {
  * `SLIM_COST_KEY`). */
 export const SLIM_COST_KEY = "bench_cost_usd";
 
+/** The run archive's numbers-only extract of a case's `pi-events.jsonl`
+ * (bench/aacr/export_runs.py, compare.py `PRUNED_EVENTS`): it keeps every
+ * field the meter reads. */
+const PRUNED_EVENTS_FILE = "pi-events.pruned.jsonl";
+
+/** `eventsCost` over the archive's extract and the lens ledger beside it;
+ * null when the case dir has no extract. */
+function prunedEventsCost(caseDir: string): EventsCost | null {
+  const events = join(caseDir, PRUNED_EVENTS_FILE);
+  if (!existsSync(events)) return null;
+  const meter = new EventCostMeter();
+  for (const file of [events, join(caseDir, LENS_LEDGER_FILE)])
+    if (existsSync(file))
+      for (const line of readFileSync(file, "utf8").split("\n")) meter.add(line);
+  return { usd: meter.totalUsd, unpricedCalls: meter.unpricedCalls };
+}
+
+function piCost(stream: EventsCost): CaseCost | null {
+  return stream.unpricedCalls > 0 ? null : { usd: stream.usd, source: "pi" };
+}
+
 /** What a benchmark case cost, or null when it has no price. A case that ran
  * through pi is priced from its event stream and lens ledger (the core's
  * `eventsCost`); one with a call pi stamped at zero for its tokens has no
- * price, never the sum of the rest. Any other case is priced from its
- * case-summary.json: the slim bundle's figure, Claude Code's own, or the
- * bridge's tokens at the table's rates. */
+ * price, never the sum of the rest. Without the full stream, the slim
+ * bundle's figure wins, then the run archive's extract of the stream, as
+ * compare.py reads them. Any other case is priced from its case-summary.json:
+ * Claude Code's own figure, or the bridge's tokens at the table's rates. */
 export function caseCostUsd(caseDir: string): CaseCost | null {
   const stream = eventsCost(caseDir);
-  if (stream !== null) return stream.unpricedCalls > 0 ? null : { usd: stream.usd, source: "pi" };
+  if (stream !== null) return piCost(stream);
   const summary = join(caseDir, "case-summary.json");
-  if (!existsSync(summary)) return null;
+  if (!existsSync(summary)) {
+    const pruned = prunedEventsCost(caseDir);
+    return pruned === null ? null : piCost(pruned);
+  }
   const s = JSON.parse(readFileSync(summary, "utf8")) as {
     arm?: unknown;
     cost_usd?: unknown;
@@ -96,6 +129,8 @@ export function caseCostUsd(caseDir: string): CaseCost | null {
         ? { usd, source: "priced", ...(ratesFor(model) ? { model } : {}) }
         : { usd, source: "pi" };
   }
+  const pruned = prunedEventsCost(caseDir);
+  if (pruned !== null) return piCost(pruned);
   if (s.arm === "claude")
     return typeof s.cost_usd === "number" && Number.isFinite(s.cost_usd)
       ? { usd: s.cost_usd, source: "claude" }

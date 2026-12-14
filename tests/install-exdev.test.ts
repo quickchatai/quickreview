@@ -72,7 +72,10 @@ describe("migrateProfiles across filesystems", () => {
 
     const to = join(configHome(env), "profiles", "house");
     expect(migrateProfiles({ root, env })).toEqual([{ kind: "moved", name: "house", from, to }]);
-    expect(readlinkSync(join(to, "addenda", "10-rule.md"))).toBe(join(to, "rule.md"));
+    // It names the copy, never the deleted source (whose bytes are gone) —
+    // relative to the home, which is mounted elsewhere (src/install.ts
+    // homeLinkTarget).
+    expect(readlinkSync(join(to, "addenda", "10-rule.md"))).toBe("../rule.md");
     expect(readFileSync(join(to, "addenda", "10-rule.md"), "utf8")).toBe("r\n");
   });
 

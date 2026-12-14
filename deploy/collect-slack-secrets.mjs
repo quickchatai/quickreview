@@ -193,6 +193,19 @@ export function renderSlackValues(values) {
   return lines.join("\n");
 }
 
+/** Default Slack token file names — src/config.ts's [slack] defaults. */
+export const DEFAULT_BOT_TOKEN_FILE = "slack_bot_token";
+export const DEFAULT_APP_TOKEN_FILE = "slack_app_token";
+
+/** The one quoted-scalar grammar: a double- or single-quoted value (captures 1/2). */
+const QUOTED_VALUE = `(?:"([^"]*)"|'([^']*)')`;
+
+/** The quoted value of `key = "…"` in a section body, or "" when absent. */
+function scalarIn(body, key) {
+  const m = body.match(new RegExp(`^\\s*${key}\\s*=\\s*${QUOTED_VALUE}`, "m"));
+  return m ? (m[1] ?? m[2]) : "";
+}
+
 /**
  * Read back the [slack] scalars + users map from config.toml text (no TOML dep).
  * `legacy_owner_slack_id` is the owner's Slack id resolved as the daemon resolves it:
@@ -203,10 +216,6 @@ export function renderSlackValues(values) {
 export function readSlackValues(text) {
   const section = sliceSection(String(text ?? ""), "[slack]");
   const ownerSection = sliceSection(String(text ?? ""), "[owner]");
-  const scalarIn = (body, key) => {
-    const m = body.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "m"));
-    return m ? (m[1] ?? m[2]) : "";
-  };
   const scalar = (key) => scalarIn(section.body, key);
   const ownerId = scalarIn(ownerSection.body, "slack_id").trim();
   const legacyId = scalar("legacy_owner_slack_id").trim();
@@ -215,10 +224,8 @@ export function readSlackValues(text) {
   /** @type {Record<string, string>} */
   const users = {};
   for (const line of usersSection.body.split("\n")) {
-    const m = line.match(
-      /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z\d_-]+))\s*=\s*(?:"([^"]*)"|'([^']*)')/,
-    );
-    if (m) users[m[1] ?? m[2] ?? m[3]] = m[4] ?? m[5];
+    const entry = parseUserLine(line);
+    if (entry) users[entry.id] = entry.login;
   }
   return {
     enabled: enabledM ? enabledM[1] === "true" : false,
@@ -228,6 +235,20 @@ export function readSlackValues(text) {
     owner_id_conflict: ownerId !== "" && legacyId !== "" && ownerId !== legacyId,
     users,
   };
+}
+
+/** One `[slack.users]` assignment — `U… = "login"`, either key or value
+ * double- or single-quoted — as { id, login }, or null for any other line. */
+function parseUserLine(line) {
+  const m = line.match(/^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z\d_-]+))\s*=\s*(?:"([^"]*)"|'([^']*)')/);
+  return m ? { id: m[1] ?? m[2] ?? m[3], login: m[4] ?? m[5] } : null;
+}
+
+/** Publish `text` at `path` through a pid-named temp file and a rename. */
+export function writeFileAtomic(path, text, options) {
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text, options);
+  renameSync(tmp, path);
 }
 
 /** Locate a TOML table: everything between its header line and the next `[`. */
@@ -292,7 +313,8 @@ export function enableSlack(text) {
  * `legacy_owner_slack_id`, the [slack.users] table body and a nonempty
  * `[owner] slack_id` (kept equal to `legacy_owner_slack_id`) change. Every comment,
  * every other key, and the whole [slack.policy] / [slack.policy.causes] block
- * survive byte-identical. `enabled` is deliberately NOT touched here.
+ * survive byte-identical, and so does every [slack.users] entry whose login
+ * is unchanged. `enabled` is deliberately NOT touched here.
  * Idempotent: patch(patch(t)) === patch(t).
  */
 export function patchConfigToml(text, values) {
@@ -335,28 +357,35 @@ export function patchConfigToml(text, values) {
   }
 
   if (values.users !== undefined) {
-    const entries = renderUsersTable(values.users)
-      .split("\n")
-      .filter((l) => l !== "");
     const uStart = out.findIndex((l) => sectionHeaderMatches(l, "[slack.users]"));
     if (uStart === -1) {
+      const entries = renderUsersTable(values.users)
+        .split("\n")
+        .filter((l) => l !== "");
       out.splice(sliceSection(out.join("\n"), "[slack]").end, 0, "[slack.users]", ...entries, "");
     } else {
-      let uEnd = out.length;
-      for (let i = uStart + 1; i < out.length; i++) {
-        if (/^\s*\[/.test(out[i])) {
-          uEnd = i;
-          break;
-        }
-      }
+      const uEnd = sliceSection(out.join("\n"), "[slack.users]").end;
       const section = out.slice(uStart + 1, uEnd);
+      // An entry whose login is unchanged keeps its original line, quoting
+      // and trailing comment included; a new or changed one is rendered.
+      const original = new Map();
+      for (const l of section) {
+        const entry = isKvLine(l) ? parseUserLine(l) : null;
+        if (entry) original.set(entry.id, { line: l, login: entry.login });
+      }
+      const pairs =
+        values.users instanceof Map ? [...values.users] : Object.entries(values.users ?? {});
+      const userLines = pairs.map(([id, login]) => {
+        const prev = original.get(id);
+        return prev && prev.login === String(login) ? prev.line : renderUsersTable({ [id]: login });
+      });
       const keep = section.filter((l) => !isKvLine(l));
       let trailingBlanks = 0;
       while (keep.length > 0 && keep[keep.length - 1].trim() === "") {
         keep.pop();
         trailingBlanks++;
       }
-      const rebuilt = [...keep, ...entries, ...Array(trailingBlanks).fill("")];
+      const rebuilt = [...keep, ...userLines, ...Array(trailingBlanks).fill("")];
       out.splice(uStart + 1, uEnd - (uStart + 1), ...rebuilt);
     }
   }
@@ -442,11 +471,24 @@ settings:
 
 /**
  * The same conditions the daemon checks at boot (src/config.ts checkSlackShape +
- * the token-file check). Returns [{ ok, label, hint }].
+ * the token-file check), plus the bot's channel membership when this run read
+ * it for the configured channel (`state.membership`: { channel, member }).
+ * Returns [{ ok, label, hint }].
  */
 export function finalChecks(state) {
   const users = state.users instanceof Map ? Object.fromEntries(state.users) : (state.users ?? {});
   const id = String(state.legacy_owner_slack_id ?? "").trim();
+  const channel = String(state.channel ?? "").trim();
+  const membership =
+    state.membership && channel !== "" && state.membership.channel === channel
+      ? [
+          {
+            ok: state.membership.member === true,
+            label: "the bot is a member of the channel",
+            hint: "/invite @quickreview in that channel — Socket Mode delivers nothing from a channel the bot is not in",
+          },
+        ]
+      : [];
   return [
     {
       ok: String(state.channel ?? "").trim() !== "",
@@ -483,6 +525,7 @@ export function finalChecks(state) {
       label: "slack_app_token file present and non-empty",
       hint: "re-run the wizard and complete step 3",
     },
+    ...membership,
   ];
 }
 
@@ -498,8 +541,7 @@ export function expandHome(p, home = homedir()) {
  * written — "" when unset, which leaves the choice to the install locator. */
 export function readSecretsDir(text) {
   const gh = sliceSection(String(text ?? ""), "[github]");
-  const m = gh.body.match(/^\s*secrets_dir\s*=\s*(?:"([^"]*)"|'([^']*)')/m);
-  return m ? (m[1] ?? m[2]) : "";
+  return scalarIn(gh.body, "secrets_dir");
 }
 
 /**
@@ -511,13 +553,12 @@ export function readSecretsDir(text) {
 export function slackTokenPaths(text, secretsDir, home = homedir()) {
   const section = sliceSection(String(text ?? ""), "[slack]");
   const pathOf = (key, fallback) => {
-    const m = section.body.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "m"));
-    const name = expandHome(m ? (m[1] ?? m[2]) : fallback, home);
+    const name = expandHome(scalarIn(section.body, key) || fallback, home);
     return isAbsolute(name) ? name : join(secretsDir, name);
   };
   return {
-    bot: pathOf("bot_token_file", "slack_bot_token"),
-    app: pathOf("app_token_file", "slack_app_token"),
+    bot: pathOf("bot_token_file", DEFAULT_BOT_TOKEN_FILE),
+    app: pathOf("app_token_file", DEFAULT_APP_TOKEN_FILE),
   };
 }
 
@@ -648,6 +689,11 @@ async function main() {
   const configText = existsSync(CONFIG_PATH) ? readFileSync(CONFIG_PATH, "utf8") : "";
   if (!configText) {
     bad(`no config.toml at ${CONFIG_PATH} — pass --config <path>`);
+    process.exit(1);
+  }
+  if (sliceSection(configText, "[slack]").start === -1) {
+    bad(`${CONFIG_PATH} has no [slack] section, so there is nothing to patch`);
+    info("copy the [slack] block from config.example.toml into it, then re-run");
     process.exit(1);
   }
   // --secrets-dir, then $QC_SECRETS_DIR, else the install locator's answer
@@ -920,6 +966,8 @@ async function main() {
   let channel = current.channel;
   let channelName = "";
   let channelKind = current.channel_kind || "public";
+  /** What conversations.info last said about the bot in a channel. */
+  let membership;
 
   for (;;) {
     const raw = await ask(`  channel id or link${channel ? ` [${channel}]` : ""}: `);
@@ -954,6 +1002,7 @@ async function main() {
       }
       channelName = res.channel?.name ?? "";
       channelKind = res.channel?.is_private ? "private" : "public";
+      membership = { channel, member: res.channel?.is_member === true };
       ok(`#${channelName} — ${channelKind}`);
       if (res.channel?.is_member) {
         ok("the bot IS a member of this channel");
@@ -1122,9 +1171,7 @@ async function main() {
     para("`enabled` are untouched.");
     if (await confirm("apply this patch?", true)) {
       backupConfigOnce();
-      const tmp = `${CONFIG_PATH}.tmp-${process.pid}`;
-      writeFileSync(tmp, patched);
-      renameSync(tmp, CONFIG_PATH);
+      writeFileAtomic(CONFIG_PATH, patched);
       ok(`config.toml written (backup: ${CONFIG_PATH}.bak)`);
     } else {
       info("config.toml left alone");
@@ -1143,9 +1190,7 @@ async function main() {
   } else if (await confirm("set enabled = true now?", false)) {
     const flipped = enableSlack(nowText);
     backupConfigOnce();
-    const tmp = `${CONFIG_PATH}.tmp-${process.pid}`;
-    writeFileSync(tmp, flipped);
-    renameSync(tmp, CONFIG_PATH);
+    writeFileAtomic(CONFIG_PATH, flipped);
     ok("enabled = true");
   } else {
     info("left disabled — re-run this wizard (or edit the one line) when you are ready");
@@ -1160,6 +1205,7 @@ async function main() {
     ...finalValues,
     botTokenOk: filePresent(BOT_FILE),
     appTokenOk: filePresent(APP_FILE),
+    membership,
   });
   for (const c of checks) {
     if (c.ok) ok(c.label);
@@ -1176,9 +1222,13 @@ async function main() {
   }
   out();
   para("This wizard does NOT deploy and does NOT start anything. The VM daemon is");
-  para("intentionally stopped. When you are ready, ship the config home with a release:");
+  para("intentionally stopped. When you are ready:");
   out();
+  out(`    ${bold("./scripts/deploy.sh provision")}`);
+  para("  copies the Slack tokens to the VM. A release never carries a secret, so run");
+  para("  it again whenever a token is new or replaced; then");
   out(`    ${bold("./scripts/deploy.sh release <version>")}`);
+  para("  ships the config home (config.toml and profiles/).");
   out();
 
   rl.close();

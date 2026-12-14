@@ -48,6 +48,66 @@ export function latestMetrics(dir: string): Metrics | null {
   return JSON.parse(readFileSync(pick, "utf8")) as Metrics;
 }
 
+/** The cases one variant's saved evaluation scored: what its round files list
+ * as evaluated (`eval_res`) or missing (`ex_info.missing_instance_ids`), the
+ * subset the eval was given. null when there is no round file, or one cannot
+ * be read or does not list them. */
+export function evaluatedCases(dir: string, reviewer = "ocr"): Set<string> | null {
+  const { rounds } = metricsFiles(dir, reviewer);
+  if (!rounds.length) return null;
+  const ids = new Set<string>();
+  for (const r of rounds) {
+    let m: {
+      eval_res?: unknown;
+      ex_info?: { missing_instance_ids?: unknown };
+    } | null;
+    try {
+      m = JSON.parse(readFileSync(r.file, "utf8")) as typeof m;
+    } catch {
+      return null;
+    }
+    if (!m || !Array.isArray(m.eval_res)) return null;
+    for (const e of m.eval_res as Array<{ instance_id?: unknown } | null>)
+      if (typeof e?.instance_id === "string") ids.add(e.instance_id);
+    const missing = m.ex_info?.missing_instance_ids;
+    if (Array.isArray(missing))
+      for (const id of missing as unknown[]) if (typeof id === "string") ids.add(id);
+  }
+  return ids;
+}
+
+/** Why a variant's saved metrics are not the scores of exactly these cases
+ * (the eval scored another selection, or its files do not say which), or null
+ * when they are, or when there are none. */
+export function scoredOtherCases(
+  dir: string,
+  cases: readonly BenchCase[],
+  reviewer = "ocr",
+): string | null {
+  const files = metricsFiles(dir, reviewer);
+  if (!files.rounds.length && files.average === null) return null;
+  const scored = evaluatedCases(dir, reviewer);
+  if (scored === null) return "the saved metrics do not list the cases they scored";
+  const want = new Set(cases.map((c) => c.instance_id));
+  if (scored.size === want.size && [...want].every((id) => scored.has(id))) return null;
+  return `the saved evaluation scored ${scored.size} case(s), not the ${want.size} selected here`;
+}
+
+/** The line a report prints in place of scores that are another selection's. */
+export function scoresNotShownLine(why: string): string {
+  return `_Scores not shown: ${why}. Run eval over exactly these cases to score them._`;
+}
+
+/** The judge line the eval step recorded beside one variant's metrics
+ * (`results/<variant>/judge.txt`, bench/aacr/in-container.sh), then that
+ * variant's warnings; null when that eval recorded none. */
+export function variantJudge(dir: string): string[] | null {
+  const f = join(dir, "judge.txt");
+  if (!existsSync(f)) return null;
+  const lines = readFileSync(f, "utf8").trim().split("\n");
+  return lines[0] ? lines : null;
+}
+
 /** The harness scored the result files as they were: once one changes or
  * goes, every metrics file beside it is a score of findings that no longer
  * exist. They go (as the eval step's own `rm -f metrics_*.json` does), so a
@@ -236,7 +296,7 @@ function isAacrSet(set: CaseSet): boolean {
 /** What an AACR-Bench report measures — opens every report over an
  * AACR-Bench set (bench/aacr/METRICS.md). */
 export const AACR_REPORT_PREAMBLE =
-  "_What this measures: how closely the review reproduces AACR-Bench's reference comments (74% AI-written; 47% code defect, 42% maintainability and readability) at the same lines (±1), as judged by a model. A comment that is not a reference counts against precision even when it is a real bug, and most references are not defects — in a hand check of 253 on 30 PRs, 11% were real defects and 8% real maintainability issues. It is the cross-check against published numbers, not a defect count: the defect benchmark (`bench.sh judge`) is. Details: bench/aacr/METRICS.md._";
+  "_What this measures: how closely the review reproduces AACR-Bench's reference comments (74% AI-written; 47% code defect, 42% maintainability and readability) at the same lines (±1), as judged by a model. A comment that is not a reference counts against precision even when it is a real bug, and most references are not defects — labelling 253 on 30 PRs against the code (agents labelled them; no human checked it), 11% were real defects and 8% real maintainability issues. It is the cross-check against published numbers, not a defect count: the defect benchmark (`bench.sh judge`) is. Details: bench/aacr/METRICS.md._";
 
 /** The run report: the scorer's numbers per variant, then per case what the
  * reviewer did, so a number is never read without what produced it. */
@@ -280,7 +340,12 @@ export function renderReport(
     `- Verdicts: ${verdicts.REQUEST_CHANGES} REQUEST_CHANGES, ${verdicts.APPROVE} APPROVE, ${verdicts.other} none. ` +
       "(On an APPROVE with green CI, production's approve route posts findings as body bullets, not inline comments; the bench scores the review as composed with its inline comments — production's COMMENT path.)",
   );
-  const degraded = summaries.filter(({ s }) => s && !s.pr_meta.title && !s.pr_meta.body);
+  // `base_ref_source` "none": the summary records no prefetched metadata (an
+  // unprefetched case, a dead case host), so it says nothing of what a
+  // reviewer was given.
+  const degraded = summaries.filter(
+    ({ s }) => s && s.pr_meta.base_ref_source !== "none" && !s.pr_meta.title && !s.pr_meta.body,
+  );
   if (degraded.length)
     L.push(
       `- Reviewed WITHOUT the PR title/description (API unavailable at prefetch — no pass-intent, unlike production): ${degraded.map(({ c }) => `\`${c.instance_id}\``).join(", ")}`,
@@ -292,14 +357,36 @@ export function renderReport(
     "| Variant | Evaluated | Generated | Matched | Precision | Recall | F1 | Line P | Line R |",
   );
   L.push("|---|---|---|---|---|---|---|---|---|");
+  const notShown: string[] = [];
+  const shown: Array<{ v: string; judge: string[] | null }> = [];
   for (const v of Object.keys(VARIANTS)) {
-    const m = latestMetrics(join(outDir, "results", v));
-    if (!m) {
+    const dir = join(outDir, "results", v);
+    const m = latestMetrics(dir);
+    const why = m ? scoredOtherCases(dir, cases) : null;
+    if (!m || why !== null) {
       L.push(`| ${v} | — | — | — | — | — | — | — | — |`);
+      if (why !== null) notShown.push(`- \`${v}\`: ${scoresNotShownLine(why)}`);
       continue;
     }
     L.push(scoreRow(v, m.summary, cases.length));
+    shown.push({ v, judge: variantJudge(dir) });
   }
+  if (notShown.length) L.push("", ...notShown);
+  // A variant left out of the last eval (`--variants`) keeps the judge that
+  // scored it: the Judge line above is the last eval's.
+  const judgedEarlier: string[] = [];
+  const recorded = shown.some((x) => x.judge !== null);
+  for (const { v, judge: vj } of shown) {
+    if (vj === null) {
+      if (recorded) judgedEarlier.push(`- \`${v}\`: judge not recorded`);
+      continue;
+    }
+    if (vj[0] === judge[0]) continue;
+    judgedEarlier.push(`- \`${v}\`: ${vj[0]}`);
+    for (const w of vj.slice(1)) judgedEarlier.push(`  ${w}`);
+  }
+  if (judgedEarlier.length)
+    L.push("", "Scored by an earlier eval, not by the Judge above:", "", ...judgedEarlier);
   if (labels) {
     const ids = cases.map((c) => c.instance_id);
     const rows = Object.keys(VARIANTS).map((v) => ({
@@ -411,6 +498,24 @@ export function aacrScoreTable(m: ReturnType<typeof roundMetrics>, cases: number
   return L;
 }
 
+/** An arm's AACR score table for these cases from the metrics in `dir`: the
+ * saved scores when their evaluation scored exactly these cases, else one
+ * dash row and the reason. */
+export function aacrScoreTableFor(
+  dir: string,
+  cases: readonly BenchCase[],
+  reviewer = "ocr",
+): string[] {
+  const why = scoredOtherCases(dir, cases, reviewer);
+  if (why === null) return aacrScoreTable(roundMetrics(dir, reviewer), cases.length);
+  return [
+    ...SCORE_TABLE_HEAD,
+    "| — | — | — | — | — | — | — | — | — |",
+    "",
+    scoresNotShownLine(why),
+  ];
+}
+
 /** The OCR arm's report: the harness's numbers (average and every round),
  * then per case what OCR did and what it cost at the bridge. */
 export function renderOcrReport(set: CaseSet, outDir: string, cases: BenchCase[]): string {
@@ -448,7 +553,7 @@ export function renderOcrReport(set: CaseSet, outDir: string, cases: BenchCase[]
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

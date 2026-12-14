@@ -70,9 +70,27 @@ set -eu
 QCR_PINNED_IMAGE='@@QCR_IMAGE@@'
 IMAGE="${QCR_IMAGE:-$QCR_PINNED_IMAGE}"
 
+# BEGIN launcher common
+# Copied from scripts/launcher-common.sh by scripts/launcher-common-sync.mjs. Do not edit.
+# What the host wrapper (scripts/qcr-host.sh), the Action (scripts/action.sh)
+# and the installer (scripts/install-wrapper.sh) must agree on. POSIX sh.
+# The Action and the installer source this file; the wrapper is installed on
+# its own and carries a copy between its BEGIN/END markers, written and held
+# equal by scripts/launcher-common-sync.mjs (tests/model-env.test.ts).
+
 # The group that owns the login volume's files, so that a login made under one
 # uid is readable under any other (the entrypoint's share_login).
 LOGIN_GID=4747
+
+# An image reference docker could not misread as an option: one token, and
+# nothing a substitution could misread.
+qcr_valid_image_ref() {
+  case "$1" in
+    '' | -* | *[!A-Za-z0-9._/:@-]*) return 1 ;;
+  esac
+  return 0
+}
+# END launcher common
 
 # The environment names a model credential is forwarded under, by name only
 # (see the `docker run` at the end). The wrapper cannot ask pi, so the list is
@@ -127,6 +145,10 @@ OPENCODE_API_KEY
 OPENROUTER_API_KEY
 QWEN_TOKEN_PLAN_API_KEY
 QWEN_TOKEN_PLAN_CN_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY
+QWEN_TOKEN_PLAN_TEAM_API_KEY
+QWEN_TOKEN_PLAN_TEAM_CN_API_KEY
 RADIUS_API_KEY
 TOGETHER_API_KEY
 TYPESAFE_API_KEY
@@ -185,13 +207,7 @@ command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH
 
 # ---- small helpers ------------------------------------------------------------
 
-# An image reference docker could not misread as an option.
-valid_ref() {
-  case "$1" in
-    '' | -* | *[!A-Za-z0-9._/:@-]*) return 1 ;;
-  esac
-  return 0
-}
+valid_ref() { qcr_valid_image_ref "$1"; }
 
 # The repository part of the image: no tag, no digest.
 image_repo() {
@@ -215,41 +231,66 @@ mountable() {
   esac
 }
 
-# Run a command, bounded when `timeout` exists (macOS has none by default).
-bounded() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$@"; else
-    shift
-    "$@"
-  fi
+state_dir() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/qcr/wrapper"; }
+
+# The install's own config.toml, or nothing when it has none: the install
+# locator's order — $QCR_CONFIG, an absolute $QCR_CONFIG_HOME, else the XDG
+# install home. The TUI reads it, and so does the companion's planner, so the
+# two agree on its [companion].
+install_config() {
+  case "${QCR_CONFIG_HOME:-}" in
+    /*) cfghome="${QCR_CONFIG_HOME%/}" ;;
+    *) cfghome="${XDG_CONFIG_HOME:-$HOME/.config}/qcr/${QCR_INSTALL:-default}" ;;
+  esac
+  f="${QCR_CONFIG:-$cfghome/config.toml}"
+  if [ -f "$f" ]; then printf '%s\n' "$f"; fi
 }
 
-state_dir() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/qcr/wrapper"; }
+# ---- the newest release ---------------------------------------------------------
+
+# The newest release's version (X.Y.Z): GitHub's latest release of the
+# repository an image at ghcr.io/<owner>/<name> comes from, which never names a
+# prerelease. There is no `latest` image tag to ask instead. Fails when the
+# image is not on ghcr.io, there is no curl, or GitHub did not answer.
+newest_release() { # newest_release <image repository>
+  case "$1" in
+    ghcr.io/*/*) ;;
+    *) return 1 ;;
+  esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tag="$(curl -fsSL --max-time 8 -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/${1#ghcr.io/}/releases/latest" 2>/dev/null |
+    sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)".*/\1/p' | head -n 1)"
+  [ -n "$tag" ] || return 1
+  printf '%s\n' "$tag"
+}
+
+# Is release $1 (X.Y.Z) newer than $2 (X.Y.Z, or a prerelease of one)?
+is_newer() { # is_newer <release> <version>
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    pre = index(b, "-") > 0
+    sub(/-.*/, "", b)
+    if (b !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit (x[i] + 0 > y[i] + 0 ? 0 : 1)
+    exit (pre ? 0 : 1)
+  }'
+}
 
 # ---- qcr update ---------------------------------------------------------------
 
-# The version an image reports, from `version --json` (image.version).
-image_version() {
-  docker run --rm --init --user "$(id -u):$(id -g)" --cap-drop ALL \
-    --security-opt no-new-privileges "$1" cli version --json 2>/dev/null |
-    sed -n 's/.*"image":{[^}]*"version":"\([^"]*\)".*/\1/p' | head -n 1
-}
-
 do_update() { # do_update [version]
-  target="${1:-latest}"
-  valid_ref "$target" || die "update: \"$target\" is not a version tag"
   repo="$(image_repo "$IMAGE")"
-  say "pulling $repo:$target"
-  docker pull "$repo:$target" >&2 || die "update: the pull failed — $PULL_HINT"
-  if [ "$target" = latest ]; then
-    version="$(image_version "$repo:latest")"
-    [ -n "$version" ] || die "update: could not read the version of $repo:latest"
-  else
-    version="$target"
+  version="${1:-latest}"
+  if [ "$version" = latest ]; then
+    version="$(newest_release "$repo")" ||
+      die "update: could not read the newest release of $repo (GitHub's latest release, read with curl) — name the version: qcr update <version>"
   fi
+  valid_ref "$version" || die "update: \"$version\" is not a version tag"
   new="$repo:$version"
-  if [ "$new" != "$repo:$target" ]; then
-    docker pull "$new" >&2 || die "update: the pull of $new failed — $PULL_HINT"
-  fi
+  say "pulling $new"
+  docker pull "$new" >&2 || die "update: the pull of $new failed — $PULL_HINT"
   case "$0" in
     */*) self="$0" ;;
     *) self="$(command -v "$0" 2>/dev/null || true)" ;;
@@ -280,9 +321,10 @@ do_update() { # do_update [version]
 
 # ---- the once-a-day notice ----------------------------------------------------
 
-# After a call, on a terminal, never in CI: say when a newer image exists.
-# At most one look a day (the stamp is written before the look, so a failed
-# look is not retried until tomorrow). Never the cause of a failed call.
+# After a call, on a terminal, never in CI: say when a release newer than the
+# pinned version exists. At most one look a day (the stamp is written before
+# the look, so a failed look is not retried until tomorrow). Never the cause
+# of a failed call.
 maybe_notice() {
   in_ci && return 0
   [ -z "${QCR_NO_UPDATE_NOTICE:-}" ] || return 0
@@ -297,10 +339,12 @@ maybe_notice() {
   [ $((now - last)) -ge 86400 ] || return 0
   mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null || return 0
   repo="$(image_repo "$IMAGE")"
-  mine="$(bounded 8 docker manifest inspect "$IMAGE" 2>/dev/null)" || return 0
-  newest="$(bounded 8 docker manifest inspect "$repo:latest" 2>/dev/null)" || return 0
-  if [ -n "$mine" ] && [ -n "$newest" ] && [ "$mine" != "$newest" ]; then
-    say "a newer qcr image is available — run \`qcr update\`"
+  # the pinned version: the tag after the repository (none for a digest)
+  mine="${IMAGE#"$repo"}"
+  mine="${mine#:}"
+  newest="$(newest_release "$repo")" || return 0
+  if is_newer "$newest" "$mine"; then
+    say "a newer qcr image is available ($newest, this is $mine) — run \`qcr update\`"
   fi
   return 0
 }
@@ -551,10 +595,22 @@ host_ssh_agent() {
 
 # Start, adopt or recreate the companion container from `qcr companion plan`.
 # Sets companion_name, tui_mounts, tui_volumes and tui_env (newline lists) for
-# the TUI container. Returns non-zero when the companion cannot be run.
+# the TUI container. Returns 2 when the install's config turns the companion
+# off (the plan's `off` line), other non-zero when it cannot be run.
 ensure_companion() {
-  # The companion's ssh sources (rule 8): the planner sees none of the host's
-  # files, so the present ones are named to it and it mounts them read-only.
+  # The planner reads the install's config, the one file the TUI reads too
+  # (read-only, never the config home), so it plans the [companion] the TUI
+  # will drive: the same session socket, model and `enabled`.
+  plan_cfg=/opt/qcr/config.example.toml
+  plan_mount=''
+  cfg="$(install_config)"
+  if [ -n "$cfg" ]; then
+    mountable "$cfg"
+    plan_cfg=/qcr-config/config.toml
+    plan_mount="type=bind,src=$cfg,dst=$plan_cfg,readonly"
+  fi
+  # The companion's ssh sources (rule 8): the planner sees no other file of the
+  # host's, so the present ones are named to it and it mounts them read-only.
   ssh_agent="$(host_ssh_agent)"
   ssh_cfg=''
   ssh_kh=''
@@ -568,6 +624,7 @@ ensure_companion() {
   fi
   plan="$(docker run --rm --init --user "$uid:$gid" --cap-drop ALL \
     --security-opt no-new-privileges -e "QCR_IMAGE=$IMAGE" -e "QCR_HOST_HOME=$HOME" \
+    ${plan_mount:+--mount "$plan_mount"} -e "QCR_CONFIG=$plan_cfg" \
     -e "QCR_HOST_XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}" \
     -e "QCR_HOST_XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}" \
     ${QCR_INSTALL:+-e "QCR_INSTALL=$QCR_INSTALL"} \
@@ -576,6 +633,12 @@ ensure_companion() {
     ${ssh_kh:+-e "QCR_HOST_SSH_KNOWN_HOSTS=$ssh_kh"} \
     "$IMAGE" cli companion plan)" || return 1
   [ -n "$plan" ] || return 1
+  case "$plan" in
+    off\ *)
+      say "the companion is off: ${plan#off }"
+      return 2
+      ;;
+  esac
   name=''
   hash=''
   tui_mounts=''
@@ -641,13 +704,23 @@ if [ "$mode" = tui ]; then
   for a in "$@"; do
     [ "$a" != --no-companion ] || companion=0
   done
-  [ -z "${QCR_NO_COMPANION:-}" ] || companion=0
+  if [ -n "${QCR_NO_COMPANION:-}" ]; then
+    # The TUI reads the flag, not the variable: tell it, or it runs its own
+    # companion pipeline against a companion nobody started.
+    [ "$companion" = 0 ] || set -- "$@" --no-companion
+    companion=0
+  fi
 fi
 tui_mounts=''
 tui_volumes=''
 tui_env=''
 if [ "$companion" = 1 ]; then
-  if ! ensure_companion; then
+  rc=0
+  ensure_companion || rc=$?
+  if [ "$rc" = 2 ]; then
+    # Off by the install's config, which the TUI reads too: it starts none.
+    companion=0
+  elif [ "$rc" != 0 ]; then
     say "the companion could not be started — the TUI runs without it"
     companion=0
     set -- "$@" --no-companion
@@ -717,6 +790,11 @@ if { [ "$split" = 1 ] || [ "$mode" = home ]; } && [ "$gh" = 1 ] && [ "$phase" !=
     tokdir="$(umask 077 && mktemp -d "$base/qcr-in.XXXXXX")" || die "no private directory for the GitHub token under $base"
     mountable "$tokdir"
     (umask 077 && printf '%s' "$token" >"$tokdir/gh-token") || die "could not stage the GitHub token"
+    # A root host's split review drops to uid 1000 in the container (below), with no capability to
+    # read another owner's 0700 directory: hand it the staging, as scripts/action.sh does.
+    if [ "$split" = 1 ] && [ "$uid" = 0 ]; then
+      chown -R 1000:1000 "$tokdir" || die "could not hand the staged GitHub token to uid 1000"
+    fi
   fi
   token=''
 fi
@@ -760,6 +838,9 @@ elif [ "$mode" = home ]; then
 else
   # The repo, read-only; a worktree's common git dir at its own path.
   set -- "$@" --mount "type=bind,src=$root,dst=/repo,readonly" -w "/repo$rel"
+  # Every repository is /repo in here, over the one qcr-state volume: the host
+  # path is what keys a repository's own scan state (src/scanenv.ts).
+  set -- "$@" -e "QCR_HOST_CHECKOUT=$root"
   if [ -n "$gitdir" ]; then
     set -- "$@" --mount "type=bind,src=$gitdir,dst=$gitdir,readonly"
   fi
@@ -790,16 +871,7 @@ else
   # alone reads the install's own config.toml when there is one (its [tui]
   # target and ssh_host), the one file, read-only, never the config home.
   cfgfile=''
-  if [ "$mode" = tui ]; then
-    # The install locator's order: $QCR_CONFIG, an absolute $QCR_CONFIG_HOME,
-    # else the XDG install home.
-    case "${QCR_CONFIG_HOME:-}" in
-      /*) cfghome="${QCR_CONFIG_HOME%/}" ;;
-      *) cfghome="${XDG_CONFIG_HOME:-$HOME/.config}/qcr/${QCR_INSTALL:-default}" ;;
-    esac
-    cfgfile="${QCR_CONFIG:-$cfghome/config.toml}"
-    [ -f "$cfgfile" ] || cfgfile=''
-  fi
+  if [ "$mode" = tui ]; then cfgfile="$(install_config)"; fi
   if [ -n "$cfgfile" ]; then
     mountable "$cfgfile"
     set -- "$@" --mount "type=bind,src=$cfgfile,dst=/qcr-config/config.toml,readonly"

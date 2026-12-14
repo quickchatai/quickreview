@@ -17,9 +17,13 @@
 //
 // One hazard this closes: a tmux client that finds no server starts one. Here
 // that would put the companion's pi inside the TUI container (with the ssh
-// agent) instead of the companion's. So a command that can start a server runs
-// only after `show-options` proved one is answering on the socket.
+// agent) instead of the companion's. So a command that can start a server
+// carries `-N` (tmux >= 3.2; the image builds >= 3.5): the command ITSELF
+// refuses when no server answers. A probe by an earlier client would prove
+// nothing about the moment the command runs — the companion can stop between
+// the two.
 import { randomBytes } from "node:crypto";
+import { isNoTmuxServer } from "../tmux.js";
 import { runCommand, type DockerResult, type DockerRunner } from "./companion.js";
 
 /** Env var that puts the TUI in this mode, naming the mode. The wrapper sets it
@@ -83,8 +87,6 @@ export function tmuxSocketRunner(
   deps: TmuxSocketDeps = {},
 ): DockerRunner {
   const run = deps.run ?? ((argv, opts) => runCommand("tmux", argv, opts));
-  const alive = async (): Promise<boolean> =>
-    (await run(["-S", socket, "show-options", "-s", "exit-empty"], { timeoutMs: 5_000 })).ok;
   return async (argv, opts) => {
     if (argv[0] !== "exec" || argv[1] !== containerName)
       return refuse(
@@ -94,11 +96,14 @@ export function tmuxSocketRunner(
     if (bin === "tmux") {
       const args = rest[0] === "-S" ? rest : ["-S", socket, ...rest];
       const word = commandWord(args);
-      if (word !== undefined && SERVER_STARTING.has(word) && !(await alive()))
-        return refuse(
-          `the companion's tmux server is not up on ${socket} (is not running) — the host wrapper starts the companion container`,
-        );
-      return run(args, opts);
+      if (word === undefined || !SERVER_STARTING.has(word)) return run(args, opts);
+      // `args` opens with `-S <socket>`; `-N` is a global flag beside it.
+      const res = await run([...args.slice(0, 2), "-N", ...args.slice(2)], opts);
+      return !res.ok && isNoTmuxServer(res.stderr)
+        ? refuse(
+            `the companion's tmux server is not up on ${socket} (is not running) — the host wrapper starts the companion container (tmux: ${res.stderr.trim()})`,
+          )
+        : res;
     }
     if (bin === "sh" && rest[0] === "-c" && rest.length === 2) {
       const script = rest[1]!;

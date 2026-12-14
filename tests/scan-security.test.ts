@@ -64,6 +64,7 @@ import {
   THREAT_MODEL_DRAFT_FILE,
   THREAT_MODEL_PASS,
   THREAT_MODEL_RECORD_FILE,
+  threatModelCasePrompt,
   UNMENTIONED_REASON,
   type ScanPorts,
   type ScanSettings,
@@ -1113,6 +1114,34 @@ describe("the threat model's hash is part of every plan key", () => {
 // ---- stage 0 ------------------------------------------------------------------------------
 
 const AUTO = { threat_model: "auto" } as const;
+
+describe("stage 0 quotes every section it asks for back to the lens that revises", () => {
+  // MUTATION: drop "dataIsolation" or "tokenLifetimes" from the revise parts
+  // in threatModelCasePrompt — the section is asked for but never quoted, and
+  // this fails.
+  it("a revision carries the existing model's data-isolation and token-lifetime rules", () => {
+    const tm = parseThreatModel(
+      [
+        "## Entry points",
+        "- `api/**` public routes",
+        "## Data isolation",
+        "- `db/**` every query is scoped by tenant_id",
+        "## Token lifetimes",
+        "- `auth/**` access tokens live 15 minutes",
+      ].join("\n"),
+      "repo",
+    );
+    const prompt = threatModelCasePrompt(
+      { root: "/t", sha: "a".repeat(40), caseId: "r/tm" },
+      "",
+      tm,
+    );
+    expect(prompt).toContain("every query is scoped by tenant_id");
+    expect(prompt).toContain("access tokens live 15 minutes");
+    expect(prompt).toContain("Data isolation:\n");
+    expect(prompt).toContain("Token lifetimes:\n");
+  });
+});
 
 describe("stage 0 drafts the threat model when none exists", () => {
   it("is refused when the repository's or the profile's model exists (auto), and when off", async () => {

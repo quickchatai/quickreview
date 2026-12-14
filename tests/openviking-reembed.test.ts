@@ -819,7 +819,7 @@ describe("resume — journal in, journal out", () => {
       key: "k",
       user: "reviewer",
       sleep: noSleep,
-      fetchFn: async (url, init) => {
+      fetchFn: async (url: string, init?: { method?: string }) => {
         calls.push(`${init?.method ?? "GET"} ${url}`);
         return {
           status: 200,
@@ -847,7 +847,7 @@ describe("resume — journal in, journal out", () => {
       sleep: noSleep,
       deadlineMs: 3,
       now: () => new Date(tick++),
-      fetchFn: async (url, init) => {
+      fetchFn: async (url: string, init?: { method?: string }) => {
         calls.push(`${init?.method ?? "GET"} ${url}`);
         if (init?.method !== "POST")
           return { status: 404, json: async () => ({ status: "error" }) };
@@ -873,7 +873,7 @@ describe("resume — journal in, journal out", () => {
       key: "k",
       user: "reviewer",
       sleep: noSleep,
-      fetchFn: async (_url, init) => {
+      fetchFn: async (_url: string, init?: { method?: string }) => {
         if (init?.method === "POST")
           return {
             status: 200,

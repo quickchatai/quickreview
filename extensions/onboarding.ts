@@ -10,10 +10,16 @@
 // One tool per registered engine step (onboard_<id>), plus:
 //   - onboard_status: reconcile + checklist listing (resume re-verifies every
 //     claimed-done step against reality — the file is never trusted alone);
-//   - finish_and_exit: re-runs the FULL verification; anything red comes back
-//     as the tool result (no exit, ever, while red); all green marks the
-//     checklist complete, writes the companion's first-run marker
-//     (state/companion/first-run.json), and triggers pi's deferred shutdown.
+//   - finish_and_exit: re-runs the FULL verification; a red required step
+//     comes back as the tool result (no exit, ever, while red); every
+//     required step green marks the checklist complete, writes the
+//     companion's first-run marker (state/companion/first-run.json), and
+//     triggers pi's deferred shutdown. Nothing opens the TUI after it: the
+//     result tells the operator to run `qcr tui`.
+//
+// The go_live step's tool asks the owner directly (ctx.ui.input) to type the
+// go-live phrase before it runs a decision to go live; what they type is the
+// confirmation the step receives, never the model's own `confirm`.
 //
 // Convention notes (same shape as companion-guard/tui-view): degrade, never
 // wedge — a pi without registerTool registers nothing and says so; a missing
@@ -33,6 +39,7 @@ import {
 } from "@quickchatai/pi-quickreview/extensions/pi-tool.js";
 import {
   OnboardingEngine,
+  execFileRunner,
   type CheckResult,
   type OnboardAdapters,
   type ReconcileReport,
@@ -42,6 +49,12 @@ import { defaultSteps } from "../src/onboard/steps/index.js";
 import { openStepMemoryForward } from "../src/onboard/stepforward.js";
 import { locateConfig } from "../src/install.js";
 import { registerLoginRoute } from "./login-route.js";
+import {
+  GO_LIVE_CONFIRMATION,
+  GO_LIVE_STEP_ID,
+  goLiveDecisionOf,
+  isGoLiveConfirmation,
+} from "../src/onboard/steps/golive.js";
 import {
   ONBOARD_FINISH_TOOL,
   ONBOARD_STATUS_TOOL,
@@ -56,19 +69,9 @@ const NO_PARAMS = { type: "object", properties: {} } as const;
 export function realAdapters(root: string): OnboardAdapters {
   return {
     fetch: (input, init) => fetch(input, init),
-    runner: {
-      run: (cmd, args) =>
-        new Promise((resolvePromise) => {
-          execFile(cmd, args, { timeout: 60_000 }, (err, stdout, stderr) => {
-            const code = err === null ? 0 : typeof err.code === "number" ? err.code : 1;
-            resolvePromise({
-              code,
-              stdout: String(stdout),
-              stderr: err && !stderr ? String(err.message) : String(stderr),
-            });
-          });
-        }),
-    },
+    // A minute per call; a timeout or a spawn error says so in the result
+    // (timedOut / noExitCode) rather than passing for the program's exit 1.
+    runner: execFileRunner(execFile, { timeoutMs: 60_000 }),
     clock: () => new Date(),
     host: {
       nodeVersion: process.version,
@@ -90,7 +93,8 @@ export function buildEngine(root: string): OnboardingEngine {
 // ---- rendering --------------------------------------------------------------
 
 export function renderChecks(checks: readonly CheckResult[]): string {
-  return checks.map((c) => `${c.ok ? "✓" : "✗"} ${c.name} — ${c.detail}`).join("\n");
+  const mark = (c: CheckResult): string => (c.unknown ? "?" : c.ok ? "✓" : "✗");
+  return checks.map((c) => `${mark(c)} ${c.name} — ${c.detail}`).join("\n");
 }
 
 export function renderStatus(
@@ -118,7 +122,30 @@ export function renderStatus(
   ].join("\n");
 }
 
+/** What pressing R on the board does with the review, by `dry_run` as the
+ * config has it now. */
+export function postingNote(dryRun: boolean | null): string {
+  if (dryRun === true) return "dry-run: nothing is posted";
+  if (dryRun === false) return "this installation is LIVE: the review is posted to GitHub";
+  return "config.toml could not be read, so whether the review is posted is unknown";
+}
+
 // ---- tool belt --------------------------------------------------------------
+
+/**
+ * The owner's go-live confirmation, asked in this terminal. Null when the
+ * session has no dialog UI to ask in; "" when the owner dismisses the prompt.
+ */
+async function ownerGoLiveConfirmation(
+  ctx?: Pick<ExtensionToolContext, "hasUI" | "ui">,
+): Promise<string | null> {
+  if (!ctx?.hasUI) return null;
+  const typed = await ctx.ui.input(
+    `Go live? From the daemon's next start, reviews are posted to GitHub for real. Type ${GO_LIVE_CONFIRMATION} to confirm.`,
+    `${GO_LIVE_CONFIRMATION}, or Esc to stay in dry-run`,
+  );
+  return typed ?? "";
+}
 
 /**
  * Build the tool definitions over an engine. `shutdown` is injected so tests
@@ -134,14 +161,34 @@ export function toolDefinitions(
     label: step.title,
     description:
       `${step.explain} Deterministic: runs the "${step.id}" onboarding step's real checks and returns one ✓/✗ line per check. ` +
-      "Safe to re-run; a failed run leaves the step pending.",
+      "Safe to re-run; a failed run leaves the step pending." +
+      (step.id === GO_LIVE_STEP_ID
+        ? ` A decision to go live also asks the owner, in this terminal, to type ${GO_LIVE_CONFIRMATION}; ` +
+          "nothing changes unless they do."
+        : ""),
     promptSnippet: `Run the ${step.id} onboarding step`,
     // A step that needs the operator's answer declares its own schema; the
     // params land on the step as ctx.input (the ingress choice is one).
     // Everything else takes no input at all.
     parameters: step.parameters ?? NO_PARAMS,
-    execute: async (_id, params) => {
-      const result = await engine.runStep(step.id, params ?? {});
+    execute: async (_id, params, _signal, _onUpdate, ctx) => {
+      let input: Record<string, unknown> = params ?? {};
+      if (step.id === GO_LIVE_STEP_ID && goLiveDecisionOf(input) === "go_live") {
+        const typed = await ownerGoLiveConfirmation(ctx);
+        if (typed === null)
+          return text(
+            `Step "${step.id}" REFUSED — going live needs the owner's own confirmation, typed in this terminal, and this ` +
+              "session has no dialog to ask in. Nothing was changed. The owner can go live from an interactive session, " +
+              "or set dry_run = false in config.toml themselves and restart the daemon.",
+          );
+        if (!isGoLiveConfirmation(typed))
+          return text(
+            `Step "${step.id}" not run — the owner did not type ${GO_LIVE_CONFIRMATION} when asked, so nothing was ` +
+              "changed. Staying in dry-run is a complete, working installation.",
+          );
+        input = { ...input, confirm: typed };
+      }
+      const result = await engine.runStep(step.id, input);
       if (result.ok)
         return text(`Step "${step.id}" completed and recorded.\n${renderChecks(result.checks)}`);
       // A refusal (a disabled or unknown step) runs no checks: its reason is
@@ -174,9 +221,9 @@ export function toolDefinitions(
     name: ONBOARD_FINISH_TOOL,
     label: "Finish onboarding",
     description:
-      "Re-run EVERY verification. While anything is red this refuses and returns the failures — it never exits on red. " +
-      "When all green it marks onboarding complete, writes the companion first-run marker, and shuts this session down; " +
-      "the wizard process then opens the TUI.",
+      "Re-run EVERY verification. While a required step is red this refuses and returns the failures — it never exits on red. " +
+      "When every required step is green it marks onboarding complete, writes the companion first-run marker, and shuts " +
+      "this session down; the operator then opens the TUI with `qcr tui`.",
     promptSnippet: "Verify everything and, only when green, finish onboarding",
     parameters: NO_PARAMS,
     execute: async (_id, _params, _signal, _onUpdate, ctx) => {
@@ -195,11 +242,18 @@ export function toolDefinitions(
       // VERIFY-ON-PIN: ctx.shutdown's own idle-deferral (pi's ExtensionContext) may
       // make the timer redundant — the onboarding smoke step is the evidence.
       setTimeout(() => shutdown(ctx), 250);
+      const openOptional = engine
+        .list()
+        .filter((l) => l.optional && l.status === "pending")
+        .map((l) => l.id);
       return text(
-        `Every step verified green — onboarding is complete (recorded ${result.completed_at}).\n` +
+        `Every required step verified green — onboarding is complete (recorded ${result.completed_at}).\n` +
+          (openOptional.length > 0
+            ? `Optional steps not done yet (each can run any time): ${openOptional.join(", ")}.\n`
+            : "") +
           `${result.marker_written ? "First-run marker written for the companion greeting." : "First-run marker already present — left untouched."}\n` +
-          "This session now shuts down and the TUI opens: the board lists the repository's open pull requests — " +
-          "select one and press R to review it now (dry-run: nothing is posted).",
+          "This session now shuts down. Open the TUI with `qcr tui`: the board lists the repository's open pull requests — " +
+          `select one and press R to review it now (${postingNote(engine.dryRunNow())}).`,
       );
     },
   };
@@ -255,7 +309,7 @@ function registerOnboarding(pi: ExtensionAPI, config: OnboardingConfig): void {
       void fn.call(ctx ?? pi);
     } else {
       console.error(
-        "onboarding: no shutdown API on this pi — type /exit to leave; the wizard will open the TUI.",
+        "onboarding: no shutdown API on this pi — type /exit to leave, then open the TUI with `qcr tui`.",
       );
     }
   };

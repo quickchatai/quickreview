@@ -40,6 +40,7 @@ import {
   type PostOutcome,
 } from "../src/postops.js";
 import { validationText } from "../src/diffplacement.js";
+import { isOwnContent } from "@quickchatai/pi-quickreview/src/identity.js";
 import type { RequestContext } from "../src/ipc/server.js";
 import {
   SECURITY_PASSES_UNKNOWN_LINE,
@@ -149,6 +150,33 @@ describe("post.review in dry-run", () => {
     expect(job.payload_sha256).toBe(r.payload_sha256);
     // The files are exactly what the outbox and verdict watcher read.
     expect(readPostingJob(rig.journal.jobPath(PR, 1))).toBeDefined();
+  });
+
+  // The gate's record holds what would have been sent, a guard's softening
+  // included: the dry-run line names that event.
+  // MUTATION: name `event` in submit()'s dry-run line again — this fails.
+  it("a softened change request is reported as the COMMENT the dry-run record holds", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "findings");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("dryrun");
+    expect(dryrunRecords()[0]!.body.event).toBe("COMMENT");
+    expect(out.lines[0]).toMatch(new RegExp(`^dry-run: post COMMENT review on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
   });
 
   it("answers a repeat with the recorded receipt and records nothing twice", async () => {
@@ -668,6 +696,95 @@ describe("post.review live", () => {
     });
   });
 
+  // The session reads the success line as what is on the PR: it names the
+  // event GitHub confirmed, never the one asked for.
+  // MUTATION: name `event` in submit()'s posted line again — this fails.
+  it("a softened change request is reported as the COMMENT GitHub confirmed", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "findings");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    expect(out.lines[0]).toMatch(new RegExp(`-> COMMENT review posted on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
+    expect(out.lines.join("\n")).not.toMatch(/REQUEST_CHANGES review posted/);
+  });
+
+  // MUTATION: drop the event from posted-from-marker's line in handoff() — this fails.
+  it("a softened review found by its marker after an unanswered POST is reported as GitHub holds it", async () => {
+    rig.gh.failReviewPost = "network";
+    rig.gh.reviews = [
+      {
+        id: 777,
+        user: { login: BOT },
+        state: "COMMENTED",
+        commit_id: HEAD,
+        body: `landed\n\n${postingMarker(KEY)}`,
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "landed");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out).toMatchObject({ status: "posted", review_id: 777 });
+    expect(out.lines[0]).toMatch(/GitHub holds a COMMENT review \(REQUEST_CHANGES was asked for\)/);
+  });
+
+  // A failed marker read proves nothing about the POST GitHub did not
+  // answer: the session is told delivery is unknown, never "not on GitHub".
+  // MUTATION: say "the review is not on GitHub" for marker "unreadable" in handoff() — this fails.
+  it("an unanswered POST whose marker read fails is deferred with its delivery unknown", async () => {
+    rig.gh.failReviewPost = 502;
+    rig.gh.failReviews = 500;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "will defer");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    const text = out.lines.join("\n");
+    expect(text).not.toMatch(/not on GitHub/);
+    expect(text).toMatch(/whether the review landed is unknown/);
+    expect(text).toMatch(/Do NOT post again/);
+    expect(receipt()).toMatchObject({
+      status: "deferred",
+      defer_reason: /marker read: unreadable/,
+    });
+  });
+
+  // The control beside it: a marker read that answered, and found nothing,
+  // may say so.
+  it("an unanswered POST whose marker read finds nothing says the review is not on GitHub", async () => {
+    rig.gh.failReviewPost = 502;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "will defer");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.lines[0]).toMatch(/the review is not on GitHub \(marker read: none\)/);
+  });
+
   it("refuses a head that moved since the round reviewed it (guard 5) and may post again after", async () => {
     rig.gh.pr.head = MOVED;
     const body = rig.write(`pr-${PR}-round-1-review.md`, "stale");
@@ -913,6 +1030,97 @@ describe("post.review live", () => {
     expect(rig.journal.readJob(PR, 1)).toMatchObject({ status: "pending" });
   });
 
+  // MUTATION: drop the retryAfterMs handoff() hands the journal — this fails.
+  it("a rate-limited POST hands GitHub's requested wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failReviewPost = 429;
+    rig.gh.failReviewRetryAfterS = 600;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "later");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:10:00.000Z",
+      next_attempt_at: "2026-10-14T10:10:00.000Z",
+    });
+  });
+
+  // GitHub asked for a wait with the failed POST (a rate limit, a 5xx with
+  // `Retry-After`): nothing is read during it. The deferred retry reads the
+  // marker first, once the wait is over.
+  // MUTATION: read the marker in handoff() whatever wait GitHub asked for — this fails.
+  it.each([429, 503])(
+    "a POST answered %s with a requested wait reads nothing from GitHub during that wait",
+    async (status) => {
+      await rig.server.stop();
+      rig.store.close();
+      rmSync(rig.root, { recursive: true, force: true });
+      const t = new Date("2026-10-14T10:00:00.000Z");
+      rig = await buildRig(false, clients, { now: () => t });
+      roundCommand();
+      rig.gh.failReviewPost = status;
+      rig.gh.failReviewRetryAfterS = 600;
+      const body = rig.write(`pr-${PR}-round-1-review.md`, "later");
+      const c = await rig.connect("c-round");
+      const out = await c.request<PostOutcome>(
+        "post.review",
+        { pr: PR, event: "COMMENT", body_file: body },
+        { pr: PR },
+      );
+      expect(out.status).toBe("deferred");
+      const posted = rig.gh.calls.findIndex((x) => x.method === "POST");
+      expect(posted).toBeGreaterThanOrEqual(0);
+      expect(rig.gh.calls.slice(posted + 1)).toEqual([]);
+      expect(out.lines.join("\n")).toMatch(/GitHub asked for a wait of 600 s/);
+      expect(out.lines.join("\n")).toMatch(/Do NOT post again/);
+      expect(receipt()).toMatchObject({
+        status: "deferred",
+        defer_reason: /marker read: not before GitHub's requested wait ends/,
+      });
+      expect(rig.journal.readJob(PR, 1)).toMatchObject({
+        status: "pending",
+        not_before: "2026-10-14T10:10:00.000Z",
+      });
+    },
+  );
+
+  // MUTATION: drop the retryAfterMs the pr-unreadable deferral hands the journal — this fails.
+  it("a gate whose PR read was rate-limited hands GitHub's wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failPr = 429;
+    rig.gh.failPrRetryAfterS = 300;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "x");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    expect(rig.gh.posts()).toEqual([]);
+    expect(receipt()).toMatchObject({ status: "deferred", defer_reason: /^pr-unreadable/ });
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:05:00.000Z",
+      next_attempt_at: "2026-10-14T10:05:00.000Z",
+    });
+  });
+
   // MUTATION: drop the `res.blocked === "pr-unreadable"` deferral in submit — this fails.
   it("a gate that cannot read the PR defers the post: nothing sent, the outbox owns it", async () => {
     rig.gh.failPr = 502;
@@ -1038,14 +1246,50 @@ describe("post.approval live: the CI pre-check", () => {
     expect(out.status).toBe("posted");
     expect(receipt()).toMatchObject({ status: "confirmed", actual_event: "APPROVE" });
     expect(rig.gh.posts()[0]!.body).toMatchObject({ event: "APPROVE", commit_id: HEAD });
+    // The audit row names what went out and where: the recheck watcher's proof.
+    expect(rig.store.reviewPostLanded(PR, { event: "APPROVE", head_sha: HEAD, since: null })).toBe(
+      true,
+    );
+  });
+
+  // A recheck held behind the round is delivered on the round's own worker
+  // after its turns, so its change request carries the round's key. The
+  // round's approval receipt is not a receipt for it: answering it
+  // "already confirmed" told the session a change request had been posted
+  // that never was.
+  // MUTATION: drop the intendedEvent check in postReview — this fails.
+  it("a change request under the key of the round's posted approval is refused, never confirmed by it", async () => {
+    expect((await approve()).status).toBe("posted");
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "the delta broke the parser");
+    const c = await rig.connect("c-round");
+    const err = await c
+      .request<PostOutcome>(
+        "post.review",
+        { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+        { pr: PR },
+      )
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "blocked" });
+    expect((err as Error).message).toMatch(/APPROVE review[\s\S]*nothing was posted/i);
+    expect(rig.gh.posts().filter((p) => /\/reviews$/.test(p.path))).toHaveLength(1);
+    expect(receipt()).toMatchObject({ status: "confirmed", intended_event: "APPROVE" });
+    expect(
+      rig.store.reviewPostLanded(PR, { event: "REQUEST_CHANGES", head_sha: HEAD, since: null }),
+    ).toBe(false);
   });
 
   // MUTATION: restore the `throw` in approval()'s trigger-step catch — this fails.
+  // MUTATION: `break` instead of `continue` after a failed step — this fails
+  // (approvalActions' documented contract: each cleanup step is tried).
   it("a trigger step that fails after the approval is a line, never a refusal", async () => {
     rig.gh.failDeletes = 500;
     const out = await approve();
     expect(out.status).toBe("posted");
     expect(out.lines.filter((l) => /the approval is posted, but/.test(l))).toHaveLength(2);
+    // The second cleanup step is tried although the first failed.
+    const deletes = rig.gh.calls.filter((c) => c.method === "DELETE").map((c) => c.path);
+    expect(deletes.some((p) => /\/labels\//.test(p))).toBe(true);
+    expect(deletes.some((p) => /\/requested_reviewers/.test(p))).toBe(true);
   });
 
   it("a checks read past the deadline is transient: deferred", async () => {
@@ -1058,6 +1302,24 @@ describe("post.approval live: the CI pre-check", () => {
     const out = await approve();
     expect(out.status).toBe("deferred");
     expect(receipt()).toMatchObject({ defer_reason: /^ci-unreadable: .*did not answer within/ });
+  });
+
+  // MUTATION: drop the retryAfterMs the CI deferral hands the journal — this fails.
+  it("a rate-limited checks read hands GitHub's requested wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failChecks = new GitHubRequestError("GET", "/check-runs", 429, "rate limited", 300_000);
+    const out = await approve();
+    expect(out.status).toBe("deferred");
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:05:00.000Z",
+      next_attempt_at: "2026-10-14T10:05:00.000Z",
+    });
   });
 });
 
@@ -1122,6 +1384,18 @@ describe("post.approval", () => {
     await c.request("post.approval", { pr: PR }, { pr: PR });
     expect(dryrunRecords()[0]!.body.body).toContain("Automated review: approved.");
   });
+
+  it("a change request under the key of the round's recorded approval is refused in dry-run too", async () => {
+    const c = await rig.connect("c-round");
+    expect((await c.request<PostOutcome>("post.approval", { pr: PR }, { pr: PR })).status).toBe(
+      "dryrun",
+    );
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "the delta broke the parser");
+    await expect(
+      c.request("post.review", { pr: PR, event: "REQUEST_CHANGES", body_file: body }, { pr: PR }),
+    ).rejects.toMatchObject({ code: "blocked" });
+    expect(dryrunRecords().filter((r) => r.kind === "create_review")).toHaveLength(1);
+  });
 });
 
 describe("post.reply", () => {
@@ -1139,6 +1413,8 @@ describe("post.reply", () => {
       { pr: PR },
     );
     expect(out.status).toBe("dryrun");
+    // a dry-run record is no post the command landed
+    expect(rig.store.commandPostsLanded(PR, "c-answer")).toBe(0);
     expect(dryrunRecords()).toEqual([
       expect.objectContaining({
         kind: "create_review_comment_reply",
@@ -1186,7 +1462,12 @@ describe("post.reply live", () => {
     // the reconcile's ungated-review audit reads this to excuse the reply's
     // wrapper review (execboundary.ts isGatedReplyWrapper)
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
-    expect(rig.store.botCommentIds(PR)).toContain(9100);
+    expect(rig.store.gatedCommentIds(PR)).toContain(9100);
+    // …as a reply in thread 9001, never a thread of its own (`qcr why`).
+    // MUTATION: register the reply without its target — this fails.
+    expect(rig.store.botThreadCount(PR)).toBe(0);
+    // the daemon's durable count of what the command landed (a lost worker's)
+    expect(rig.store.commandPostsLanded(PR, "c-answer")).toBe(1);
   });
 
   const reply = async () => {
@@ -1216,6 +1497,7 @@ describe("post.reply live", () => {
     const out = await reply();
     expect(out.status).toBe("already_confirmed");
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
+    expect(rig.store.botThreadCount(PR)).toBe(0);
     expect(replyPosts()).toHaveLength(1);
   });
 
@@ -1354,7 +1636,7 @@ describe("post.reply: one owner per reply", () => {
         root,
         adapter,
         store: {
-          registerBotComment: () => {},
+          registerGatedBotComment: () => {},
           logEvent: () => {},
           reviewedHead: () => undefined,
           roundsFor: () => [],
@@ -1578,6 +1860,147 @@ describe("what a post can never be", () => {
     const c = await rig.connect("c-answer");
     await c.request("post.review", { pr: PR, event: "COMMENT", body_file: body }, { pr: PR });
     expect(dryrunRecords()[0]!.body.commit_id).toBe(HEAD);
+  });
+});
+
+// A command with no round — a recheck's wake above all — keys nothing, yet its
+// prompt pins the head it examined (`QCR_EXPECTED_HEAD=<head>` on the posting
+// call). That pin is the review's commit: posted against the head examined,
+// and refused by guard 5 when the PR moved — never refused for want of a
+// round, and never posted at whatever head the PR has moved on to.
+// MUTATION: refuse expected_head on a command with no round again — red.
+describe("a command with no round pins the head it examined", () => {
+  beforeEach(async () => {
+    rig = await build(false);
+    plainCommand("c-wake");
+  });
+
+  it("posts the change request against the pinned head", async () => {
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    expect(rig.gh.posts()).toHaveLength(1);
+    expect(rig.gh.posts()[0]!.body).toMatchObject({
+      commit_id: HEAD,
+      event: "REQUEST_CHANGES",
+      body: "regression",
+    });
+    // No round: no receipt is keyed for it.
+    expect(existsSync(receiptsDir())).toBe(false);
+  });
+
+  // With no receipt to confirm, the event comes from GitHub's own answer.
+  // MUTATION: name `event` in submit()'s posted line again — this fails.
+  it("a softened change request with no round is reported as the COMMENT GitHub holds", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(rig.gh.posts()[0]!.body.event).toBe("COMMENT");
+    expect(out.lines[0]).toMatch(new RegExp(`-> COMMENT review posted on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
+  });
+
+  it("is refused by guard 5 when the PR moved past the pinned head", async () => {
+    rig.gh.pr.head = MOVED;
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "stale");
+    const c = await rig.connect("c-wake");
+    await expect(
+      c.request(
+        "post.review",
+        { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+        { pr: PR },
+      ),
+    ).rejects.toMatchObject({ code: "blocked", message: /head-drift/ });
+    expect(rig.gh.posts()).toEqual([]);
+  });
+
+  it("still may not claim a round or a key, and pins only a full sha", async () => {
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "x");
+    const c = await rig.connect("c-wake");
+    const ask = (extra: Record<string, unknown>) =>
+      c.request("post.review", { pr: PR, event: "COMMENT", body_file: body, ...extra }, { pr: PR });
+    await refusedWith(ask({ expected_head: HEAD, round_no: 1 }), "bad_request");
+    await refusedWith(ask({ expected_head: HEAD, posting_key: KEY }), "bad_request");
+    await refusedWith(ask({ expected_head: "68b8040" }), "bad_request");
+    await refusedWith(ask({ expected_head: 7 }), "bad_request");
+    expectNoTrace();
+  });
+});
+
+// Person mode posts on the person's own account, so the login proves nothing:
+// only a marker or the footer tells the reviewer's review from the person's
+// (packages/pi-plugin/src/identity.ts), and capture files anything else as a
+// human's words. A round's post carries its posting marker; one with no round
+// (an operator-authorized answer, a wake) carries the reviewer's own.
+// MUTATION: post the unkeyed body as given in PostOps.postReview — the two
+// person-mode cases fail.
+describe("person mode: a post with no round still carries the reviewer's marker", () => {
+  const person = { auth: "user" as const, bot_login: BOT, app_slug: "" };
+  const personRig = async (): Promise<void> => {
+    rig = await buildRig(false, clients, { personMode: true });
+    plainCommand("c-wake");
+  };
+
+  it("an approval with the default body", async () => {
+    await personRig();
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.approval",
+      { pr: PR, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    const body = String(rig.gh.posts()[0]!.body.body);
+    expect(body).toContain("Automated review: approved.");
+    expect(rig.gh.posts()[0]!.body.event).toBe("COMMENT"); // the person-mode guard's
+    expect(isOwnContent(person, BOT, body)).toBe(true);
+    expect(isOwnContent(person, BOT, "Automated review: approved.")).toBe(false);
+  });
+
+  it("a review", async () => {
+    await personRig();
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    const posted = String(rig.gh.posts()[0]!.body.body);
+    expect(posted.startsWith("regression")).toBe(true);
+    expect(isOwnContent(person, BOT, posted)).toBe(true);
+  });
+
+  it("app mode posts the body exactly as given: the login is the identity there", async () => {
+    rig = await build(false);
+    plainCommand("c-wake");
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(rig.gh.posts()[0]!.body.body).toBe("regression");
   });
 });
 

@@ -23,8 +23,9 @@ its license, and where the full text and provenance live in this tree.
 
 - Upstream: the pi coding agent package
   `@earendil-works/pi-coding-agent`, file
-  `examples/extensions/inline-bash.ts`, vendored verbatim (2026-08-25 at
-  0.84.1; byte-identical at the current 0.84.4 pin).
+  `examples/extensions/inline-bash.ts`, copied 2026-08-25 at 0.84.1
+  (byte-identical at 0.84.4) and since MODIFIED: the file's header lists
+  each change from the example.
 - License: **MIT** (the pi package's license). The MIT text as it applies to
   this file:
 

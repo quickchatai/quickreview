@@ -56,8 +56,8 @@ import {
   matchesQuery,
   normalizeTag,
   refOf,
+  sweepIfAble,
   type MemoryEntry,
-  type MemoryStore,
 } from "../memory/store.js";
 
 export const SURVEY_FILE = "setup/survey.json";
@@ -68,6 +68,7 @@ export const SURVEY_VERSION = 1;
 export const DEFAULT_SURVEY_CONCURRENCY = 4;
 
 export type CaseStatus = "pending" | "running" | "done" | "failed" | "stopped";
+const CASE_STATUSES: readonly CaseStatus[] = ["pending", "running", "done", "failed", "stopped"];
 export type RunState = "running" | "complete" | "partial" | "stopped";
 
 export interface SurveyCaseState {
@@ -240,6 +241,22 @@ export class SurveyRunner {
       if (current !== null && (typeof current !== "object" || !Array.isArray(current.cases))) {
         throw new Error("`current` is not a survey run");
       }
+      for (const c of current?.cases ?? []) {
+        const k = c as Partial<SurveyCaseState> | null;
+        if (
+          typeof k !== "object" ||
+          k === null ||
+          typeof k.id !== "string" ||
+          typeof k.unit !== "string" ||
+          (k.stage !== "repo" && k.stage !== "unit") ||
+          !Array.isArray(k.files) ||
+          !k.files.every((f) => typeof f === "string") ||
+          typeof k.lines !== "number" ||
+          !CASE_STATUSES.includes(k.status as CaseStatus)
+        ) {
+          throw new Error("`current` holds a case that is not a survey case");
+        }
+      }
       return {
         file: {
           version: SURVEY_VERSION,
@@ -284,17 +301,20 @@ export class SurveyRunner {
       // the old notes live without a word. An engine that can tell an outage
       // from an empty store (OpenViking's sweep) is asked that way; any part
       // unread makes the answer UNKNOWN (null).
-      const sweeper = memory as MemoryStore & {
-        sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
-      };
-      if (typeof sweeper.sweep === "function") {
-        const sweep = await sweeper.sweep();
-        if (sweep.unread.length > 0) return null;
+      const sweep = await sweepIfAble(memory);
+      if (sweep !== null) {
+        if (sweep.unread.length > 0) {
+          this.ports.log?.(
+            `setup: survey memory sweep left ${sweep.unread.length} part(s) unread: ${sweep.unread.join(", ")}`,
+          );
+          return null;
+        }
         entries = sweep.entries.filter((e) => matchesQuery(e, "", { tag: SURVEY_TAG }));
       } else {
         entries = await memory.search("", { tag: SURVEY_TAG });
       }
-    } catch {
+    } catch (err) {
+      this.ports.log?.(`setup: could not read survey memory: ${clean(err)}`);
       return null;
     }
     return entries.flatMap((e) => {
@@ -408,10 +428,7 @@ export class SurveyRunner {
 
     const now = this.ports.clock();
     const run: SurveyRun = {
-      id: `survey-${now
-        .toISOString()
-        .replace(/[-:]/g, "")
-        .replace(/\.\d+Z$/, "Z")}`,
+      id: `survey-${now.toISOString().replace(/[-:.]/g, "")}`,
       started_at: now.toISOString(),
       finished_at: null,
       head: p.head,
@@ -536,11 +553,11 @@ export class SurveyRunner {
       this.runCase(ctx, c, repoFinished ? repoNotes : null, repoPartial),
     );
 
-    if (signal.aborted) {
+    const stopped = (): void => {
       for (const c of run.cases) if (c.status === "pending") c.status = "stopped";
       this.settle(file, run, "stopped");
-      return;
-    }
+    };
+    if (signal.aborted) return stopped();
     // A run that could not see the earlier survey memory could not supersede
     // it: it is not complete, so a plain start may run it again once memory
     // answers, rather than a "re-survey" leaving two generations live.
@@ -551,8 +568,10 @@ export class SurveyRunner {
     if (complete) {
       // Whatever earlier survey memory is still live belongs to a unit this
       // cut no longer has (or to @repo parts that no longer exist).
-      if (!(await this.supersede(run, ctx.earlier, () => true))) ctx.retireFailed = true;
+      if (!(await this.supersede(run, ctx.earlier, () => true, signal))) ctx.retireFailed = true;
     }
+    // A stop accepted while those were retired ends the run there.
+    if (signal.aborted) return stopped();
     complete &&= !ctx.retireFailed;
     this.settle(file, run, complete ? "complete" : "partial");
   }
@@ -602,6 +621,15 @@ export class SurveyRunner {
     c.status = "running";
     c.started_at = this.ports.clock().toISOString();
     this.store(file);
+    // A note names the run's commit only when every file the case reads was
+    // that commit's, before the case and after it: an edited working tree is
+    // not the commit, and its notes carry no sha.
+    const focus = plan.files.map((f) => f.path);
+    const atHead = (): boolean =>
+      run.head !== null &&
+      this.ports.repo.head() === run.head &&
+      this.ports.repo.matchesHead?.(focus) === true;
+    const headBefore = atHead();
 
     let outcome;
     try {
@@ -635,7 +663,6 @@ export class SurveyRunner {
     // A lens that opened none of its files read nothing, whatever it
     // answered: its notes are not drawn from the code, and it must never
     // authorize retiring the unit's earlier notes.
-    const focus = plan.files.map((f) => f.path);
     const unread = unreadFocus(outcome.reads, focus, this.opts.repoRoot);
     if (unread !== null) {
       c.status = "failed";
@@ -666,9 +693,10 @@ export class SurveyRunner {
       this.store(file);
       return null;
     }
+    const sha = headBefore && atHead() ? run.head : null;
     const written: string[] = [];
     for (const note of parsed.notes) {
-      const r = await this.write(surveyMemoryText(note, plan.unit, run.id, run.head));
+      const r = await this.write(surveyMemoryText(note, plan.unit, run.id, sha));
       if (r.ok) {
         c.notes_written++;
         written.push(`[${note.kind}] ${note.text}`);
@@ -684,7 +712,7 @@ export class SurveyRunner {
     // every file was opened and every note landed; a partial read keeps them.
     const mine = run.cases.filter((x) => x.unit === plan.unit);
     if (mine.every(caseComplete)) {
-      if (!(await this.supersede(run, ctx.earlier, (unit) => unit === plan.unit)))
+      if (!(await this.supersede(run, ctx.earlier, (unit) => unit === plan.unit, signal)))
         ctx.retireFailed = true;
       this.store(file);
     }
@@ -700,17 +728,20 @@ export class SurveyRunner {
   }
 
   /** Retire the `earlier` entries (of any other run) whose unit `which`
-   * picks, taking each out of `earlier` so none is retired twice. False when
-   * memory refused any retire (recorded in `run.problems`). */
+   * picks, taking each out of `earlier` so none is retired twice. Stops at a
+   * stop: nothing more is retired once `signal` aborts. False when memory
+   * refused any retire (recorded in `run.problems`) or a stop cut it short. */
   private async supersede(
     run: SurveyRun,
     earlier: LiveSurveyEntry[],
     which: (unit: string | null) => boolean,
+    signal: AbortSignal,
   ): Promise<boolean> {
     let ok = true;
     for (const e of [...earlier]) {
       // Never this run's own.
       if (!supersedable(e) || e.run === run.id || !which(e.unit)) continue;
+      if (signal.aborted) return false;
       earlier.splice(earlier.indexOf(e), 1);
       let r: { ok: boolean; message: string };
       try {

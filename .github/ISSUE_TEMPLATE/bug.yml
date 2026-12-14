@@ -25,7 +25,11 @@ body:
     id: version
     attributes:
       label: Version
-      description: The output of `qcr version`.
+      description: >-
+        The output of `qcr version`. With the pi plugin alone, which has no
+        `qcr`: `pi --version`, and the version in the package.json under the
+        path `pi list` shows for @quickchatai/pi-quickreview. With the GitHub
+        Action: the ref after `uses:`.
     validations:
       required: true
   - type: dropdown

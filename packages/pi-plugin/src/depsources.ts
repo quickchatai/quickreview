@@ -51,7 +51,7 @@ import {
 import { basename, dirname, join, posix, resolve, sep } from "node:path";
 import * as zlib from "node:zlib";
 import { parse as parseToml } from "smol-toml";
-import { flatControls } from "./codespan.js";
+import { codePath, flatControls } from "./codespan.js";
 
 // ---------------------------------------------------------------------------
 // Public shapes
@@ -313,9 +313,10 @@ const NODE_BUILTINS = new Set([
 
 // `import … from 'x'` / `export … from 'x'`, `import 'x'`, `require('x')`,
 // `import('x')`. Deliberately a regex scan, not a parser: a false positive
-// costs nothing (an npm import must still be DECLARED in a manifest or
-// lockfile to be requested, except in a tree with neither, where Resolver.npm
-// asks the registry for the bare name), a missed import costs one library.
+// costs at most one extra package request (the importer scan does not filter
+// by manifest: Resolver.npm resolves the bare name, from a declaring manifest
+// or lockfile when there is one and from the registry otherwise), a missed
+// import costs one library.
 //
 // The `… from 'x'` form is NOT one regex: an `import … from` pattern needs an
 // unbounded gap, and a lazy gap re-scans the whole suffix at every `import`
@@ -663,7 +664,7 @@ export interface NpmLock {
    * workspace's own node_modules; pnpm: the importer that resolves the name
    * to a local path): name → the workspace dirs, relative to the lock. A file
    * outside them resolves the name like any other package. */
-  scopedLinks: Map<string, string[]>;
+  scopedLinks: Map<string, Set<string>>;
 }
 
 function emptyLock(): NpmLock {
@@ -676,20 +677,26 @@ function addLink(lock: NpmLock, name: string, scope: string): void {
     lock.links.add(name);
     return;
   }
-  const scopes = lock.scopedLinks.get(name) ?? [];
-  if (!scopes.includes(scope)) scopes.push(scope);
+  // A Set: a lockfile is PR-controlled, and a linear `includes` per link made
+  // one name linked from many workspaces a quadratic daemon stall.
+  const scopes = lock.scopedLinks.get(name) ?? new Set<string>();
+  scopes.add(scope);
   lock.scopedLinks.set(name, scopes);
+}
+
+/** Is a file at `relInLockDir` inside the workspace `scope`? */
+function inWorkspace(relInLockDir: string, scope: string): boolean {
+  return relInLockDir === scope || relInLockDir.startsWith(`${scope}/`);
 }
 
 /** Does `name` resolve to a local package for a file at `relInLockDir`? */
 function isLinked(lock: NpmLock, name: string, relInLockDir: string): boolean {
-  const covers = (scope: string): boolean =>
-    relInLockDir === scope || relInLockDir.startsWith(`${scope}/`);
+  const covers = (scope: string): boolean => inWorkspace(relInLockDir, scope);
   // Node resolves from the NEAREST node_modules: a link is the answer only
   // when no installed copy sits in a deeper workspace that also holds the file.
   const linkDepth = Math.max(
     lock.links.has(name) ? 0 : -1,
-    ...(lock.scopedLinks.get(name) ?? []).filter(covers).map((scope) => scope.length),
+    ...[...(lock.scopedLinks.get(name) ?? [])].filter(covers).map((scope) => scope.length),
   );
   if (linkDepth < 0) return false;
   const copyDepth = Math.max(
@@ -835,7 +842,10 @@ function addYarnBlock(
       lock.links.add(s.name);
       continue;
     }
-    ranges.set(s.name, [...(ranges.get(s.name) ?? []), range]);
+    // Pushed, never re-spread: one header can list a name thousands of times.
+    const have = ranges.get(s.name);
+    if (have) have.push(range);
+    else ranges.set(s.name, [range]);
   }
   if (!VERSION_LIKE.test(version)) return;
   const foreign = isForeignResolved(resolved) ? { foreign: true as const } : {};
@@ -1067,6 +1077,9 @@ export function parsePnpmLock(
  * it, instead of fetching PyPI's same-named release and calling it the lock. */
 const PY_FOREIGN_PIN_PREFIX = "@ ";
 
+/** The distribution-name grammar every Python declaration reader shares (regex source). */
+const PY_DIST_NAME = "[A-Za-z0-9][A-Za-z0-9._-]*";
+
 /**
  * uv.lock / poetry.lock: `[[package]]` blocks with `name` and `version`. A
  * line scanner, not a TOML parser — only the block's own top-level keys are
@@ -1205,7 +1218,7 @@ export interface PyReq {
 /** One PEP 508 requirement string → normalised name + spec. */
 function parsePep508(line: string): ({ name: string } & PyReq) | null {
   const s = (line.split(";")[0] ?? "").replace(/\s--hash[=\s]\S+/g, "").trim();
-  const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$/.exec(s);
+  const m = new RegExp(`^(${PY_DIST_NAME})\\s*(?:\\[[^\\]]*\\])?\\s*(.*)$`).exec(s);
   if (!m) return null;
   const name = normPy(m[1] ?? "");
   let spec = (m[2] ?? "").trim();
@@ -1324,7 +1337,7 @@ export function parsePyprojectDeps(text: string, publicSources?: Set<string>): M
       table === "tool.poetry.dev-dependencies" ||
       /^tool\.poetry\.group\.[^.]+\.dependencies$/.test(table);
     if (!poetry) continue;
-    const kv = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*(.+)$/.exec(line);
+    const kv = new RegExp(`^(${PY_DIST_NAME})\\s*=\\s*(.+)$`).exec(line);
     if (!kv) continue;
     const name = normPy(kv[1] ?? "");
     if (name === "python" || out.has(name)) continue;
@@ -1514,7 +1527,7 @@ export function pythonManifestEdits(
       const r = parsePep508(s);
       if (r) found.push({ name: r.name, range: r.range, spec: r.range });
     }
-    const kv = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*=(.*)$/.exec(body);
+    const kv = new RegExp(`^\\s*(${PY_DIST_NAME})\\s*=(.*)$`).exec(body);
     if (kv?.[1])
       found.push({
         name: normPy(kv[1]),
@@ -1789,9 +1802,7 @@ function pickLocked(
 }
 
 function lockPool(entries: LockEntry[], relInLockDir: string): LockEntry[] {
-  const inScope = entries.filter(
-    (e) => e.scope && (relInLockDir === e.scope || relInLockDir.startsWith(`${e.scope}/`)),
-  );
+  const inScope = entries.filter((e) => e.scope && inWorkspace(relInLockDir, e.scope));
   // Node resolves from the NEAREST node_modules: only the deepest enclosing
   // workspace's copies count, never a max across its ancestors.
   const depth = Math.max(0, ...inScope.map((e) => e.scope?.length ?? 0));
@@ -2060,6 +2071,8 @@ interface DirInfo {
   npmLocks: NpmLock[];
   npmDefaultForeign: boolean;
   npmScopeForeign: Map<string, boolean>;
+  /** Whether the registry in force here for this package (scope first, then default) is foreign. */
+  registryForeign: (name: string) => boolean;
   pkg: PackageJsonInfo | null;
   pyPins: Map<string, string>;
   /** Distributions a Python lockfile here records as local (first-party). */
@@ -2183,6 +2196,7 @@ class Resolver {
       npmLocks,
       npmDefaultForeign,
       npmScopeForeign,
+      registryForeign,
       pkg,
       pyPins,
       pyLocal,
@@ -2213,7 +2227,7 @@ class Resolver {
         if (info.pkg.name === name) return "first-party";
         if (range === undefined && info.pkg.deps.has(name)) {
           range = info.pkg.deps.get(name);
-          defaultForeign = info.npmScopeForeign.get(name.split("/")[0]!) ?? info.npmDefaultForeign;
+          defaultForeign = info.registryForeign(name);
         }
       }
       for (const l of info.npmLocks) {
@@ -2851,8 +2865,10 @@ export function unpackEntries(
       rejected++;
       continue;
     }
+    const added: string[] = [];
     for (let d = posix.dirname(rel); d !== "." && !dirs.has(d); d = posix.dirname(d)) {
       dirs.add(d);
+      added.push(d);
       if (dirs.size > maxDirs)
         throw new SkipError(`archive creates more than ${maxDirs} directories`);
     }
@@ -2862,6 +2878,8 @@ export function unpackEntries(
       mkdirSync(dirname(dest), { recursive: true });
     } catch (err) {
       if (!isNameClash(err)) throw err;
+      // Nothing was created: the allowance counts created directories only.
+      for (const d of added) dirs.delete(d);
       continue; // a file/dir name clash inside the archive: that one entry is lost
     }
     for (let d = posix.dirname(rel); d !== "." && !created.has(d); d = posix.dirname(d))
@@ -3265,7 +3283,11 @@ function encodeNpmName(name: string): string {
   return name.startsWith("@") ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
 }
 
-async function prepareNpm(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
+async function prepareNpm(
+  req: DepRequest,
+  ctx: PrepCtx,
+  trace: { resolved?: string } = {},
+): Promise<Outcome> {
   const name = req.name;
   if (!NPM_NAME_RE.test(name)) throw new SkipError("not a valid npm package name");
   rejectUnfetchable(req);
@@ -3301,6 +3323,7 @@ async function prepareNpm(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
       );
       if (!picked) throw new SkipError(`no published version matches ${clip(range, 40)}`);
       version = picked;
+      trace.resolved = picked;
       resolvedFrom = range;
       const hit = fromCache(ctx, req, name, version, resolvedFrom);
       if (hit) return hit;
@@ -3358,7 +3381,11 @@ function choosePyFile(files: PyFile[]): PyFile | null {
   );
 }
 
-async function preparePypi(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
+async function preparePypi(
+  req: DepRequest,
+  ctx: PrepCtx,
+  trace: { resolved?: string } = {},
+): Promise<Outcome> {
   const name = normPy(req.name);
   if (!/^[a-z0-9][a-z0-9.-]*$/.test(name)) throw new SkipError("not a valid PyPI project name");
   rejectUnfetchable(req);
@@ -3395,6 +3422,7 @@ async function preparePypi(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
       version = picked;
       files = pyFiles(releases[picked]);
     }
+    trace.resolved = version;
     resolvedFrom = range;
     const hit = fromCache(ctx, req, name, version, resolvedFrom);
     if (hit) return hit;
@@ -3439,10 +3467,16 @@ function requestIdentity(req: DepRequest): { version?: string; range?: string } 
 
 async function prepareOne(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
   let out: Outcome;
+  const trace: { resolved?: string } = {};
   try {
-    out = req.ecosystem === "npm" ? await prepareNpm(req, ctx) : await preparePypi(req, ctx);
+    out =
+      req.ecosystem === "npm"
+        ? await prepareNpm(req, ctx, trace)
+        : await preparePypi(req, ctx, trace);
   } catch (e) {
-    const reason = e instanceof SkipError ? e.message : `unpack failed: ${short(e)}`;
+    const base = e instanceof SkipError ? e.message : `unpack failed: ${short(e)}`;
+    // An unlocked range names the release it resolved to, so the failure can be traced.
+    const reason = trace.resolved !== undefined ? `${base} [resolved ${trace.resolved}]` : base;
     out = {
       ok: false,
       skip: { ecosystem: req.ecosystem, name: req.name, ...requestIdentity(req), reason },
@@ -3656,10 +3690,10 @@ export function renderDependencyNote(m: DepManifest): string {
     for (const s of m.sources) {
       const unlocked =
         s.range !== undefined
-          ? ` (no lockfile pin: the registry's resolved match for \`${f(s.range)}\`)`
+          ? ` (no lockfile pin: the registry's resolved match for ${codePath(s.range)})`
           : "";
       lines.push(
-        `- ${s.ecosystem} \`${f(s.name)}@${f(s.version)}\`${unlocked} — ${f(s.why)} → \`${f(s.path)}\``,
+        `- ${s.ecosystem} ${codePath(`${s.name}@${s.version}`)}${unlocked} — ${f(s.why)} → ${codePath(s.path)}`,
       );
     }
   } else {
@@ -3672,7 +3706,7 @@ export function renderDependencyNote(m: DepManifest): string {
       .slice(0, MAX_RENDERED_SKIPS)
       .map(
         (s) =>
-          `\`${f(s.name)}${s.version ? `@${f(s.version)}` : s.range ? ` ${f(s.range)}` : ""}\` (${f(s.reason)})`,
+          `${codePath(`${s.name}${s.version ? `@${s.version}` : s.range ? ` ${s.range}` : ""}`)} (${f(s.reason)})`,
       );
     const more = m.skipped.length - shown.length;
     lines.push(`Not available: ${shown.join("; ")}${more > 0 ? `; +${more} more` : ""}.`);

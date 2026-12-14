@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import { NEUTRAL_IDENTITY_VARS } from "@quickchatai/pi-quickreview/src/include.js";
 import { render, type TemplateVars } from "@quickchatai/pi-quickreview/src/templates.js";
+import { parseHHMM } from "./hhmm.js";
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const DAY_MS = 86_400_000;
@@ -109,15 +110,8 @@ export function zoneOffsetMs(instant: Date, timeZone: string): number {
   return asUtc - (instant.getTime() - (instant.getTime() % 1000));
 }
 
-/** Parse "HH:MM" strictly. */
-export function parseHHMM(time: string): { hour: number; minute: number } {
-  const m = /^(\d{2}):(\d{2})$/.exec(time.trim());
-  if (!m) throw new Error(`bad eod time '${time}' — expected HH:MM`);
-  const hour = Number(m[1]);
-  const minute = Number(m[2]);
-  if (hour > 23 || minute > 59) throw new Error(`bad eod time '${time}'`);
-  return { hour, minute };
-}
+// Parsed by a leaf (src/hhmm.ts), so config.ts refuses what the timers would.
+export { parseHHMM };
 
 /**
  * The instant at which the wall clock in `timeZone` reads
@@ -214,6 +208,34 @@ export function nextEodFire(now: Date, timeHHMM: string, timeZone: string): Date
   return candidate;
 }
 
+/**
+ * The latest instant at or before `now` whose wall clock in `timeZone` reads
+ * `timeHHMM` — the last EOD hour that has already come. Pure, the mirror of
+ * `nextEodFire`.
+ */
+export function previousEodFire(now: Date, timeHHMM: string, timeZone: string): Date {
+  const { hour, minute } = parseHHMM(timeHHMM);
+  const today = zonedParts(now, timeZone);
+  const candidate = localWallClockToInstant(
+    today.year,
+    today.month,
+    today.day,
+    hour,
+    minute,
+    timeZone,
+  );
+  if (candidate.getTime() <= now.getTime()) return candidate;
+  const prev = new Date(Date.UTC(today.year, today.month - 1, today.day) - DAY_MS);
+  return localWallClockToInstant(
+    prev.getUTCFullYear(),
+    prev.getUTCMonth() + 1,
+    prev.getUTCDate(),
+    hour,
+    minute,
+    timeZone,
+  );
+}
+
 /** The headings of the sections the daemon renders after the seed. The
  * frozen eod-sweep seed sends the curator to "Outcomes to curate" by name, so
  * a rename here contradicts the seed — tests/eod-seed-coherence.test.ts holds
@@ -221,7 +243,37 @@ export function nextEodFire(now: Date, timeHHMM: string, timeZone: string): Date
 export const EOD_SECTIONS = Object.freeze({
   layout: "Reviewer memory layout",
   curation: "Outcomes to curate",
+  digest: "Delivering the digest",
+  improvement: "Handing over an improvement PR",
 });
+
+/**
+ * The section that says how §4's digest reaches the daemon. The seed says
+ * "Write `digest/{{date}}.md`", a path under the DAEMON's root — where the
+ * dashboard (the TUI's digest tab), the status headline and the pinned-area
+ * watch read it — while the sweep runs in the companion, on the owner's
+ * machine, whose working directory is its own checkout: a file written there
+ * is read by nobody. So the digest rides the command channel the receipt
+ * already rides (`eod-digest`, src/commands.ts), and the daemon files it.
+ * tests/eod-seed-coherence.test.ts drives the example through the real
+ * handler.
+ */
+export function renderDigestDeliverySection(date: string): string {
+  const example = {
+    command: "eod-digest",
+    day: date,
+    text: `# Review sandbox — ${date}\n## Reviews      — …\n…the whole digest, as §4 lays it out…`,
+  };
+  return [
+    `§4's \`${DIGEST_DIR_NAME}/${date}.md\` is the daemon's digest file — the one its dashboard, its status headline and its pinned-area watch read — and this session may not be running where the daemon's root is. So deliver the digest through the daemon rather than as a file: write ONE command file into \`commands/\`, the directory §1's receipt goes to, and the daemon files its \`text\` as that day's \`${DIGEST_DIR_NAME}/${date}.md\`:`,
+    "",
+    "```json",
+    JSON.stringify(example),
+    "```",
+    "",
+    "`text` is the whole digest, exactly as §4 lays it out. A digest written to a file anywhere else is read by nobody.",
+  ].join("\n");
+}
 
 /** Render the eod-sweep template: `{{date}}` plus the identity
  * variables (`{{owner_name}}`/`{{repo}}`/`{{bot_login}}`), through the strict
@@ -237,6 +289,8 @@ export function renderEodPrompt(
   identity: Readonly<TemplateVars> = NEUTRAL_IDENTITY_VARS,
   memoryLayout?: string,
   curation?: string,
+  digestDelivery?: string,
+  improvementHandoff?: string,
 ): string {
   let out = render(stripModelDocs(template), { ...identity, date });
   // Where each kind of memory entry lives — the memory layout, which the
@@ -251,6 +305,14 @@ export function renderEodPrompt(
   // a contract with the seed (tests/eod-seed-coherence.test.ts).
   if (curation?.trim())
     out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.curation}\n\n${curation.trim()}\n`;
+  // Where §4's digest goes (`renderDigestDeliverySection`): instructions,
+  // not digest material, so its own section too.
+  if (digestDelivery?.trim())
+    out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.digest}\n\n${digestDelivery.trim()}\n`;
+  // How §3's improvement branch reaches the daemon's clone
+  // (src/improvements.ts `renderImprovementHandoffSection`): instructions too.
+  if (improvementHandoff?.trim())
+    out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.improvement}\n\n${improvementHandoff.trim()}\n`;
   if (!dayContext?.trim()) return out;
   return (
     `${out.replace(/\n*$/, "\n")}\n` +
@@ -347,6 +409,15 @@ export interface EodTimerDeps {
   /** The memory layout the curator writes into (`MEMORY_LAYOUT_NOTE`),
    * rendered after the seed in its own section. */
   memoryLayout?: string;
+  /** The `## Delivering the digest` section for a day
+   * (`renderDigestDeliverySection` in production): how §4's digest reaches
+   * the daemon from wherever the sweep runs. A throw costs the section,
+   * never the sweep. */
+  digestDelivery?: (date: string) => string;
+  /** The `## Handing over an improvement PR` section
+   * (`renderImprovementHandoffSection` in production): how §3's branch,
+   * prepared in the sweep's own scratch worktree, reaches the daemon's clone. */
+  improvementHandoff?: string;
   /** Deploy-window drain: when this returns true at fire time the sweep is
    * DEFERRED, never skipped:
    * `onHeld` fires, the day joins the `deferred` set, and it fires once this
@@ -366,8 +437,15 @@ export interface EodTimerDeps {
   onHeld?: (date: string, why: EodHoldReason) => void;
   /** Where the owed days — deferred, or firing and not yet settled — survive
    * a restart (wire.ts: state.db). Without it they live as long as this
-   * timer. */
-  deferred?: { load(): string[]; save(dates: string[]): void };
+   * timer. `lastOwed` is the newest day the store ever held: every day whose
+   * hour a running timer reached is owed first, so a boot finding the last
+   * passed hour's day newer than it knows that no daemon was running at that
+   * hour (a restart spanning it) and owes the day. Without `lastOwed`, or
+   * when it answers null (no day was ever owed), a boot owes nothing. */
+  deferred?: { load(): string[]; save(dates: string[]): void; lastOwed?(): string | null };
+  /** A boot owed the last passed hour's day because no daemon was running
+   * at that hour; it fires like a deferred day. */
+  onMissed?: (date: string) => void;
   /** `deferred` threw: on `load` (`dates` null — what was owed is unknown) or
    * on `save` (the set it was writing). Scheduling carries on in memory; only
    * a restart could lose or repeat those days. */
@@ -446,7 +524,9 @@ function safely(fn: () => void): void {
  * that fails is retried (`retryBackoffMs`) before `onInjectFailed` says the
  * day's curation did not happen; every firing day — its own hour's or a
  * deferred one — sits in the persisted set until its fire has finished, so a
- * restart mid-retry fires it again rather than never.
+ * restart mid-retry fires it again rather than never. And a restart spanning
+ * the hour (no daemon running when it came) owes that day at the next boot
+ * (`deferred.lastOwed`), so it fires late rather than never.
  */
 export function startEodTimer(deps: EodTimerDeps): EodTimer {
   const now = deps.now ?? (() => new Date());
@@ -548,6 +628,12 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
       deps.noCuration,
       date,
     );
+    let delivery: string | undefined;
+    try {
+      delivery = deps.digestDelivery?.(date);
+    } catch {
+      delivery = undefined;
+    }
     let lastErr: unknown = null;
     for (let attempt = 0; attempt <= backoff.length; attempt += 1) {
       if (stopped) return "stopped";
@@ -560,6 +646,8 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
             deps.identity,
             deps.memoryLayout,
             context.curation,
+            delivery,
+            deps.improvementHandoff,
           ),
           date,
         );
@@ -649,7 +737,30 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
     void fireSettled(date).then((outcome) => settle(date, outcome));
   };
 
+  /** The day whose hour passed while no timer ran: the last passed hour's
+   * day, when it is newer than every day ever owed. Only that one day,
+   * never a backlog of a long outage. */
+  const catchUp = (): void => {
+    let last: string | null;
+    try {
+      if (!deps.deferred?.lastOwed) return;
+      last = deps.deferred.lastOwed();
+    } catch (err) {
+      safely(() => deps.onDeferredStoreFailed?.("load", null, err));
+      return;
+    }
+    if (last === null) return;
+    const missed = zoneDateString(
+      previousEodFire(now(), deps.timeHHMM, deps.timeZone),
+      deps.timeZone,
+    );
+    if (missed <= last || deferred.includes(missed)) return;
+    owe(missed);
+    safely(() => deps.onMissed?.(missed));
+  };
+
   arm();
+  catchUp();
   // A day a drain deferred before a restart still fires once it lifts.
   armPoll();
   return {

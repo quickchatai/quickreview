@@ -29,6 +29,16 @@ describe("scripts/smoke-companion.sh", () => {
     );
     expect(code).toMatch(/grep -q '"ok":true'/);
   });
+  // MUTATION: put the overseer inject step back — the retired mailbox is written, never emptied,
+  // and the live smoke reports failure on a healthy deployment; this fails.
+  it("never requires delivery to the retired overseer mailbox", () => {
+    const code = src
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    expect(code).not.toMatch(/inject\/overseer|INJECT_DIR|overseer inject/);
+    expect(code).not.toContain("--live");
+  });
   it("maps the container layout to its root through the TUI resolver, not a copy", () => {
     expect(src).toContain("rootForLayout");
     expect(src).not.toContain('release) VM_ROOT="/opt/qcr"');

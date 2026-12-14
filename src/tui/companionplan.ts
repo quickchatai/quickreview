@@ -18,6 +18,16 @@
 //   tui-env <NAME=value> an env var for the TUI container
 //   run <arg>            one argument of `docker run`, in order
 //
+// or, for an install whose `[companion] enabled = false`, the one line
+//
+//   off <why>            run no companion; the TUI reads the same config and
+//                        starts without one
+//
+// The plan is made over the install's own `[companion]` — the config the TUI
+// container reads (the wrapper hands the planner the same file) — so a
+// configured session, model or `enabled` means the same on both sides: the
+// tmux socket the companion listens on is the one the TUI dials.
+//
 // Every path is the host's own, and the TUI container mounts what it shares
 // with the companion at the same path, so the config both derive from the same
 // env resolves identically on either side.
@@ -27,13 +37,14 @@
 // (agent socket, ssh config, known_hosts), mounted read-only by the plan. What
 // the plan never contains: ~/.ssh whole, a private key, docker.sock.
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { COMPANION_DEFAULTS, type CompanionConfig } from "../config.js";
 import { operatorStateHome } from "../install.js";
 import {
   CompanionLifecycle,
   CONTAINER,
   HOST_SSH_ENV,
+  hostPath,
   companionInjectDir,
   tmuxVolume,
   type CompanionFs,
@@ -56,8 +67,8 @@ export const LAPTOP_COMPANION = {
 } as const;
 
 function absolute(name: string, value: string | undefined): string {
-  const v = (value ?? "").trim();
-  if (v === "" || !isAbsolute(v) || /[\n\r]/.test(v))
+  const v = hostPath(value);
+  if (v === undefined)
     throw new Error(`${name} must be an absolute path on one line (got ${JSON.stringify(value)})`);
   return v;
 }
@@ -166,24 +177,17 @@ const noDocker: DockerRunner = async () => ({
 });
 
 /** What the wrapper needs to run the companion and to mount its shared dirs
- * into the TUI container. Pure over `env`. */
-export function companionPlan(env: NodeJS.ProcessEnv): CompanionPlan {
-  const lc = laptopLifecycle(env, noDocker);
+ * into the TUI container. Pure over `env` and the install's `[companion]`
+ * (`base`), the same two the TUI builds its lifecycle from. */
+export function companionPlan(
+  env: NodeJS.ProcessEnv,
+  base: CompanionConfig = COMPANION_DEFAULTS,
+): CompanionPlan {
+  const lc = laptopLifecycle(env, noDocker, base);
   const homes = lc.hostHomes();
   const cfg = lc.cfg;
   const inject = dirname(companionInjectDir(cfg));
-  const mkdirs = [
-    cfg.repo_dir,
-    inject,
-    cfg.feed_dir,
-    cfg.alerts_dir,
-    cfg.evidence_dir,
-    homes.profiles,
-    homes.portrait,
-    homes.configMirror,
-    homes.state,
-    homes.github,
-  ];
+  const mkdirs = [cfg.repo_dir, inject, ...lc.coldStartDirs()];
   // What the TUI reads or writes of the companion's files, at the host's paths.
   const tuiMounts = [
     cfg.feed_dir,
@@ -227,6 +231,14 @@ export function companionPlan(env: NodeJS.ProcessEnv): CompanionPlan {
 
 function unique(xs: string[]): string[] {
   return [...new Set(xs)];
+}
+
+/** What `qcr companion plan` prints for an install: the plan over its
+ * `[companion]`, or the one `off` line when that section turns the companion
+ * off — the wrapper then starts no container. */
+export function companionPlanText(env: NodeJS.ProcessEnv, base: CompanionConfig): string {
+  if (!base.enabled) return "off [companion] enabled = false in this install's config\n";
+  return renderPlan(companionPlan(env, base));
 }
 
 /** The plan as the lines the wrapper reads. A value with a newline would split

@@ -271,7 +271,9 @@ export interface DeliveredCase {
   path: string | null;
   lens: string[];
   fate: string | null;
-  replies: number;
+  /** The human replies the finding drew; null when its case does not say how
+   * many: unknown, never 0. */
+  replies: number | null;
   text: string;
 }
 
@@ -544,7 +546,7 @@ function renderDeliveredCase(c: DeliveredCase, n: number): string {
     c.path ? codePath(c.path) : "no path",
     `fate \`${c.fate ?? "unknown"}\``,
     c.lens.length ? `lens ${c.lens.join(", ")}` : "no lens",
-    `${c.replies} repl${c.replies === 1 ? "y" : "ies"}`,
+    c.replies === null ? "replies unknown" : `${c.replies} repl${c.replies === 1 ? "y" : "ies"}`,
   ].join(" · ");
   return [fields, ...(body ? [fenceAsData(body)] : [])].join("\n");
 }

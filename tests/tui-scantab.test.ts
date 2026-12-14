@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { NO_PRICE_NO_STOP } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { TUI_DEFAULTS } from "../src/config.js";
 import {
   SCAN_STOP_FILE,
@@ -516,6 +517,52 @@ describe("the stage 2 plan", () => {
     });
   });
 
+  // A live alert owns ⏎ from wherever you are, until it is followed or
+  // dismissed: the plan's ⏎ waits, and its button names where ⏎ goes now.
+  // MUTATION: let the tab's key hook see ⏎ before the alert does — red, the
+  // start request is written.
+  it("⏎ while an alert owns it opens the companion and writes no start request", async () => {
+    const { app, s, type } = rig({ running: false });
+    let ensured = 0;
+    app.hooks.companionEnsure = async () => void ensured++;
+    await driving(app, () => {
+      type("P");
+      app.setAlertBadge({
+        count: 1,
+        folds: 0,
+        latest: { tier: "alert", title: "t", cause: "c", pr: null, ts: "x" },
+      });
+      expect(barLabels(app)).toContain("⏎ companion");
+      expect(barLabels(app)).not.toContain("⏎ approve");
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+      expect(ensured).toBe(1); // ⏎ followed the alert to the companion
+      expect(app.view.alertFocus).toBe(false);
+      expect(barLabels(app)).toContain("⏎ approve"); // followed: ⏎ is the plan's again
+    });
+  });
+
+  // Esc acknowledges a live alert on every tab, as on the board — one press,
+  // even where the tab has an Esc of its own (the plan's "back"), which still
+  // acts. MUTATION: drop the alert acknowledgement ahead of the tab's key hook
+  // in App.handleKeys — the plan takes Esc, the alert keeps ⏎, red.
+  it("one Esc on the plan both acknowledges a live alert and goes back to the findings", async () => {
+    const { app, type, screen } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      app.setAlertBadge({
+        count: 1,
+        folds: 0,
+        latest: { tier: "alert", title: "t", cause: "c", pr: null, ts: "x" },
+      });
+      expect(app.view.alertFocus).toBe(true);
+      type("\x1b");
+      expect(app.view.alertFocus).toBe(false);
+      expect(screen()).toContain("FINDINGS (all units)");
+      expect(barLabels(app)).not.toContain("⏎ companion");
+    });
+  });
+
   it("space toggles a row off; ⏎ asks the companion to start exactly the kept rows, at their total", async () => {
     const { app, s, type, screen } = rig({ running: false });
     await driving(app, () => {
@@ -607,6 +654,53 @@ describe("the stage 2 plan", () => {
     });
   });
 
+  // A run record that could not be read is not "no scan is running": the
+  // approval it would gate stays unoffered, and the plan says why.
+  // MUTATION: gate ⏎ on `!isRunning(deps)` again — this fails.
+  it("an unreadable run record offers no approval and writes no start request", async () => {
+    const { app, s, type, screen } = rig({ running: false });
+    writeFileSync(join(s.home, "scan", "run.json"), "{torn");
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      expect(barLabels(app)).not.toContain("⏎ approve");
+      expect(screen()).toContain("could not read whether a scan is running");
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+    });
+  });
+
+  // ⏎ approves the kept total — the hard stop. A frame too short for it must
+  // not offer the button: the list gives up rows first, and when even that
+  // cannot fit the total, ⏎ is withheld.
+  // MUTATION: restore the list's floor of four rows and the ungated ⏎ — red.
+  it("a short terminal never offers ⏎ approve without the total it approves on screen", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      const seen: number[] = [];
+      for (let rows = 5; rows <= 24; rows++) {
+        const text = app.hooks.tabs.scan!.screen(app, COLS, rows).lines.map(stripAnsi).join("\n");
+        const total = text.includes("2/2 row(s) · $10.90 — the hard stop");
+        const painted = text.includes("⏎ approve");
+        const offered = barLabels(app).includes("⏎ approve");
+        expect(painted, `rows=${rows}: the bar paints what the keys answer`).toBe(offered);
+        expect(offered && !total, `rows=${rows}: ⏎ offered with the total off screen`).toBe(false);
+        if (offered) seen.push(rows);
+        if (!offered) {
+          type("\r");
+          expect(existsSync(join(s.home, STAGE2_START_FILE)), `rows=${rows}`).toBe(false);
+        }
+      }
+      // Not a gate that never opens: the list gives up its rows before the
+      // total, so a pane of four rows (title, one plan row, rule, total)
+      // already carries both — here the 10-row terminal, under the two-row
+      // header and the bar.
+      expect(seen.length).toBeGreaterThan(0);
+      expect(Math.min(...seen)).toBeLessThanOrEqual(10);
+    });
+  });
+
   it("no proposal yet: the plan says so and offers nothing to approve", async () => {
     const { app, type, screen } = rig({ running: false, proposal: false });
     await driving(app, () => {
@@ -634,7 +728,43 @@ describe("the stop control", () => {
       expect(app.view.noticeLine).toBe("scan scan-2 stopped — what finished is in the ledger");
     });
   });
+
+  // A run the store has read but no frame has shown (a reload the screen has
+  // not caught up with) is never stopped: the request names only the run the
+  // header last painted running.
+  // MUTATION: stop the store's current run (`isRunning(deps)`) instead of the
+  // painted one — the first x asks to stop scan-3, unseen, and this fails.
+  it("x stops only the run the frame painted: one read since is refused, painted, then stoppable", async () => {
+    const { app, s, type } = rig();
+    await driving(app, () => {
+      type("x"); // a key paints the frame: scan-2, running
+      const first = JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8"));
+      expect(first).toMatchObject({ run: "scan-2" });
+      rerun(s.home, (run) => {
+        run.id = "scan-3";
+        run.sha = "99bb000".padEnd(40, "0");
+      });
+      s.store.reload(); // read, not painted
+      type("x");
+      expect(JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8")).id).toBe(first.id);
+      expect(app.view.noticeLine).toMatch(/nothing stopped: the run changed since it was shown/);
+      // The refusal's notice repainted the frame: scan-3 is on screen now.
+      expect(painted(app)).toContain("SCAN @99bb000");
+      type("x");
+      expect(JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8"))).toMatchObject({
+        run: "scan-3",
+      });
+    });
+  });
 });
+
+/** Rewrite the stored current run in place. */
+function rerun(home: string, edit: (run: Record<string, unknown>) => void): void {
+  const path = join(home, "scan", "run.json");
+  const stored = JSON.parse(readFileSync(path, "utf8"));
+  edit(stored.current);
+  writeFileSync(path, JSON.stringify(stored));
+}
 
 describe("pending answers", () => {
   it("a second click supersedes the first — the overwritten request is never waited on", async () => {
@@ -882,4 +1012,182 @@ it("sanitizes terminal controls in finding list paths", () => {
   const screen = app.hooks.tabs.scan!.screen(app, COLS, ROWS).lines.join("\n");
   expect(screen).toContain("evil");
   expect(screen).not.toContain("\x1b[2J");
+});
+
+// ---- the plan pane says what it is approving, and only what it showed ----------
+
+/** Rewrite the stored proposal in place (the companion re-proposing). */
+function reproposed(home: string, edit: (p: Record<string, unknown>) => void): void {
+  const stored = JSON.parse(readFileSync(join(home, STAGE2_FILE), "utf8"));
+  edit(stored.proposal);
+  writeFileSync(join(home, STAGE2_FILE), JSON.stringify(stored));
+}
+
+/** The frame the App last wrote to the terminal, in plain text. */
+const painted = (app: App): string =>
+  ((app as unknown as { lastFrame?: { lines: string[] } }).lastFrame?.lines ?? [])
+    .map(stripAnsi)
+    .join("\n");
+
+describe("an unpriced proposal: a zero estimate is no dollar stop", () => {
+  // pi stamps a model it has no price for at exactly 0, so the rows of a
+  // proposal measured on such readings estimate at zero, and the runner admits
+  // a zero-cap run's cases until it sees spend (scanrun.ts). The pane must
+  // never offer that zero as "$0.00 — the hard stop".
+  // MUTATION: drop the zero branch of the plan's kept line — this fails.
+  it("says there is no price and no dollar stop, rows and total alike, and the click's notice says so too", async () => {
+    const { app, s, type, screen } = rig({ running: false });
+    reproposed(s.home, (p) => {
+      for (const r of p.rows as Array<Record<string, unknown>>) r.estimate_usd = 0;
+      p.cap_usd = 0;
+      p.over_budget_usd = 0;
+    });
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      const text = screen();
+      expect(text).not.toContain("$0.00 — the hard stop");
+      expect(text).toContain(`2/2 row(s) · ${NO_PRICE_NO_STOP}`);
+      expect(text).toMatch(/\[✓\] row-1 security .*no price/);
+      expect(text).not.toMatch(/\[✓\] row-1 security .*\$0\.00/);
+      type("\r");
+      expect(app.view.noticeLine).toContain(`2 row(s), ${NO_PRICE_NO_STOP}`);
+      expect(app.view.noticeLine).not.toContain("$0.00");
+    });
+  });
+
+  it("a plan with every row toggled off says why nothing would start — never a zero stop", async () => {
+    const { app, type, screen } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      type(" ");
+      type("j");
+      type(" ");
+      const text = screen();
+      expect(text).toContain("0/2 row(s) — every row is toggled off — keep at least one");
+      expect(text).not.toContain("$0.00");
+    });
+  });
+});
+
+describe("the plan pane prints repository paths as text", () => {
+  // A row's files and units come from the reviewed repository's tree: a
+  // tracked file name may carry terminal controls.
+  // MUTATION: join the row's `f.path`s unsanitized — this fails.
+  it("a selected row's file names and its units never reach the terminal as control bytes", async () => {
+    const { app, s, type } = rig({ running: false });
+    reproposed(s.home, (p) => {
+      const row = (p.rows as Array<Record<string, unknown>>)[0]!;
+      row.files = [{ path: "billing/evil\x1b[2J.py", blob: "b" }];
+      row.tests = [{ path: "billing/test\x1b]0;owned\x07.py", blob: "b" }];
+      row.units = ["bill\x1b[31ming"];
+    });
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      const raw = app.hooks.tabs.scan!.screen(app, COLS, ROWS).lines.join("\n");
+      expect(raw).toContain("billing/evil[2J.py");
+      expect(raw).not.toContain("\x1b[2J");
+      expect(raw).not.toContain("\x1b]0;");
+      expect(raw).not.toContain("\x07");
+      expect(raw).not.toContain("\x1b[31ming");
+    });
+  });
+
+  it("a unit name in the units pane and the findings heading is printed as text", () => {
+    const { app } = rig({
+      findings: [scanFinding({ fingerprint: "e".repeat(64), unit: "evil\x1b[2Junit" })],
+    });
+    const raw = app.hooks.tabs.scan!.screen(app, COLS, ROWS).lines.join("\n");
+    expect(raw).toContain("evil[2Junit");
+    expect(raw).not.toContain("\x1b[2J");
+  });
+});
+
+describe("what became of a click is on the scan tab's frame", () => {
+  // MUTATION: render the scan tab without the App's notice — this fails.
+  it("the stop's request and the companion's answer are painted, not only stored", async () => {
+    const { app, s, type, screen } = rig();
+    await driving(app, () => {
+      type("x");
+      expect(screen()).toContain("stop asked for scan-2");
+      const req = JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8"));
+      writeFileSync(
+        join(s.home, SCAN_STOP_RESULT_FILE),
+        JSON.stringify({ request: req.id, run: "scan-2", at: "", ok: true, errors: [] }),
+      );
+      app.hooks.onPoll?.(app);
+      expect(painted(app)).toContain("scan scan-2 stopped — what finished is in the ledger");
+    });
+  });
+
+  it("a refused start says why on the frame", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      reproposed(s.home, (p) => void (p.key = "proposalkey0002"));
+      type("\r");
+      expect(painted(app)).toContain(
+        "stage 2 not started: the proposal changed since it was shown",
+      );
+    });
+  });
+});
+
+describe("the plan approves only the proposal it painted", () => {
+  // The refusal of a stale approval must leave the replacement ON SCREEN
+  // before the next key: a second ⏎ acts on what the operator now sees.
+  // MUTATION: reload the store after the refusal's notice paints — this fails.
+  it("after a stale approval is refused, the frame shows the replacement before any key can approve it", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      expect(painted(app)).toContain("proposal");
+      reproposed(s.home, (p) => {
+        p.key = "replacement00001";
+        (p.rows as Array<Record<string, unknown>>)[0]!.reason = "the replacement's own row";
+      });
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+      const after = painted(app);
+      expect(after).toContain("replacem");
+      expect(after).toContain("row-1: the replacement's own row");
+    });
+  });
+
+  // A proposal the store has read but no frame has shown (a reload the
+  // screen has not caught up with) is never approved: the request names
+  // only the proposal last painted.
+  // MUTATION: start `proposalOf(deps)` without checking it was the one painted — this fails.
+  it("a proposal read but not yet painted is refused, painted, and only then approvable", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      type(" "); // row-1 off, for the shown proposal
+      reproposed(s.home, (p) => void (p.key = "replacement00001"));
+      s.store.reload(); // read, not painted
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+      expect(app.view.noticeLine).toMatch(/changed since it was shown/);
+      expect(painted(app)).toContain("replacem");
+      // Now it is on screen: ⏎ asks for exactly it — every row kept, as shown.
+      type("\r");
+      const req = JSON.parse(readFileSync(join(s.home, STAGE2_START_FILE), "utf8"));
+      expect(req.key).toBe("replacement00001");
+      expect(req.rows).toBeUndefined();
+    });
+  });
+
+  it("space never toggles a row of a proposal that was not painted", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      reproposed(s.home, (p) => void (p.key = "replacement00001"));
+      s.store.reload();
+      type(" ");
+      expect(s.state.planOff.rows).toEqual([]);
+      expect(painted(app)).toContain("replacem");
+      expect(painted(app)).toContain("2/2 row(s)");
+    });
+  });
 });

@@ -17,8 +17,8 @@
 //
 // A recheck uphold (round-less) updates the ledger only "if the delta settled
 // or re-opened a finding" (prompts/round-recheck.md), so on that path a header
-// naming the head the PR was last reviewed at, or a head a recheck upheld
-// since, is fresh too.
+// naming the head the PR was last reviewed at, or a head a recheck decided
+// since (upheld, or requested changes at), is fresh too.
 import { readFileSync } from "node:fs";
 import type { StateStore } from "./state.js";
 import { wakeOrHold } from "./wakes.js";
@@ -57,17 +57,39 @@ export function classifyLedger(
 }
 
 /** The heads a recheck uphold may find in the header besides its own: the head
- * of the PR's last verdicted round and every head a recheck upheld since. */
+ * of the PR's last verdicted round and every head a recheck decided since —
+ * upheld, or requested changes at (that recheck re-opened a finding, so it
+ * rewrote the ledger). */
 export function upheldLedgerHeads(store: StateStore, pr: number): string[] {
   const reviewed = store
     .roundsFor(pr)
     .filter((r) => r.verdict !== null)
     .sort((a, b) => b.round_no - a.round_no)[0];
   const since = reviewed ? (reviewed.finished_at ?? reviewed.started_at) : null;
-  return [
-    ...(reviewed?.head_sha ? [reviewed.head_sha] : []),
-    ...store.recheckUpheldHeads(pr, since),
-  ];
+  return [...(reviewed?.head_sha ? [reviewed.head_sha] : []), ...store.recheckHeads(pr, since)];
+}
+
+/** Whether a numbered round's stale ledger already names work done after that
+ * round: the PR's current head, or a head a recheck decided since the round
+ * finished (an uphold, or a request_changes), other than the round's own. A
+ * recheck at an idle push rewrites the ledger without opening a round, so no
+ * later round row says so — and the PR may have moved past that head again
+ * before the round's delayed check runs. */
+function namesNewerWork(
+  content: string | null,
+  store: StateStore,
+  pr: number,
+  roundNo: number,
+  roundHead: string,
+): boolean {
+  const round = store.roundsFor(pr).find((r) => r.round_no === roundNo);
+  const since = round ? (round.finished_at ?? round.started_at) : null;
+  const current = store.getPr(pr)?.head_sha;
+  const newer = [
+    ...(typeof current === "string" && current !== "" ? [current] : []),
+    ...store.recheckHeads(pr, since),
+  ].filter((head) => head.toLowerCase() !== roundHead.toLowerCase());
+  return newer.some((head) => classifyLedger(content, pr, head) === "fresh");
 }
 
 /** The re-nudge wake. Explicitly bookkeeping-only: the rewrite arrives
@@ -98,14 +120,16 @@ export interface LedgerCheckTarget {
   headSha: string;
 }
 
-export type LedgerCheckResult = "fresh" | "nudged" | "already_nudged" | "superseded";
+export type LedgerCheckResult = "fresh" | "nudged" | "already_nudged" | "superseded" | "closed";
 
 /**
  * The enforcement step. Fresh ⇒ nothing. Otherwise: logAnomaly("ledger_stale")
  * every time, plus at most ONE nudge per round (per head on the round-less
  * recheck path). A check that newer work has already overtaken — a later
- * round, or (round-less) a newer PR head — is "superseded": the anomaly is
- * still recorded, but no nudge.
+ * round, a ledger a recheck since rewrote at a newer head, or (round-less) a
+ * newer PR head — is "superseded": the anomaly is still recorded, but no
+ * nudge. A closed PR is "closed": its worker refuses every wake, so the miss
+ * is recorded and nothing is nudged or marked.
  * Read failures are treated as "missing" — enforcement, not
  * crash — and the caller additionally wraps this in its own safe().
  */
@@ -136,18 +160,33 @@ export async function enforceLedgerFreshness(
     head_sha: headSha,
   });
 
+  // Closed: the worker refuses every wake into a closed PR's session
+  // (worker-session-host.ts), so there is no one to rewrite the ledger. The
+  // round tail is owed work, retried until it returns: checked BEFORE the
+  // once-mark, so a nudge the close refused — the PR closed between the mark
+  // and the inject — never reads, on that retry, as one the session ignored.
+  if (store.getPr(pr)?.state === "closed") {
+    store.logAnomaly("ledger_stale", pr, roundNo, detail);
+    store.logEvent("ledger_check_closed", pr, { round_no: roundNo, head_sha: headSha, freshness });
+    return "closed";
+  }
+
   // Superseded: the check runs on a settle delay, and by then the PR's next
   // round may already have started (a fresh-head successor is promoted at
   // verdict time). That round owns the ledger now and has its own check; a
   // rewrite wake for THIS round would be held behind it and delivered after
-  // it, demanding the older head's header over the newer snapshot. A
-  // round-less (recheck) check is overtaken the same way once the PR's head
-  // has moved past the one it names. Keep the miss on record (the same quiet
-  // anomaly), nudge nothing.
+  // it, demanding the older head's header over the newer snapshot. Newer work
+  // is not always a round: a push at idle is a recheck, with no round row,
+  // and a ledger it already rewrote at its head (the PR's head now, or one a
+  // recheck decided since this round) is overtaken the same way. A
+  // round-less (recheck) check is overtaken once the PR's head has moved
+  // past the one it names. Keep the miss on record (the same quiet anomaly),
+  // nudge nothing.
   const currentHead = store.getPr(pr)?.head_sha;
   const superseded =
     roundNo !== null
-      ? store.roundsFor(pr).some((r) => r.round_no > roundNo)
+      ? store.roundsFor(pr).some((r) => r.round_no > roundNo) ||
+        namesNewerWork(content, store, pr, roundNo, headSha)
       : typeof currentHead === "string" &&
         currentHead !== "" &&
         currentHead.toLowerCase() !== headSha.toLowerCase();

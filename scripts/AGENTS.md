@@ -7,7 +7,10 @@ and nothing else. The host a session runs on holds no GitHub credential and no
 config; the client sends the result files' absolute paths and the round's
 identity (`QCR_ROUND_NO`, `QCR_EXPECTED_HEAD`, `QCR_POSTING_KEY`) to the
 daemon over the worker socket (`QCR_IPC_SOCKET`, capability from
-`QCR_IPC_CAP_FD`), and without them it refuses. The daemon (`src/postops.ts`)
+`QCR_IPC_CAP_FD`), and without them it refuses. A command with no round
+(a recheck's wake) claims no round and no key; the `QCR_EXPECTED_HEAD` its
+prompt sets is the head it examined, posted as the review's commit, so guard 5
+refuses the post once the PR has moved. The daemon (`src/postops.ts`)
 validates the paths, builds the intent and posts through the one
 `MutationGate` with the install's `dry_run`, the posting-time guards
 (`packages/pi-plugin/src/guards.ts`, `packages/pi-plugin/src/cigate.ts`) installed on it, and the receipt and outbox

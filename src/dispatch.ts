@@ -29,8 +29,12 @@ import {
 } from "./execboundary.js";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
-import type { PrFileEntry } from "./github.js";
-import { DJANGO_ECOSYSTEM, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
+import { labelAlreadyAbsent, type PrFileEntry } from "./github.js";
+import {
+  DJANGO_ECOSYSTEM,
+  type CommentWithheldReason,
+  type Ecosystem,
+} from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { STYLE_PASS, LINT_CONFORMANCE_PASS } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { lensEnabled } from "@quickchatai/pi-quickreview/src/lenstuning.js";
@@ -89,6 +93,7 @@ import { writeLessonFiles, writePassTasks } from "@quickchatai/pi-quickreview/sr
 import {
   CONTEXT_PACK_FILE,
   readWorktreeFileForPack,
+  contextPackWanted,
   renderContextPack,
 } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { renderGateNotes } from "@quickchatai/pi-quickreview/src/templates.js";
@@ -149,8 +154,17 @@ export interface DispatchAdapter {
   listPrFiles(n: number): Promise<PrFileEntry[] & { truncated?: boolean }>;
   /** Read-only; dispatch needs `base_ref` to keep the base branch fresh, and
    * `body` as pass-intent's artifact + substance-bar input. Absent body ⇒ the
-   * intent lens is never selected. */
-  getPr(n: number): Promise<{ base_ref: string; body?: string; labels?: string[] }>;
+   * intent lens is never selected. `state` and `head_sha` are GitHub's word
+   * on the PR as dispatch reads it: a closed PR is not dispatched, and the
+   * head is the one the worktree is prepared at. An adapter that does not
+   * report them (test fakes) leaves dispatch on the row's snapshot. */
+  getPr(n: number): Promise<{
+    base_ref: string;
+    body?: string;
+    labels?: string[];
+    head_sha?: string;
+    state?: "open" | "closed";
+  }>;
   addLabel(n: number, label: string): Promise<GateResult>;
   removeLabel(n: number, label: string): Promise<GateResult>;
   deleteTeamReviewRequest(n: number): Promise<GateResult>;
@@ -326,12 +340,15 @@ export function defaultWorktree(pr: number): string {
   return prWorktreeRel(pr);
 }
 
-/** PR size at the reviewed head, summed over the files API response. */
-export function diffstatOf(files: PrFileEntry[]): {
-  additions: number;
-  deletions: number;
-  changed_files: number;
+/** PR size at the reviewed head, summed over the files API response. A list
+ * GitHub cut short (`truncated`) is a floor, not the PR's size: every count
+ * is unknown (null), never the partial sum. */
+export function diffstatOf(files: PrFileEntry[] & { truncated?: boolean }): {
+  additions: number | null;
+  deletions: number | null;
+  changed_files: number | null;
 } {
+  if (files.truncated === true) return { additions: null, deletions: null, changed_files: null };
   return {
     additions: files.reduce((n, f) => n + (f.additions ?? 0), 0),
     deletions: files.reduce((n, f) => n + (f.deletions ?? 0), 0),
@@ -397,12 +414,26 @@ export function capacity(store: StateStore, cfg: Config): number {
   return Math.max(0, cfg.daemon.max_concurrent_rounds - store.runningRounds().length);
 }
 
+/** The 404 each trigger's own DELETE answers when its target is already
+ * gone, as GitHubRequestError spells it (`<method> <path> → <status>: …`). */
+const CONSUMED_404: Record<"label" | "team_request", RegExp> = {
+  label: /^DELETE \/repos\/[^/\s]+\/[^/\s]+\/issues\/\d+\/labels\/\S+ → 404\b/,
+  team_request: /^DELETE \/repos\/[^/\s]+\/[^/\s]+\/pulls\/\d+\/requested_reviewers → 404\b/,
+};
+
 /** A consume target that is already gone (label removed in an earlier round,
- * no pending team request) comes back as a 404 — that is consumption already
- * done, not a failure. */
-function alreadyConsumed(err: unknown): boolean {
-  return /→ 404\b|"status":\s*"404"/.test(String(err));
+ * no pending team request) comes back as its DELETE's 404 — that is
+ * consumption already done, not a failure. A 404 from anywhere else (minting
+ * the credential for an App whose installation is gone) comes before any
+ * DELETE was sent: a failure, and the trigger is still on GitHub. */
+function alreadyConsumed(which: "label" | "team_request", err: unknown): boolean {
+  return err instanceof Error && CONSUMED_404[which].test(err.message);
 }
+
+/** The quiet anomaly for a collision COMMENT withheld behind an unconfirmed
+ * earlier delivery (`unconfirmed_delivery`) — unlike a torn ledger row
+ * (`migration_collision_comment_withheld`, a wake) it needs no repair. */
+export const MIGRATION_COMMENT_UNCONFIRMED = "migration_collision_comment_unconfirmed";
 
 /**
  * The round's ecosystem pre-check (behind the ecosystem seam), run once
@@ -434,7 +465,10 @@ function alreadyConsumed(err: unknown): boolean {
  * overseer anomaly, raised ONCE per PR (`StateStore.anomalyRaised`) because
  * the torn row is torn on every round until someone repairs it, and one wake
  * per round would bury the anomalies that need reading. The event itself is
- * logged on every withheld round — only the alert is deduplicated.
+ * logged on every withheld round — only the alert is deduplicated. A comment
+ * withheld behind an earlier delivery that is merely unconfirmed is not a
+ * torn row: it gets its own quiet anomaly (`MIGRATION_COMMENT_UNCONFIRMED`),
+ * which asks nobody to repair anything.
  */
 async function ecosystemPreCheck(
   deps: DispatchDeps,
@@ -450,7 +484,8 @@ async function ecosystemPreCheck(
 ): Promise<{
   collisions: MigrationCollision[];
   degraded: boolean;
-  commentWithheld: boolean;
+  /** Why the collision COMMENT was withheld, or null when it was not. */
+  commentWithheld: CommentWithheldReason | null;
   commentUndelivered: boolean;
 }> {
   const outcome = await eco.preCheck(
@@ -471,6 +506,15 @@ async function ecosystemPreCheck(
       migrationCollisionCommented: (pr, fingerprint) =>
         deps.store.migrationCollisionCommented(pr, fingerprint, { live: !deps.cfg.dry_run }),
       createReview: async (pr, payload, options) => {
+        // The operator's hold is read at the write itself: a pause (or a
+        // close) accepted after the round row was written still keeps this
+        // COMMENT off the PR. Nothing is asked of the gate; the refusal leaves
+        // the dedupe unspent, so the round after the resume posts it.
+        const held = deps.store.getPr(pr);
+        if (!held || held.state === "closed" || held.paused) {
+          deps.store.recordRoundPreflightPosting(args.round_id, "refused");
+          return { executed: false, blocked: held?.paused ? "pr-paused" : "pr-closed" };
+        }
         // A throw after transport begins is ambiguous. Persist that BEFORE the
         // gated call, then narrow it only from the gate's returned fact. The
         // pre-fanout auto-retry class excludes ambiguous/executed rounds.
@@ -490,7 +534,10 @@ async function ecosystemPreCheck(
   return {
     collisions: outcome.status === "checked" ? outcome.collisions : [],
     degraded: outcome.status === "degraded",
-    commentWithheld: outcome.status === "checked" && outcome.comment_withheld === true,
+    commentWithheld:
+      outcome.status === "checked" && outcome.comment_withheld === true
+        ? (outcome.withheld_reason ?? "unreadable_comment_row")
+        : null,
     commentUndelivered: outcome.status === "checked" && outcome.comment_undelivered === true,
   };
 }
@@ -846,7 +893,10 @@ async function classifySystemRetrigger(
  * Both go through the adapter (and therefore the dry-run gate); failures are
  * logged, never fatal — the reconcile poll re-derives the truth. Returns the
  * triggers really consumed: one the gate recorded instead of executing (dry
- * run) or a guard refused is still on GitHub, and is logged as such. */
+ * run) or a guard refused is still on GitHub, and is logged as such. A label
+ * already off the PR is consumed, however the adapter says so: a 404 it
+ * throws, or the `already_absent` answer the real adapter returns
+ * (`labelAlreadyAbsent`). */
 async function consumeTriggers(
   deps: DispatchDeps,
   pr: number,
@@ -865,6 +915,11 @@ async function consumeTriggers(
   ): Promise<void> => {
     try {
       const result = await op();
+      if (labelAlreadyAbsent(result)) {
+        consumed.push(which);
+        deps.store.logEvent("trigger_already_consumed", pr, { which });
+        return;
+      }
       if (result?.executed === false) {
         deps.store.logEvent("trigger_consume_not_executed", pr, {
           which,
@@ -875,7 +930,7 @@ async function consumeTriggers(
       }
       consumed.push(which);
     } catch (err) {
-      if (alreadyConsumed(err)) {
+      if (alreadyConsumed(which, err)) {
         consumed.push(which);
         deps.store.logEvent("trigger_already_consumed", pr, { which });
       } else {
@@ -965,6 +1020,31 @@ function restoreInterruptedApprovalRetry(
 }
 
 /**
+ * The PR moved on while its round was prepared: what was prepared describes a
+ * head the PR no longer asks about. Not a failure: the pump discards the
+ * provisional round as it would a failed one, but records no backoff, and the
+ * PR stays queued for the next pump, which prepares the head it now has.
+ */
+class DispatchSuperseded extends Error {
+  constructor(
+    message: string,
+    readonly detail: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "DispatchSuperseded";
+  }
+}
+
+/** The PR's head as GitHub reports it now, re-read after the files list —
+ * undefined when the adapter reports no head (it proves nothing then). A
+ * failed read throws: the dispatch is deferred, never run on an unverified
+ * list. */
+async function headAfterListing(deps: DispatchDeps, pr: number): Promise<string | undefined> {
+  const now = await deps.adapter.getPr(pr);
+  return typeof now.head_sha === "string" && now.head_sha !== "" ? now.head_sha : undefined;
+}
+
+/**
  * Did a webhook move this PR while dispatch awaited GitHub? The skip paths
  * decide from the row they read, then await trigger consumption (two GitHub
  * round-trips) before settling the PR back onto its standing verdict. A push
@@ -990,6 +1070,20 @@ function movedDuringConsume(
   if (now.trigger_ts !== row.trigger_ts || now.trigger_provenance !== row.trigger_provenance)
     return "retriggered";
   return null;
+}
+
+/** The head the live row moved to since dispatch read it, when that head
+ * is not the one the round reviews; null when the row still names the read
+ * head or the reviewed one (a tree fetched ahead of a lagging webhook already
+ * reviews the newer head). An unknown head moved nowhere. */
+function headMovedOff(
+  live: Pick<PrStateRow, "head_sha">,
+  read: Pick<PrStateRow, "head_sha">,
+  reviewedHead: string,
+): string | null {
+  if (!live.head_sha || live.head_sha === read.head_sha || live.head_sha === reviewedHead)
+    return null;
+  return live.head_sha;
 }
 
 function logSupersededSettlement(
@@ -1244,7 +1338,11 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
     const lease = store.hostLease(row.number);
     if (lease && lease.kind !== "debug")
       return `skipped — under a ${lease.kind} lease (${lease.holder})`;
-    if (store.hasHeldWakes(row.number))
+    // Held wakes drain first, except under an armed debug lease: every wake is
+    // parked while a host lease stands (src/wakes.ts) and flushes at its release,
+    // and the lease was armed for exactly this round, so waiting for them would
+    // hold the round until the lease idled out. They follow the debug round.
+    if (store.hasHeldWakes(row.number) && !(lease?.kind === "debug" && lease.state === "held"))
       return "skipped — held conversational wakes must drain first";
     // A PR whose last dispatches failed waits out its backoff
     // (src/dispatchbackoff.ts) instead of repeating the attempt every tick.
@@ -1519,6 +1617,21 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       // The PR's labels as GitHub has them this round (a label request for a
       // security review stands while its label does); null when unread.
       const labels: string[] | null = Array.isArray(ref.labels) ? ref.labels : null;
+      // GitHub's own word that the PR is closed, read before anything is
+      // written: no trigger is consumed and nothing is painted "in progress"
+      // on it. The close is the reconcile poll's to settle (its closed-sync
+      // archives the session); until then the PR waits out the per-PR
+      // backoff like any deferred dispatch.
+      if (ref.state === "closed") {
+        store.logEvent("dispatch_pr_closed", row.number, { head_sha: ref.head_sha ?? null });
+        throw new Error(
+          `#${row.number} is closed on GitHub — not dispatched; the reconcile poll settles the close`,
+        );
+      }
+      // The head GitHub just reported, else the row's snapshot: the worktree
+      // is prepared at it, so the pull-ref lag recovery recovers to the PR's
+      // current head rather than to the one the PR was queued at.
+      const expectedHead = ref.head_sha || row.head_sha;
 
       markedInProgress = true;
       const consumed = await consumeTriggers(deps, row.number);
@@ -1536,7 +1649,7 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       // collision check). The files API is by PR number, so read after the
       // fetch it lists at least the prepared head.
       const tree = deps.prepareWorktree
-        ? await deps.prepareWorktree(row.number, baseRef, row.head_sha)
+        ? await deps.prepareWorktree(row.number, baseRef, expectedHead)
         : undefined;
       // The head this round reviews — the prepared tree's, else the row's —
       // decided once, so the round row, the prior findings, the pre-check,
@@ -1544,6 +1657,23 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       const preparedHead = reviewedHeadOf(tree, row);
 
       const files = await deps.adapter.listPrFiles(row.number);
+      // The files API lists the PR's CURRENT head, not the pinned one: a push
+      // landing after the fetch would have the plan, the migration gate and
+      // the pre-check describe a diff the tree does not hold. GitHub is asked
+      // again once the list is in; a head that moved off the prepared one
+      // supersedes this attempt (left queued, no backoff — the next pump
+      // prepares the new head). An adapter that does not report the head
+      // proves nothing either way.
+      const listedHead = ref.head_sha ? await headAfterListing(deps, row.number) : undefined;
+      if (listedHead !== undefined && listedHead !== preparedHead)
+        throw new DispatchSuperseded(
+          `#${row.number} moved to ${listedHead.slice(0, 7)} while its files were listed at ${preparedHead.slice(0, 7)}`,
+          { reason: "files_head_moved", prepared_head: preparedHead, head_sha: listedHead },
+        );
+      // A list GitHub cut short (`truncated`) cannot rule a migration out:
+      // the ecosystem's gate reads the flag (a truncated list keeps the gate
+      // on) and so does its pre-check (it degrades rather than reading the
+      // cut as "no collisions").
       const gate = eco.migrationGate(files);
       // The repo's written style guide, if any: the style lens runs only on
       // one (`[review] style_lens`). Total — an unreadable tree is no guide.
@@ -1659,15 +1789,20 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       // the same turn as `startRound`. Preparation awaited GitHub and git, and
       // a verdict settling an older round (a late, orphan-swept one), a close
       // or the operator may have moved the row meanwhile; then this round is
-      // nobody's work and no row is written. The in-progress label the
-      // trigger consumption put on comes off again (best effort).
+      // nobody's work and no row is written. A pause accepted meanwhile holds
+      // the round the same way: no row, so nothing of it — the pre-check's
+      // COMMENT first — reaches GitHub. The in-progress label the trigger
+      // consumption put on comes off again (best effort).
       const live = store.getPr(row.number);
-      if (live?.state !== "queued") {
+      if (live?.state !== "queued" || live.paused) {
         log(
-          `dispatch: #${row.number} left the queue (${live?.state ?? "gone"}) while its round was prepared — no round started`,
+          live?.state === "queued"
+            ? `dispatch: #${row.number} paused while its round was prepared — no round started`
+            : `dispatch: #${row.number} left the queue (${live?.state ?? "gone"}) while its round was prepared — no round started`,
         );
         store.logEvent("dispatch_abandoned", row.number, {
           state: live?.state ?? null,
+          ...(live?.paused ? { paused: true } : {}),
           head_sha: preparedHead,
         });
         try {
@@ -1901,10 +2036,10 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
           "migration_precheck_degraded",
           row.number,
           roundNo,
-          "migration pre-check could not run (no base facts, or the base read failed); the round prompt un-muzzles the lens",
+          "migration pre-check could not run (no base facts, the base read failed, or the PR's file list was truncated); the round prompt un-muzzles the lens",
           [
             `ANOMALY (migration-precheck) — PR #${row.number} round ${roundNo}`,
-            "The migration-number pre-check could not run this round (no base facts, or the base read failed) — " +
+            "The migration-number pre-check could not run this round (no base facts, the base read failed, or GitHub truncated the PR's file list) — " +
               "see the migration_precheck_skipped/failed event on this PR.",
             "The round prompt tells the session to check base-branch migration-number collisions itself, so nothing is lost — " +
               "but a recurring degraded pre-check means the base clone or worktree preparation is broken and needs a look.",
@@ -1916,7 +2051,7 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       // collision comment on this PR stays withheld until the torn ledger row
       // is repaired — a human has to know that, once.
       if (
-        precheck.commentWithheld &&
+        precheck.commentWithheld === "unreadable_comment_row" &&
         !store.anomalyRaised("migration_collision_comment_withheld", row.number)
       ) {
         store.logAnomaly(
@@ -1932,6 +2067,31 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
             "The session still hears the collisions through the round prompt's gate note, so nothing is lost this round — " +
               "but EVERY collision comment on this PR stays withheld until that row is repaired or deleted " +
               `(events table, kind = 'migration_collision_comment', pr = ${row.number}; see the migration_collision_comment_withheld events).`,
+          ].join("\n"),
+        );
+      }
+      // Withheld because an earlier delivery of the SAME comment is
+      // unconfirmed: the ledger is sound, its call's answer was lost, and the
+      // comment's marker is not found on the PR. Nothing is torn and nothing
+      // needs repairing — the session carries the remedy, and the next head
+      // is a new comment — so it is its own, quieter kind, once per PR.
+      if (
+        precheck.commentWithheld === "unconfirmed_delivery" &&
+        !store.anomalyRaised(MIGRATION_COMMENT_UNCONFIRMED, row.number)
+      ) {
+        store.logAnomaly(
+          MIGRATION_COMMENT_UNCONFIRMED,
+          row.number,
+          roundNo,
+          "migration collision COMMENT withheld: an earlier delivery of the same comment is unconfirmed and its marker is not found on the PR, " +
+            "so posting again could duplicate it; the collisions ride the round prompt",
+          [
+            `ANOMALY (migration-precheck) — PR #${row.number} round ${roundNo}`,
+            "The migration-number pre-check found collisions but did not post the GitHub comment again: an earlier delivery of the same " +
+              "comment at this head is unconfirmed (its call's answer was lost), and the comment's marker could not be found on the PR.",
+            "The session still hears the collisions through the round prompt and states the remedy in its own review, so nothing is lost. " +
+              "Nothing in the event log needs repairing: the comment is posted again once the PR's head or its collisions change, " +
+              "and the hold lifts by itself if the earlier comment's marker turns up on the PR.",
           ].join("\n"),
         );
       }
@@ -2138,11 +2298,7 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
         }
       };
       let packed: RoundOrder = built;
-      if (
-        cfg.review.task_files &&
-        cfg.review.context_pack === "pack-first" &&
-        cfg.engine.lens_cache_group > 0
-      ) {
+      if (contextPackWanted(cfg)) {
         try {
           const pack = renderContextPack({
             pr: row.number,
@@ -2312,6 +2468,16 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       const admitted = store.getPr(row.number);
       if (!admitted || admitted.state === "closed" || admitted.paused)
         throw new Error(`#${row.number} closed or paused during preparation — not handed off`);
+      // A push recorded while the round was prepared moved the queued row to
+      // a head this order does not review: handing it off would spend that
+      // head's trigger (the `dispatched` transition clears it) on a review of
+      // the old one.
+      const movedTo = headMovedOff(admitted, row, order.head_sha);
+      if (movedTo !== null)
+        throw new DispatchSuperseded(
+          `#${row.number} moved to ${movedTo.slice(0, 7)} while a round at ${order.head_sha.slice(0, 7)} was prepared`,
+          { reason: "head_moved_before_handoff", prepared_head: order.head_sha, head_sha: movedTo },
+        );
       await deps.hooks.dispatchRound(order, prompt);
       // Record the receipt token this round's prompt carries, so the
       // recovery paths can tell "delivered" from "never arrived" instead of
@@ -2353,13 +2519,32 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       endMemoryWindow();
 
       setPrGates(store, row.number, gate);
+      // The row as the `dispatched` transition will find it, read in the same
+      // turn (no await between): a push recorded during the handoff is a head
+      // this round does not review, and the transition is about to clear its
+      // trigger, so it is owed as successor work, exactly as a push during
+      // the running round is.
+      const handedOff = store.getPr(row.number);
+      const movedDuringHandoff = handedOff ? headMovedOff(handedOff, row, order.head_sha) : null;
+      // The row takes the head the round reviews, unless a push moved it
+      // since the queue snapshot: a row left at an older queued head would
+      // read, when the verdict lands, as a head that advanced mid-round, and
+      // settlement would owe a successor review of a head the PR no longer has.
       applyEvent(
         store,
         row.number,
         { type: "dispatched" },
-        {},
+        handedOff && movedDuringHandoff === null ? { head_sha: order.head_sha } : {},
         { botLogin: botAccountLogin(cfg.github), now },
       );
+      if (movedDuringHandoff !== null)
+        store.recordSuccessor({
+          pr: row.number,
+          predecessor_round_id: roundId,
+          head_sha: movedDuringHandoff,
+          provenance: handedOff?.trigger_provenance ?? "system",
+          reason: "head-advanced-during-handoff",
+        });
       store.logEvent("round_dispatched", row.number, {
         round_id: roundId,
         round_no: roundNo,
@@ -2491,9 +2676,14 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
           }
         }
       }
+      // Superseded is not failed: the PR moved on, and the next pump prepares
+      // what it now asks for, with no backoff in its way.
+      const superseded = !retainedCommand && err instanceof DispatchSuperseded;
       log(
-        `dispatch: #${row.number} failed${retainedCommand ? " after durable handoff — round retained" : ""}`,
-        err,
+        superseded
+          ? `dispatch: #${row.number} superseded — ${err.message}; left queued`
+          : `dispatch: #${row.number} failed${retainedCommand ? " after durable handoff — round retained" : ""}`,
+        ...(superseded ? [] : [err]),
       );
       // No round owns the review: the PR stays queued for the next pump,
       // which paints it again when its round really starts.
@@ -2505,18 +2695,24 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
         }
       }
       try {
-        store.logEvent("dispatch_failed", row.number, {
-          round_id: provisionalRoundId ?? null,
-          retained_command: retainedCommand,
-          error: String(err),
-        });
+        if (superseded)
+          store.logEvent("dispatch_superseded", row.number, {
+            round_id: provisionalRoundId ?? null,
+            ...err.detail,
+          });
+        else
+          store.logEvent("dispatch_failed", row.number, {
+            round_id: provisionalRoundId ?? null,
+            retained_command: retainedCommand,
+            error: String(err),
+          });
       } catch (eventError) {
         log(`dispatch: #${row.number} failure event write failed`, eventError);
       }
       // A retained round owns the review and is supervised; any other failure
       // holds the PR back on its backoff before the next attempt.
       if (retainedCommand) clearDispatchFailures(store, row.number);
-      else {
+      else if (!superseded) {
         try {
           noteDispatchFailure(store, row.number, err, now().getTime());
         } catch (backoffError) {

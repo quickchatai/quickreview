@@ -18,10 +18,14 @@ export interface CompanionTabDeps {
 
 /**
  * The companion's start, wherever it is asked for — the boot bring-up and
- * the operator's later retry. The feed / alert / tui-actions channels are
+ * the operator's later retry. The feed / view / tui-actions channels are
  * wired after the first start that leaves the companion up, whichever path
- * that was, so a companion healed by retry gets its view feed, alerts and
- * action channel too. Wired at most once — every wiring chains pollers.
+ * that was, so a companion healed by retry gets its view feed and action
+ * channel too. The operator's alert pipeline (`wireAlerts`: the daemon inbox,
+ * the status-derived alerts, the badge and desktop notification) needs no
+ * companion, so it is wired at the first start whatever that start's outcome
+ * — before it, so a slow image build does not hold it either. Each is wired
+ * at most once — every wiring chains pollers.
  *
  * A start asked for while another is still in flight joins it rather than
  * starting again: two overlapping starts each run the day rollover, and the
@@ -31,14 +35,22 @@ export function companionStarter(deps: {
   start: () => Promise<void>;
   up: () => boolean;
   wire: () => Promise<void>;
+  wireAlerts?: () => Promise<void>;
 }): () => Promise<void> {
   let wired = false;
+  let alertsWired = false;
   let inFlight: Promise<void> | undefined;
   const once = async (): Promise<void> => {
+    if (!alertsWired && deps.wireAlerts) {
+      alertsWired = true;
+      // The wiring reports its own failure; it must never keep the
+      // companion from starting.
+      await deps.wireAlerts().catch(() => undefined);
+    }
     await deps.start();
     if (wired || !deps.up()) return;
-    wired = true;
     await deps.wire();
+    wired = true;
   };
   return () => {
     inFlight ??= once().finally(() => {

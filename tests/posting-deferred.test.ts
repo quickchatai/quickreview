@@ -3,7 +3,7 @@
 // outbox job; the daemon retries it on a bounded schedule (state.db row),
 // reading the marker before every attempt and posting through the gate.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -148,7 +148,14 @@ describe("deferred review posting", () => {
     at(4);
     await worker().tick();
     expect(listReviewsFull).toHaveBeenCalledTimes(1);
-    expect(deliver).toHaveBeenCalledWith(12, jobFile().payload, key);
+    // The window's end (first failure + 60 min) goes on as the POST's deadline.
+    expect(deliver).toHaveBeenCalledWith(
+      12,
+      jobFile().payload,
+      key,
+      expect.any(Function),
+      t0 + 60 * MIN,
+    );
     expect(createReview).not.toHaveBeenCalled(); // never the open-ended route
     expect(readPostingReceipt(dir, 12, 1)).toMatchObject({
       status: "confirmed",
@@ -399,6 +406,70 @@ describe("deferred review posting", () => {
     expect(store.postingRetry(key)?.status).toBe("confirmed");
   });
 
+  // A 5xx may carry GitHub's wait too (`Retry-After` on a 503); the
+  // classifier keeps it, and the next attempt honours it like a rate limit's.
+  // MUTATION: drop the retryAfter argument from the transient POST failure's `failed` — this fails.
+  it("a POST that failed with a Retry-After waits it out before the next attempt", async () => {
+    deliver.mockRejectedValueOnce(
+      new GitHubRequestError("POST", "/x", 503, "GitHub unavailable", 20 * MIN),
+    );
+    at(4);
+    await worker().tick();
+    expect(store.postingRetry(key)).toMatchObject({ attempts: 1, status: "pending" });
+    expect(jobFile().not_before).toBe(new Date(t0 + 24 * MIN).toISOString());
+    expect(jobFile().next_attempt_at).toBe(new Date(t0 + 24 * MIN).toISOString());
+    // The offset at 12 min is not taken.
+    at(12);
+    await worker().tick();
+    expect(deliver).toHaveBeenCalledTimes(1);
+    at(24);
+    await worker().tick();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(store.postingRetry(key)?.status).toBe("confirmed");
+  });
+
+  // The window's end is checked after the marker read, not before it: a read
+  // that runs past the window must not be followed by a POST.
+  // MUTATION: test the stale `lastChance` before the POST again — this fails.
+  it("a marker read that ends past the window sends no POST", async () => {
+    listReviewsFull.mockImplementationOnce(async () => {
+      at(61); // the read was slow: the window ended while it ran
+      return reviews;
+    });
+    at(36);
+    // Attempts 1 and 2 used up earlier (counted durably), so attempt 3 is due at 36 min.
+    store.adoptPostingRetry({
+      posting_key: key,
+      pr: 12,
+      round_no: 1,
+      head_sha: head,
+      first_failed_at: new Date(t0).toISOString(),
+      now: new Date(t0).toISOString(),
+    });
+    store.beginPostingRetryAttempt(key, 0, new Date(t0 + 4 * MIN).toISOString());
+    store.beginPostingRetryAttempt(key, 1, new Date(t0 + 12 * MIN).toISOString());
+    await worker().tick();
+    expect(listReviewsFull).toHaveBeenCalledTimes(1);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(store.postingRetry(key)?.status).toBe("exhausted");
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(onExhausted.mock.calls[0]![1]).toMatch(/no POST past the window/);
+  });
+
+  // MUTATION: hand `unsent` the delivery result alone again (no
+  // `blockedBy`) — the guard's rate-limited read loses its wait, and this fails.
+  it("a guard refusal over a rate-limited PR read keeps GitHub's wait on the job", async () => {
+    deliver.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 30 * MIN, detail: "x" },
+    });
+    at(4);
+    await worker().tick();
+    expect(jobFile().not_before).toBe(new Date(t0 + 34 * MIN).toISOString());
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
   it("a marker read refused with a Retry-After waits it out too", async () => {
     listReviewsFull.mockRejectedValueOnce(
       new GitHubRequestError("GET", "/x", 429, "rate limit", 20 * MIN),
@@ -461,11 +532,34 @@ describe("a deferred APPROVE and its CI pre-check", () => {
     writeDeferred("APPROVE");
     listChecks.mockReset();
     post.mockReset();
-    deliver.mockImplementation((pr: number, payload: PostingJob["payload"], postingKey: string) =>
-      withApprovalCiPrecheck({ listChecks, enabled: true }, pr, payload, (asked, ci) =>
-        post(pr, asked, postingKey, ci),
-      ),
+    deliver.mockImplementation(
+      (pr: number, payload: PostingJob["payload"], postingKey: string, owed?: () => boolean) =>
+        withApprovalCiPrecheck(
+          { listChecks, enabled: true, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          (asked, ci) => post(pr, asked, postingKey, ci),
+        ),
     );
+  });
+
+  // An operator's `u` while the CI read is in flight: the round no longer
+  // owes the posting when the read returns, and nothing is submitted.
+  // MUTATION: drop the owed re-check withApprovalCiPrecheck makes before the
+  // POST — the cancelled round's approval is posted and this fails.
+  it("a round cancelled during the CI read is abandoned, never posted", async () => {
+    listChecks.mockImplementation(async () => {
+      owed = false;
+      return [{ name: "ci", status: "completed", conclusion: "success" }];
+    });
+    at(4);
+    await worker().tick();
+    expect(listChecks).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+    expect(store.postingRetry(key)?.status).toBe("abandoned");
+    expect(jobFile()).toMatchObject({ status: "failed" });
+    expect(pendingPosting(dir, 12, 1, key)).toBe(false);
+    expect(onExhausted).not.toHaveBeenCalled();
   });
 
   // MUTATION: drop the listChecks read in withApprovalCiPrecheck — this fails.
@@ -709,5 +803,33 @@ it.each(["prepared-mismatch", "deferred-mismatch", "deferred-event"])(
     expect(createReview).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
     expect(store.postingRetry(key)).toBeUndefined();
+    expect(jobFile().status).toBe("pending");
+    expect(onExhausted).not.toHaveBeenCalled();
+
+    // Past the deferred retry's ceiling nothing could deliver it any more: it
+    // fails closed, loud, with the terminal proof the verdict watcher reads —
+    // never while another attempt holds the posting lock.
+    // MUTATION: leave a contradictory handoff pending past the deadline (drop
+    // handoffExpired) — the job stays pending for ever and this fails.
+    const receiptBefore = readFileSync(path, "utf8");
+    const lock = `${path}.lock`;
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), String(process.pid));
+    at(180);
+    await worker().tick();
+    expect(jobFile().status).toBe("pending");
+    rmSync(lock, { recursive: true });
+    await worker().tick();
+    expect(jobFile()).toMatchObject({
+      status: "failed",
+      exhausted_at: new Date(clock).toISOString(),
+    });
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(onExhausted.mock.calls[0]![1]).toMatch(/handoff could not be confirmed/);
+    expect(readFileSync(path, "utf8")).toBe(receiptBefore);
+    await worker().tick();
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(createReview).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
   },
 );

@@ -14,26 +14,21 @@
 //    (failed, still running, never launched; a post-discovery compose only
 //    once launched), required or not, and is UNKNOWN — never an empty list —
 //    without this round's snapshot;
-//  - the shell copy (scripts/required-passes.py) answers as the TypeScript
-//    one does over the same plan row and snapshot;
 //  - the posting route refuses before it queues or records anything;
 //  - the verdict path requeues instead of applying, and past the cap ends on
 //    the anomaly path — never with the verdict applied over the gap.
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_MAX_SELF_REQUEUES, parseConfig, type Config } from "../src/config.js";
 import { buildPassPlan } from "../src/dispatch.js";
 import { NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { PrFileEntry } from "../src/github.js";
-import {
-  lensForAgent,
-  type LiveAgentProgress,
-  type RoundProgressSnapshot,
+import type {
+  LiveAgentProgress,
+  RoundProgressSnapshot,
 } from "@quickchatai/pi-quickreview/src/round-progress.js";
 import {
   describeGap,
@@ -48,11 +43,7 @@ import {
   type ChainStrategy,
 } from "@quickchatai/pi-quickreview/src/passes.js";
 import type { PassPlanEntry, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
-import {
-  LEGACY_TIER_NAMES,
-  PASS_TIER_ORDER,
-  roundPromptMarker,
-} from "@quickchatai/pi-quickreview/src/types.js";
+import { roundPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import { postingMarker, roundPostingKey } from "../src/posting-receipt.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { AnomalyAnnouncement, VerdictAnnouncer } from "../src/slack/announce.js";
@@ -317,7 +308,7 @@ const CHAIN_TIMEOUT = "pass pass-sec-exploit-chain--deep timed out after 8 min (
 
 CASES.push(
   // MUTATION: ignore strategy in requiredPassGap (drop the `a.strategy ===
-  // strategy` match in runsFor, or the strategy test in required-passes.py) —
+  // strategy` match in runsFor) —
   // the completed forward stands in for the failed delta and this fails.
   {
     name: "a completed chain forward cannot mask a failed chain delta",
@@ -362,7 +353,7 @@ CASES.push(
     expected: "missing",
   },
   // MUTATION: drop the untaggedRuns branch from gapsOf (or the lens_runs
-  // fallback in required-passes.py) — the failed delta whose strategy the
+  // fallback in requiredpasses.ts) — the failed delta whose strategy the
   // telemetry lost matches no `delta` run and this reads complete.
   {
     name: "a chain delta that failed with no recorded strategy still blocks",
@@ -384,6 +375,22 @@ CASES.push(
       chainRun(undefined, "completed"),
       chainRun(undefined, "completed"),
       chainRun(undefined, "completed"),
+    ]),
+    expected: "complete",
+  },
+  // A delta that completed under its own strategy is positive evidence for
+  // its row: an untagged chain execution that failed could have been any
+  // row, and cannot un-complete the one that completed.
+  // MUTATION: drop the own-strategy completion check from gapsOf (or from
+  // gap() in requiredpasses.ts) — the untagged failure drags the completed
+  // delta into the lens-wide count (1 of 3 rows) and this reads missing.
+  {
+    name: "a delta completed under its own strategy is whole, whatever an untagged chain run did",
+    plan: CHAIN_PLAN,
+    progress: snapshot(3, [
+      agent("pass-baseline", "completed"),
+      chainRun("delta", "completed"),
+      chainRun(undefined, "failed", CHAIN_TIMEOUT),
     ]),
     expected: "complete",
   },
@@ -689,102 +696,6 @@ describe("failedSecurityRows", () => {
   });
 });
 
-describe("scripts/required-passes.py answers as the TypeScript rule does", () => {
-  let dir: string;
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "qcr-required-"));
-  });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
-
-  it.each(CASES)("$name", ({ plan, progress, sweepPlan, expected }) => {
-    const db = new Database(join(dir, "state.db"));
-    db.exec(
-      "CREATE TABLE rounds (id INTEGER PRIMARY KEY, pr INTEGER, round_no INTEGER, pass_plan TEXT, sweep_plan TEXT)",
-    );
-    // An older attempt of the same round number is never the one read.
-    db.prepare("INSERT INTO rounds (pr, round_no, pass_plan) VALUES (5180, 3, ?)").run("[]");
-    db.prepare("INSERT INTO rounds (pr, round_no, pass_plan) VALUES (5180, 3, ?)").run(
-      plan ? JSON.stringify(plan) : null,
-    );
-    if (sweepPlan)
-      db.prepare("UPDATE rounds SET sweep_plan = ? WHERE id = (SELECT MAX(id) FROM rounds)").run(
-        JSON.stringify(sweepPlan),
-      );
-    db.close();
-    mkdirSync(join(dir, "rp"));
-    if (progress) writeFileSync(join(dir, "rp", "pr-5180.json"), JSON.stringify(progress));
-    let code = 0;
-    let out = "";
-    try {
-      out = execFileSync(
-        "python3",
-        [
-          join(root, "scripts", "required-passes.py"),
-          join(dir, "state.db"),
-          join(dir, "rp"),
-          "5180",
-          "3",
-        ],
-        { encoding: "utf8" },
-      );
-    } catch (err) {
-      const e = err as { status: number; stdout: string };
-      code = e.status;
-      out = e.stdout;
-    }
-    expect(out.split(":")[0]!.trim()).toBe(expected);
-    expect(code).toBe(expected === "missing" ? 3 : 0);
-    if (expected === "missing" && plan === PLAN) expect(out).toContain(TIMEOUT);
-  });
-});
-
-describe("scripts/required-passes.py strips the tier suffixes the TypeScript ladder names", () => {
-  // The shell copy cannot import PASS_TIER_ORDER or LEGACY_TIER_NAMES, so its
-  // TIER_SUFFIX is a hand-kept list; this pins it against the two both ways,
-  // by running the script's own lens_for_agent over every tier in either
-  // spelling (and a name that is no tier). A session whose transcript keeps
-  // a tier's other name reports its agents under it, so a suffix the script
-  // does not strip reads as "required pass missing" and blocks the posting.
-  // MUTATION: drop sol-med from the alternation in scripts/required-passes.py
-  // (or add a tier to PASS_TIER_ORDER, or a name to LEGACY_TIER_NAMES) — this
-  // fails.
-  const script = join(root, "scripts", "required-passes.py");
-  const names = [...PASS_TIER_ORDER, ...Object.keys(LEGACY_TIER_NAMES)];
-  const agents = [
-    ...names.flatMap((t) => [`pass-sec-access--${t}`, `pass-baseline--${t}`]),
-    "pass-baseline--sol-max",
-    "pass-baseline",
-    `pass-sec-exploit-chain--${names[0]}--${names.at(-1)}`,
-  ];
-
-  it("lens_for_agent answers as lensForAgent on every tier of the ladder, in either spelling", () => {
-    const out = execFileSync(
-      "python3",
-      [
-        "-c",
-        [
-          "import importlib.util, json, sys",
-          "spec = importlib.util.spec_from_file_location('rp', sys.argv[1])",
-          "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
-          "print(json.dumps([m.lens_for_agent(a) for a in json.loads(sys.argv[2])]))",
-        ].join("\n"),
-        script,
-        JSON.stringify(agents),
-      ],
-      { encoding: "utf8" },
-    );
-    expect(JSON.parse(out)).toEqual(agents.map(lensForAgent));
-  });
-
-  it("names exactly the ladder's tiers and their other spellings, no more", () => {
-    const src = readFileSync(script, "utf8");
-    const alt = /TIER_SUFFIX = re\.compile\(r"--\(\?:([^)]*)\)\$"\)/.exec(src)?.[1];
-    expect(alt, "TIER_SUFFIX not found in the script").toBeDefined();
-    expect(names).toHaveLength(2 * PASS_TIER_ORDER.length);
-    expect(alt!.split("|").sort()).toEqual([...names].sort());
-  });
-});
-
 describe("the verdict path requeues instead of applying", () => {
   class FakeAdapter implements VerdictAdapter {
     calls: string[] = [];
@@ -1087,6 +998,9 @@ describe("parsePlan", () => {
   it("treats an array with non-object rows as unreadable", async () => {
     const { parsePlan } = await import("../src/requiredpasses.js");
     expect(parsePlan("[null]")).toBeNull();
-    expect(parsePlan('[{"lens":"pass-baseline","required":true}]')).toHaveLength(1);
+    expect(parsePlan('[{"lens":"pass-baseline","required":true}]')).toBeNull();
+    expect(
+      parsePlan('[{"lens":"pass-baseline","agent":"pass-baseline--standard","required":true}]'),
+    ).toHaveLength(1);
   });
 });

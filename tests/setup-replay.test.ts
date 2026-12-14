@@ -48,6 +48,7 @@ import {
   type ReplayTree,
 } from "../src/setup/replay.js";
 import { REPLAY_AGENTS_DIR, REPLAY_HOME_DIR, replaySides } from "../src/setup/replaybuild.js";
+import { normalizeKind } from "../src/setup/scan.js";
 import {
   compareRun,
   ReplayRunner,
@@ -126,6 +127,18 @@ function tune(over: Record<string, Priority>): ApplyResult {
   });
   if (!r.ok) throw new Error(`refused: ${(r as Refusal).errors.join("; ")}`);
   return r;
+}
+
+/** The live config with every tier unpinned: a built agent names no model,
+ * so its case runs on the route, at the agent's level. */
+function unpinnedTiers(): void {
+  write(
+    join(configHome(env), "config.toml"),
+    fixtureToml
+      .replace(/^"light" = .*$/m, '"light" = ":medium"')
+      .replace(/^"standard" = .*$/m, '"standard" = ":medium"')
+      .replace(/^"deep" = .*$/m, '"deep" = ":high"'),
+  );
 }
 
 // ---- a fake PR, a fake runner ------------------------------------------------
@@ -264,6 +277,7 @@ function runner(
   calls: Call[],
   cost?: (spec: CaseSpec) => number | null,
   transform?: (spec: CaseSpec, outcome: CaseOutcome) => CaseOutcome,
+  treeOf: () => ReplayTree = tree,
 ): ReplayRunner {
   const state = stateHomeFs(stateRoot());
   return new ReplayRunner({
@@ -272,7 +286,7 @@ function runner(
     source: {
       pr: async (n) =>
         n === 404 ? { ok: false, reason: "GitHub answered 404" } : { ok: true, pr: pr(n) },
-      open: () => ({ ok: true, tree: tree() }),
+      open: () => ({ ok: true, tree: treeOf() }),
     },
     sides: (req) =>
       replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
@@ -395,6 +409,16 @@ describe("the two sides resolve the way the daemon resolves a profile", () => {
     expect(r.errors.join(" ")).not.toContain("no profile to replay");
   });
 
+  it("a pending profile write refuses a replay that names its profile outright, too", () => {
+    tune({ security: "critical" });
+    write(join(stateRoot(), "setup", "qcr-profile-write.json"), "{}\n");
+    for (const r of [sides(null, "acme"), sides("profile:acme", "acme"), sides("none", "acme")]) {
+      expect(r.ok).toBe(false);
+      if (r.ok) return;
+      expect(r.errors.join(" ")).toContain("awaiting recovery");
+    }
+  });
+
   it("an agent file that cannot be read says so; only a missing one is null", () => {
     tune({ security: "critical" });
     const r = sides();
@@ -455,6 +479,23 @@ describe("the two sides resolve the way the daemon resolves a profile", () => {
     if (!r.ok) throw new Error(r.errors.join("; "));
     expect(r.sides.old.cfg.lenses?.["pass-tests"]).toBeUndefined();
     expect(readFileSync(join(linked, "acme", "profile.toml"), "utf8")).toBe(live);
+    expect(r.sides.new.cfg.lenses?.["pass-tests"]).toEqual({ enabled: false });
+  });
+
+  // MUTATION: copy profiles/ with a bare cpSync again in restoreBaseline — this fails.
+  it("putting the old profile back keeps a style guide linked inside the profile resolving inside the copy", () => {
+    const acme = join(configHome(env), "profiles", "acme");
+    write(join(acme, "guides", "house.md"), "# House style\n\nKeep functions short.\n");
+    symlinkSync(join("guides", "house.md"), join(acme, "style-guide.md"));
+    write(
+      join(acme, "profile.toml"),
+      'extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n',
+    );
+    tune({ security: "critical" });
+    tune({ security: "critical", tests: "ignore" });
+    const r = sides();
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.sides.old.cfg.lenses?.["pass-tests"]).toBeUndefined();
     expect(r.sides.new.cfg.lenses?.["pass-tests"]).toEqual({ enabled: false });
   });
 
@@ -602,6 +643,39 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(shown).toContain("the same on both, run once");
   });
 
+  it("each side plans with the threat model a round reads: its profile's, unless the repository keeps one at the base", async () => {
+    write(
+      join(configHome(env), "profiles", "acme", "threat-model.md"),
+      "# Threat model\n\n## Entry points\n\n- `svc/auth/**` — the token check\n",
+    );
+    const fromModel = (rows: { lens: string; why?: string }[]): string[] =>
+      rows.filter((r) => /threat-model/.test(r.why ?? "")).map((r) => r.lens);
+    // The new side's profile has a threat model naming the changed file; the
+    // old side (no profile) has none.
+    const p = previewOf(await runner([]).preview({ prs: [7], old: "none" }));
+    expect(fromModel(p.prs[0]!.plans.new)).not.toEqual([]);
+    expect(fromModel(p.prs[0]!.plans.old)).toEqual([]);
+    // The repository's own threat model wins over the profile's, on both
+    // sides, as in a round: one naming nothing this PR touches plans nothing.
+    const elsewhere = () => ({
+      ...tree(),
+      threatModel: "# Threat model\n\n## Entry points\n\n- `web/**` — the pages\n",
+    });
+    const q = previewOf(
+      await runner([], undefined, undefined, elsewhere).preview({ prs: [7], old: "none" }),
+    );
+    expect(fromModel(q.prs[0]!.plans.new)).toEqual([]);
+    const here = () => ({
+      ...tree(),
+      threatModel: "# Threat model\n\n## Entry points\n\n- `svc/**` — the service\n",
+    });
+    const r = previewOf(
+      await runner([], undefined, undefined, here).preview({ prs: [7], old: "none" }),
+    );
+    expect(fromModel(r.prs[0]!.plans.old)).not.toEqual([]);
+    expect(fromModel(r.prs[0]!.plans.new)).toEqual(fromModel(r.prs[0]!.plans.old));
+  });
+
   it("start needs the preview's key, and refuses once anything moved since", async () => {
     const calls: Call[] = [];
     const rr = runner(calls);
@@ -677,6 +751,73 @@ describe("replay: cost first, subagents, side by side", () => {
     const compared = compareRun(run)[0]!;
     expect(compared.findings.new.length).toBeGreaterThan(0);
     expect(compared.findings.new.every((f) => !f.validated)).toBe(true);
+  });
+
+  // The PR findings grammar lets a lens omit `line:` for a finding it cannot
+  // anchor to a changed line (prompts/pass-common.md): a finding about its
+  // whole file, read, validated and compared as one — never a dropped item.
+  // MUTATION: read the lens answer with parseScanAnswer in
+  // ReplayRunner.runCase — the line-less finding is dropped, and this fails.
+  it("a lens finding with no line is kept, validated and compared as one about its whole file", async () => {
+    const calls: Call[] = [];
+    const unanchored = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  kind: design\n  severity: P2\n  claim: The module has no seam for a test.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: unanchored, cost_usd: 0.0001 }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.dropped).toBe(0);
+    expect(lens.findings).toMatchObject([{ path: FILE, start: null, end: null, kind: "design" }]);
+    // The validator reads it with no line, and keeps it so.
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  kind: design\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.map((b) => [b.new!.lens, b.new!.start, b.new!.validated])).toContainEqual([
+      "pass-baseline",
+      null,
+      true,
+    ]);
+    // Both sides found it about the whole file: paired, one finding.
+    expect(c!.both.filter((b) => b.new!.kind === "design")).toEqual([
+      expect.objectContaining({
+        old: expect.objectContaining({ start: null, lens: "pass-baseline", validated: true }),
+      }),
+    ]);
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE} [whole file] (pass-baseline, design) The module has no seam for a test.`,
+    );
+  });
+
+  // `side: LEFT` puts a finding on the base side of the diff — a removed
+  // line, whose number counts in the base file, not the head.
+  // MUTATION: drop the side from the PR finding reader (parsePrFindings) —
+  // the finding reaches the validator and the comparison as a head-side
+  // line, and this fails.
+  it("a finding on the base side of the diff keeps its side through the validator to the comparison", async () => {
+    const calls: Call[] = [];
+    const left = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  line: 2\n  side: LEFT\n  kind: correctness\n  severity: P2\n  claim: The removed return was the only exit for an empty token.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: left, cost_usd: 0.0001 }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.findings).toMatchObject([{ start: 2, end: 2, side: "LEFT" }]);
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  line: 2\n  side: LEFT\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.find((b) => b.new!.lens === "pass-baseline")!.new).toMatchObject({
+      side: "LEFT",
+      validated: true,
+    });
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE}:2 [base side] (pass-baseline, correctness)`,
+    );
   });
 
   it("a validator that judges nothing fails its case — the side keeps its lenses' candidates, never an empty review", async () => {
@@ -767,6 +908,124 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(c!.complete).toEqual({ old: false, new: false });
   });
 
+  // A round's security-family task carries the threat model its row was
+  // planned on (planner.ts `threat_model_excerpt`).
+  // MUTATION: drop `threat_model` from the lens row in ReplayRunner.plan —
+  // the family lens is planned from the threat model but never reads it, and
+  // this fails.
+  it("a security-family lens's task carries the threat model its side planned with", async () => {
+    write(
+      join(configHome(env), "profiles/acme/threat-model.md"),
+      "# Threat model\n\n## Sinks\n\n- `svc/auth/**` — the token store\n",
+    );
+    const calls: Call[] = [];
+    const rr = runner(calls);
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const sinkRows = p.prs[0]!.plans.new.filter((r) => (r.why ?? "").includes("threat-model sink"));
+    expect(sinkRows.length).toBeGreaterThan(0);
+    await ran(rr, p.key);
+    const task = calls.find((c) => c.spec.agent === sinkRows[0]!.agent)!.spec.prompt;
+    expect(task).toContain("## Threat model");
+    expect(task).toContain("Threat model: the install profile's `threat-model.md`");
+    expect(task).toContain("`svc/auth/**` — the token store");
+    // The old side (no profile) plans with none, and its tasks carry none.
+    for (const row of p.prs[0]!.plans.old) {
+      const call = calls.find((c) => c.spec.agent === row.agent);
+      if (call) expect(call.spec.prompt).not.toContain("## Threat model");
+    }
+  });
+
+  // The planner's post-discovery stage (planner.ts `post_plan`): the
+  // chain's `compose` row runs after the wave, over the security leads it
+  // found (templates.ts `renderChainNote`), and is validated with them.
+  // MUTATION: plan only `pass_plan` in ReplayRunner.plan (drop the
+  // `post_plan` rows) — the compose row is neither priced nor run, and this
+  // fails.
+  it("the chain's compose row is priced, runs after its side's discovery over the security leads, and is validated", async () => {
+    const CHAIN = "pass-sec-exploit-chain";
+    write(
+      join(configHome(env), "profiles/acme/threat-model.md"),
+      "# Threat model\n\n## Sinks\n\n- `svc/auth/**` — the token store\n",
+    );
+    const calls: Call[] = [];
+    const isCompose = (spec: CaseSpec): boolean => spec.prompt.includes("Strategy: compose");
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      isCompose(spec)
+        ? {
+            ...outcome,
+            output: [
+              `FINDINGS ${CHAIN} PR#7 @${HEAD}`,
+              `- path: ${FILE}`,
+              "  line: 1",
+              "  kind: exploit-chain",
+              "  severity: P1",
+              "  claim: L1 then L2: any token reaches the session store.",
+            ].join("\n"),
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const compose = p.prs[0]!.plans.new.find((r) => r.lens === CHAIN && r.strategy === "compose");
+    expect(compose).toBeDefined();
+    expect(p.cases.find((c) => c.id === compose!.case)!.estimate_usd).toBeGreaterThan(0);
+    expect(renderReplayPreview(p)).toContain(`${CHAIN}:compose`);
+    const run = await ran(rr, p.key);
+    const at = calls.findIndex((c) => isCompose(c.spec));
+    expect(at).toBeGreaterThan(-1);
+    // After every discovery case; only validations after it.
+    expect(calls.slice(at + 1).every((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))).toBe(
+      true,
+    );
+    expect(calls[at]!.spec.prompt).toMatch(/\nCHAIN LEADS\nL1 svc\/auth\/token\.py:\d+ — /);
+    expect(
+      calls.some(
+        (c) =>
+          c.spec.agent.startsWith(`${VALIDATE_PASS}--`) &&
+          c.spec.prompt.includes(`FINDINGS ${CHAIN} PR#7`),
+      ),
+    ).toBe(true);
+    const [c] = compareRun(run);
+    expect(c!.findings.new).toContainEqual(
+      expect.objectContaining({ lens: CHAIN, kind: "exploit-chain", validated: true }),
+    );
+
+    // With no security lead the round does not launch it: done, free, unrun.
+    const none: Call[] = [];
+    const quiet = runner(none, undefined, (spec, outcome) => ({
+      ...outcome,
+      output: `FINDINGS ${spec.agent.replace(/--.*$/, "")} PR#7 @${HEAD}\nNONE`,
+    }));
+    const q = previewOf(await quiet.preview({ prs: [7], old: "none" }));
+    const qrun = await ran(quiet, q.key);
+    const qc = q.prs[0]!.plans.new.find((r) => r.strategy === "compose")!;
+    expect(qrun.cases.find((x) => x.id === qc.case)).toMatchObject({
+      status: "done",
+      cost_usd: 0,
+      findings: [],
+    });
+    expect(none.some((x) => isCompose(x.spec))).toBe(false);
+  });
+
+  // MUTATION: leave `c.dropped` unset on the failed-answer path in
+  // ReplayRunner.runCase — items the lens wrote and the replay could not
+  // read vanish, and this fails.
+  it("a lens whose every item is unreadable fails its case and records what it dropped", async () => {
+    const rr = runner([], undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? {
+            ...outcome,
+            output: `FINDINGS pass-baseline PR#7 @${HEAD}\n- kind: design\n  severity: P2\n  claim: No file named.`,
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const baseline = run.cases.find((c) => c.lens === "pass-baseline")!;
+    expect(baseline.status).toBe("failed");
+    expect(baseline.dropped).toBe(1);
+    expect(baseline.error).toContain("1 item without a path or claim");
+  });
+
   it("a case refused only while another's reservation is in flight is run once it settles — and the validators still run", async () => {
     // Cap $0.06; each lens and validator is estimated at ~$0.0056. The first
     // case costs $0.05 while the second is still in flight: the third does not
@@ -811,6 +1070,118 @@ describe("replay: cost first, subagents, side by side", () => {
       "done",
     ]);
     expect(run.state).toBe("complete");
+  });
+
+  // A case in flight can report spending past its estimate before it ends.
+  // MUTATION: reserve only the estimate of a case in flight in
+  // ReplayRunner.drive's `within` (drop the reported spend) — the second lane
+  // launches case after case beside it, and this fails.
+  it("no case starts beside one in flight whose reported spend leaves too little of the cap", async () => {
+    const calls: Call[] = [];
+    const base = fakeRunner(calls, () => 0.0001);
+    let n = 0;
+    let big = 0;
+    const rr = new ReplayRunner({
+      state: stateHomeFs(stateRoot()),
+      clock: () => now,
+      source: {
+        pr: async (k) => ({ ok: true, pr: pr(k) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides(
+          {
+            root: sandbox,
+            env,
+            stateRoot: stateRoot(),
+            state: stateHomeFs(stateRoot()),
+            clock: () => now,
+          },
+          req,
+        ),
+      cases: (agentsDir) => ({
+        run: async (spec, signal, onCost) => {
+          const k = ++n;
+          const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+          if (k === 1) {
+            // Once the second case is in flight: far past its estimate, still
+            // under the cap — and still running when the second case ends
+            // and its lane looks for the next one.
+            await tick();
+            onCost?.(big);
+            await tick();
+            await tick();
+          } else if (k === 2) await tick();
+          const out = await base(agentsDir).run(spec, signal, onCost);
+          return k === 1 ? { ...out, cost_usd: big } : out;
+        },
+      }),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const est = Math.max(...p.cases.map((c) => c.estimate_usd));
+    big = p.cap_usd - est / 2;
+    expect(p.cases.filter((c) => c.kind === "lens").length).toBeGreaterThan(3);
+    const run = await ran(rr, p.key);
+    expect(calls).toHaveLength(2);
+    expect(run.state).toBe("capped");
+  });
+
+  // A validation over no candidates makes no model call and costs nothing.
+  // MUTATION: reserve a validation's estimate whatever it reads in
+  // ReplayRunner.drive's lane — the free validations never start, the run
+  // ends capped with both sides incomplete, and this fails.
+  it("a validation with nothing to validate runs though the cap has no room for its estimate", async () => {
+    let n = 0;
+    let lensCases = 0;
+    let big = 0;
+    const called: string[] = [];
+    const rr = new ReplayRunner({
+      state: stateHomeFs(stateRoot()),
+      clock: () => now,
+      source: {
+        pr: async (k) => ({ ok: true, pr: pr(k) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides(
+          {
+            root: sandbox,
+            env,
+            stateRoot: stateRoot(),
+            state: stateHomeFs(stateRoot()),
+            clock: () => now,
+          },
+          req,
+        ),
+      cases: () => ({
+        run: async (spec, _signal, onCost) => {
+          called.push(spec.agent);
+          // Every lens finds nothing; the last one spends nearly the cap.
+          const cost = ++n === lensCases ? big : 0.0001;
+          onCost?.(cost);
+          const lens = spec.agent.replace(/--.*$/, "");
+          return { ok: true, output: `FINDINGS ${lens} PR#7 @${HEAD}\nNONE`, cost_usd: cost };
+        },
+      }),
+      styleGuide: () => [],
+      concurrency: 1,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    // The discovery cases: a compose row with no lead is never called.
+    lensCases = p.cases.filter((c) => c.kind === "lens" && c.stage === undefined).length;
+    const validations = p.cases.filter((c) => c.kind === "validate");
+    expect(validations.length).toBeGreaterThan(0);
+    big = p.cap_usd - lensCases * 0.0001 - 0.001;
+    expect(big + Math.min(...validations.map((v) => v.estimate_usd))).toBeGreaterThan(p.cap_usd);
+    const run = await ran(rr, p.key);
+    expect(called.some((a) => a.startsWith(`${VALIDATE_PASS}--`))).toBe(false);
+    expect(run.cases.filter((c) => c.kind === "validate").map((c) => c.status)).toEqual(
+      validations.map(() => "done"),
+    );
+    expect(run.state).toBe("complete");
+    expect(compareRun(run)[0]!.complete).toEqual({ old: true, new: true });
   });
 
   it("stops HARD at the cap: what is in flight is aborted, the rest never starts", async () => {
@@ -998,13 +1369,7 @@ describe("replay: cost first, subagents, side by side", () => {
   // (src/setup/replayrun.ts, drop `caseModelSpec`) - an unpinned tier's case
   // has no key, no rate is ever learned, and this fails.
   it("on unpinned tiers a case is keyed by the route it runs on, and its measured rate prices the next preview", async () => {
-    write(
-      join(configHome(env), "config.toml"),
-      fixtureToml
-        .replace(/^"light" = .*$/m, '"light" = ":medium"')
-        .replace(/^"standard" = .*$/m, '"standard" = ":medium"')
-        .replace(/^"deep" = .*$/m, '"deep" = ":high"'),
-    );
+    unpinnedTiers();
     const over = (route?: () => { spec: string } | undefined): ReplayRunner => {
       const state = stateHomeFs(stateRoot());
       return new ReplayRunner({
@@ -1043,6 +1408,160 @@ describe("replay: cost first, subagents, side by side", () => {
         /^measured on this install's last replay \(\d+ case\(s\) with north\/large-3:/.test(b),
       ).length,
     ).toBeGreaterThan(0);
+  });
+
+  // The companion's model can move while a replay runs in the background.
+  // MUTATION: hand the case runner no planned route in ReplayRunner.runCase
+  // (`this.ports.cases(job.agentsDir, undefined)`) — a case started after the
+  // move runs on another model than the one its rate is keyed by, and this fails.
+  it("every case runs on the route the run was planned on, though the route moves mid-run", async () => {
+    unpinnedTiers();
+    let current = "north/large-3";
+    const handed: Array<string | undefined> = [];
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: (agentsDir, route) => {
+        handed.push(route?.spec);
+        current = "south/pro-5"; // the companion's session moved to another model
+        return fakeRunner([])(agentsDir);
+      },
+      route: () => ({ spec: current }),
+      styleGuide: () => [],
+      concurrency: 1,
+    });
+    const run = await ran(rr, previewOf(await rr.preview({ prs: [7], old: "none" })).key);
+    expect(handed.length).toBeGreaterThan(1);
+    expect(handed).toEqual(handed.map(() => "north/large-3"));
+    for (const c of run.cases) expect(c.model, c.agent).toMatch(/^north\/large-3:[a-z]+$/);
+  });
+
+  // Two unmeasured models price alike (the tier's reference rate), so the
+  // estimate cannot tell them apart.
+  // MUTATION: drop `j.state.model` from the plan key in ReplayRunner.plan —
+  // the preview's key still starts the run on the other model, and this fails.
+  it("a preview's key no longer starts the replay once the model its cases run on moved", async () => {
+    unpinnedTiers();
+    let current = "north/large-3";
+    const calls: Call[] = [];
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: fakeRunner(calls),
+      route: () => ({ spec: current }),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    current = "south/pro-5"; // the companion's model moved; the price did not
+    const moved = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(moved.estimate_usd).toBe(p.estimate_usd);
+    expect(moved.key).not.toBe(p.key);
+    // the stored preview is the moved one now: re-preview on the first model
+    current = "north/large-3";
+    const again = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(again.key).toBe(p.key);
+    current = "south/pro-5";
+    const refused = await rr.start({ key: p.key });
+    expect(!refused.ok && refused.errors[0]).toContain("changed since that preview");
+    expect(calls).toEqual([]);
+  });
+
+  // pi counts a call of a model it has no list price for at $0.
+  // MUTATION: drop `notePrice(model)` from the planner — the preview promises
+  // a HARD stop over cases no cap can stop, and this fails.
+  it("promises no dollar stop over cases on a model pi has no price for", async () => {
+    unpinnedTiers();
+    const over = (priced: (spec: string) => boolean | undefined): ReplayRunner => {
+      const state = stateHomeFs(stateRoot());
+      return new ReplayRunner({
+        state,
+        clock: () => now,
+        source: {
+          pr: async (n) => ({ ok: true, pr: pr(n) }),
+          open: () => ({ ok: true, tree: tree() }),
+        },
+        sides: (req) =>
+          replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+        cases: fakeRunner([], () => 0),
+        route: () => ({ spec: "north/large-3" }),
+        priced,
+        styleGuide: () => [],
+        concurrency: 2,
+      });
+    };
+    const free = over((spec) => !spec.startsWith("north/"));
+    const p = previewOf(await free.preview({ prs: [7], old: "none" }));
+    expect(p.unpriced_models.length).toBeGreaterThan(0);
+    for (const m of p.unpriced_models) expect(m).toMatch(/^north\/large-3:[a-z]+$/);
+    const shown = renderReplayPreview(p);
+    expect(shown).not.toContain("stops HARD");
+    expect(shown).toContain(`NO DOLLAR STOP for the cases on ${p.unpriced_models.join(", ")}`);
+    const tools = new Map(replayToolDefinitions(free).map((t) => [t.name, t]));
+    const started = await tools.get("setup_replay_start")!.execute("1", { key: p.key });
+    const said = started.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(said).toContain("no dollar stop for the cases on");
+    expect(said).not.toContain("hard stop");
+    await free.idle();
+    expect(renderReplayStatus(free.status())).toContain("no dollar stop for the cases on");
+    // A model pi prices, or one it cannot say of, keeps the stop.
+    for (const priced of [() => true, () => undefined]) {
+      const paid = previewOf(await over(priced).preview({ prs: [7], old: "none" }));
+      expect(paid.unpriced_models).toEqual([]);
+      expect(renderReplayPreview(paid)).toContain(`It stops HARD at $${paid.cap_usd.toFixed(2)}`);
+    }
+  });
+
+  // pi's $0 for a model it has no price for is no price at all.
+  // MUTATION: keep the runner's cost for a case on an unpriced model in
+  // ReplayRunner.runCase (drop the `unpricedModel` check) — those cases read
+  // as free, spend nothing against the cap, and this fails.
+  it("a case on a model pi has no price for costs UNKNOWN, counted at its estimate — never free", async () => {
+    unpinnedTiers();
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: fakeRunner([], () => 0),
+      route: () => ({ spec: "north/large-3" }),
+      priced: (spec) => !spec.startsWith("north/"),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(p.unpriced_models.length).toBeGreaterThan(0);
+    const run = await ran(rr, p.key);
+    const ranCases = run.cases.filter((c) => c.started_at !== null);
+    expect(ranCases.length).toBeGreaterThan(0);
+    for (const c of ranCases) expect(c.cost_usd, c.id).toBeNull();
+    expect(run.unpriced_cases).toBe(ranCases.length);
+    expect(run.spent_usd).toBeCloseTo(
+      ranCases.reduce((t, c) => t + c.estimate_usd, 0),
+      3,
+    );
+    const [c] = compareRun(run);
+    expect(c!.cost).toEqual({ old: null, new: null, shared: null });
+    expect(renderReplayStatus(rr.status())).not.toContain("$0.00");
   });
 
   it("refuses more than two PRs, a PR GitHub will not give, and a second start while one runs", async () => {
@@ -1147,6 +1666,39 @@ describe("replay rules", () => {
     );
   });
 
+  // MUTATION: head both lists "Only the … profile" whatever `complete` says
+  // in renderComparison — an unfinished side's gaps read as the other
+  // profile's exclusive finds, and this fails.
+  it("an unmatched finding is no side's own while the other side's review is incomplete", () => {
+    const sides = {
+      old: { profile: "", basis: "b", baseline: null },
+      new: { profile: "acme", basis: "b", baseline: null },
+    };
+    const c = {
+      pr: 7,
+      title: "t",
+      findings: { old: [f({})], new: [f({ start: 40, end: 40 })] },
+      both: [],
+      old_only: [f({})],
+      new_only: [f({ start: 40, end: 40 })],
+      cost: { old: 1, new: 2, shared: 0 },
+    };
+    const whole = renderComparison({ ...c, complete: { old: true, new: true } }, sides);
+    expect(whole).toContain("Only the OLD profile (1):");
+    expect(whole).toContain("Only the NEW profile (1):");
+    const newCut = renderComparison({ ...c, complete: { old: true, new: false } }, sides);
+    expect(newCut).not.toContain("Only the OLD profile");
+    expect(newCut).toContain(
+      "Found by the OLD profile, not by the NEW one, whose review is INCOMPLETE (1):",
+    );
+    expect(newCut).toContain("Only the NEW profile (1):");
+    const oldCut = renderComparison({ ...c, complete: { old: false, new: true } }, sides);
+    expect(oldCut).toContain("Only the OLD profile (1):");
+    expect(oldCut).toContain(
+      "Found by the NEW profile, not by the OLD one, whose review is INCOMPLETE (1):",
+    );
+  });
+
   it("pairs the same finding across sides within a few lines; never one finding twice", () => {
     const r = compareFindings(
       [f({ start: 10, end: 10 }), f({ path: "b.py" })],
@@ -1156,6 +1708,65 @@ describe("replay rules", () => {
     expect(r.both[0]!.new!.severity).toBe("P1");
     expect(r.old_only.map((x) => x.path)).toEqual(["b.py"]);
     expect(r.new_only.map((x) => x.path).sort()).toEqual(["a.py", "c.py"]);
+  });
+
+  // A lens that writes no `kind:` is read as `unclassified`: that names no
+  // class, so it pairs only within its own lens.
+  // MUTATION: compare kinds with `a.kind === b.kind` alone in sameFinding —
+  // two lenses' unclassified findings pair under "Both found", and this fails.
+  it("a finding with no kind shares a class with nothing: only its own lens pairs it", () => {
+    // The kind a finding with no `kind:` line is read with.
+    const unkinded = (lens: string, start: number): ReplayFinding =>
+      f({ kind: normalizeKind(undefined), lens, start, end: start });
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-tests", 11)]).both,
+    ).toHaveLength(0);
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-security", 11)]).both,
+    ).toHaveLength(1);
+    expect(
+      compareFindings([f({ lens: "pass-security" })], [f({ lens: "pass-tests" })]).both,
+    ).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from sameFinding — a base-side line pairs
+  // with the head-side line of the same number, and this fails.
+  it("a base-side finding and a head-side one at the same line number are different code", () => {
+    expect(compareFindings([f({ side: "LEFT" })], [f({})]).both).toHaveLength(0);
+    expect(
+      compareFindings([f({ side: "LEFT" })], [f({ side: "LEFT", start: 11, end: 11 })]).both,
+    ).toHaveLength(1);
+    // No side written is the head side, the grammar's default.
+    expect(compareFindings([f({ side: "RIGHT" })], [f({})]).both).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from survivorSource — the survivor naming
+  // RIGHT claims the base-side candidate on the same line, and this fails.
+  it("a survivor naming its side stands for the candidate on that side; one naming none keeps its candidate's", () => {
+    const cands = [
+      f({ side: "LEFT", start: 2, end: 2 }),
+      f({ lens: "pass-security", start: 2, end: 2 }),
+    ];
+    const v = validated(
+      "FINDINGS pass-validate PR#1 @x\n- path: a.py\n  line: 2\n  side: RIGHT\n  kind: bug\n  severity: P2\n  claim: one\n- path: a.py\n  line: 2\n  kind: bug\n  severity: P2\n  claim: two",
+      "/t",
+      cands,
+    );
+    expect(v.findings.map((x) => [x.claim, x.lens, x.side ?? null])).toEqual([
+      ["one", "pass-security", "RIGHT"],
+      ["two", "pass-baseline", "LEFT"],
+    ]);
+    expect([v.kept, v.killed]).toEqual([2, 0]);
+  });
+
+  // MUTATION: in linesMeet (packages/pi-plugin/src/scan/scan.ts) let a range
+  // meet a finding with no line — a whole-file finding pairs with a line of
+  // the same file, and this fails.
+  it("a finding about its whole file pairs only with another about its whole file", () => {
+    const whole = f({ start: null, end: null });
+    const r = compareFindings([whole], [f({ start: 2, end: 2 }), whole]);
+    expect(r.both).toEqual([{ old: whole, new: whole }]);
+    expect(r.new_only).toEqual([f({ start: 2, end: 2 })]);
   });
 
   it("a validator's answer keeps survivors under their lens, marks doubts, and counts the killed", () => {
@@ -1189,6 +1800,27 @@ describe("replay rules", () => {
     expect(v.findings.map((x) => [x.lens, x.doubt?.word ?? null])).toEqual([
       ["pass-baseline", "unverifiable"],
     ]);
+  });
+
+  // A candidate about its whole file has no line to hold: a doubt naming a
+  // line goes to the candidate whose lines hold it, and to the whole-file one
+  // only when none there does.
+  // MUTATION: let `near` in validated() meet a candidate with no line — the
+  // whole-file candidate, first in the list, takes the doubt meant for line
+  // 20, and this fails.
+  it("a doubt naming a line goes to the candidate holding it before one about the whole file", () => {
+    const whole = f({ start: null, end: null, claim: "whole" });
+    const at20 = f({ start: 20, end: 20, claim: "at 20" });
+    const v = validated(
+      "FINDINGS pass-validate PR#1 @x\nNONE\nDOUBTED\n- pass-baseline a.py:20 — unverifiable: cannot see the caller\n- pass-baseline a.py:7 — unverifiable: nothing at that line",
+      "/t",
+      [whole, at20],
+    );
+    expect(v.findings.map((x) => [x.claim, x.doubt?.word ?? null])).toEqual([
+      ["at 20", "unverifiable"],
+      ["whole", "unverifiable"],
+    ]);
+    expect(v.killed).toBe(0);
   });
 
   it("a validity veto written under KILLED is a doubt, kept — only other kills drop", () => {
@@ -1363,6 +1995,21 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
     expect((await bad.pr(5)).ok).toBe(false);
   });
 
+  it("refuses with the cause when the config cannot be read, not a bad repo name", async () => {
+    const src = gitReplaySource({
+      github: github({}),
+      repo: () => {
+        throw new Error("ENOENT: no config");
+      },
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const r = await src.pr(5);
+    expect(r.ok).toBe(false);
+    expect(r.ok ? "" : r.reason).toContain("ENOENT: no config");
+    expect(r.ok ? "" : r.reason).not.toContain("is not owner/name");
+  });
+
   it("materialises the head's tree and writes the diff against the merge base", () => {
     const base = git("rev-parse", "HEAD");
     git("checkout", "-qb", "feature");
@@ -1394,6 +2041,38 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
     ]);
     expect(readFileSync(t.diffPath, "utf8")).toContain("+three");
     expect(t.lines("app/a.py")).toBe(3);
+  });
+
+  it("reads the repository's threat model at the base — never the head's — and none when the base keeps none", () => {
+    const src = gitReplaySource({
+      github: github({}),
+      repo: "acme/app",
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const branch = (name: string, edit: () => void): string => {
+      git("checkout", "-qb", name);
+      edit();
+      git("add", "-A");
+      git("commit", "-qm", name);
+      const head = git("rev-parse", "HEAD");
+      git("checkout", "-q", "-");
+      return head;
+    };
+    const plain = branch("plain", () => write(join(repo, "app/b.py"), "b\n"));
+    const none = src.open({ ...pr(), head_sha: plain, base_sha: git("rev-parse", "HEAD") }, []);
+    if (!none.ok) throw new Error(none.reason);
+    expect(none.tree.threatModel).toBeNull();
+    write(join(repo, ".qcr/threat-model.md"), "## Entry points\n\n- `app/**` — base\n");
+    git("add", "-A");
+    git("commit", "-qm", "threat model");
+    const head = branch("feature", () => {
+      write(join(repo, ".qcr/threat-model.md"), "## Entry points\n\n- `lib/**` — head\n");
+      write(join(repo, "app/c.py"), "c\n");
+    });
+    const opened = src.open({ ...pr(), head_sha: head, base_sha: git("rev-parse", "HEAD") }, []);
+    if (!opened.ok) throw new Error(opened.reason);
+    expect(opened.tree.threatModel).toBe("## Entry points\n\n- `app/**` — base\n");
   });
 
   it("a non-ASCII or quoted path in the diff is the tree's own filename", () => {
@@ -1470,6 +2149,36 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
       [],
     );
     expect(!missing.ok && missing.reason).toContain("pull it on the host");
+  });
+
+  it("a head whose base the checkout lacks is read as it landed when its merge commit is here", () => {
+    git("checkout", "-qb", "feature");
+    write(join(repo, "app/a.py"), "one\ntwo\nthree\n");
+    git("commit", "-qam", "feature");
+    const head = git("rev-parse", "HEAD");
+    git("checkout", "-q", "-");
+    git("merge", "-q", "--no-ff", "-m", "merge feature", "feature");
+    const merge = git("rev-parse", "HEAD");
+    const src = gitReplaySource({
+      github: github({}),
+      repo: "acme/app",
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const gone = "e".repeat(40);
+    const opened = src.open(
+      { ...pr(), head_sha: head, base_sha: gone, merge_commit_sha: merge },
+      [],
+    );
+    if (!opened.ok) throw new Error(opened.reason);
+    expect(opened.tree.sha).toBe(merge);
+    expect(opened.tree.base).toBe(git("rev-parse", "HEAD^1"));
+    expect(opened.tree.files.map((x) => x.filename)).toEqual(["app/a.py"]);
+    const noMerge = src.open(
+      { ...pr(), head_sha: head, base_sha: gone, merge_commit_sha: null },
+      [],
+    );
+    expect(!noMerge.ok && noMerge.reason).toContain("no base to diff");
   });
 
   it("a base that already contains the head diffs the merge commit, never the head against itself", () => {

@@ -31,7 +31,7 @@ describe("stopCompanionOnQuit", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("runTui marks the container started as soon as ensureUp returns, and quits on THAT flag", () => {
+  it("runTui marks the container started as soon as docker has it running, and quits on THAT flag", () => {
     const src = readFileSync(new URL("../src/tui/index.ts", import.meta.url), "utf8");
     const ensure = src.indexOf("await companion.ensureUp(");
     const mark = src.indexOf("companionContainerStarted = true", ensure);
@@ -39,6 +39,12 @@ describe("stopCompanionOnQuit", () => {
     expect(ensure).toBeGreaterThan(0);
     expect(mark).toBeGreaterThan(ensure);
     expect(mark).toBeLessThan(rollover);
+    // MUTATION: drop the onRunning callback from the ensureUp call — this fails.
+    // The mark rides ensureUp's onRunning, not its return: the memory-network
+    // attach after `docker start` may still be in flight when a quit lands.
+    expect(src).toMatch(
+      /await companion\.ensureUp\(\s*\(line\) => \{[\s\S]*?\},\s*\(\) => \{\s*companionContainerStarted = true;/,
+    );
     expect(src).toMatch(
       /stopCompanionOnQuit\(\{[^}]*containerStarted: [^,]*companionContainerStarted \|\| companionUp/,
     );

@@ -20,6 +20,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -27,6 +28,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -89,6 +91,8 @@ case "$cmd" in
     esac ;;
   pull)
     [ ! -f "$F/fail-pull" ] || { echo "pull access denied" >&2; exit 1; }
+    # a drain with an expiry that lapses while the images download
+    [ ! -f "$F/lapse-on-pull" ] || printf '{"written_at":"x","running_rounds":0}\\n' > "$FAKE_STATUS"
     [ -d "$F/images/$(key "$1")" ] || exit 1 ;;
   tag) : ;;
   network)
@@ -115,6 +119,9 @@ case "$cmd" in
     [ ! -e "$F/containers/$2" ] || exit 1
     mv "$F/containers/$1" "$F/containers/$2" ;;
   exec)
+    # boot provisioning's short-lived server: it answers on the sidecar's loopback only
+    if [ -f "$F/loopback-only" ]; then case "$*" in *//127.0.0.1:*) exit 0 ;; *) exit 22 ;; esac; fi
+    [ -f "$F/probe-sleep" ] && sleep "$(cat "$F/probe-sleep")"
     [ -f "$F/ready-rc" ] && exit "$(cat "$F/ready-rc")"
     exit 0 ;;
   run)
@@ -124,12 +131,18 @@ case "$cmd" in
         [ -f "$F/config-check-out" ] && cat "$F/config-check-out"
         exit "$( [ -f "$F/config-check-rc" ] && cat "$F/config-check-rc" || echo 0 )" ;;
       *"daemon --preflight"*)
-        prev=""
+        prev=""; scratch=""
         for a in "$@"; do
-          if [ "$prev" = -v ]; then case "$a" in *:*/state) ls -A "\${a%%:*}" > "$F/preflight-scratch" ;; esac; fi
+          if [ "$prev" = -v ]; then case "$a" in *:*/state) scratch="\${a%%:*}"; ls -A "$scratch" > "$F/preflight-scratch" ;; esac; fi
           prev="$a"
         done
         printf '%s\\n' "$@" > "$F/preflight.argv"
+        # the image's check: a scratch with no state.db fails it, unless it is told
+        # this is a first install
+        case "$args" in
+          *QCR_PREFLIGHT_FIRST_INSTALL=1*) ;;
+          *) [ -f "$scratch/state.db" ] || { echo '{"ok":false,"checks":[{"name":"migrations","ok":false}]}'; exit 1; } ;;
+        esac
         exit "$( [ -f "$F/preflight-rc" ] && cat "$F/preflight-rc" || echo 0 )" ;;
     esac
     name=""; image=""; prev=""
@@ -351,11 +364,15 @@ function tarOf(
     "config.toml": "# NEW CONFIG\n",
     "profiles/p/profile.toml": "# new profile\n",
   },
-  opts: { symlinks?: Record<string, string>; absolute?: boolean } = {},
+  opts: { symlinks?: Record<string, string>; absolute?: boolean; mtime?: Date } = {},
 ): Buffer {
   const dir = mkdtempSync(join(tmpdir(), "qcr-tar-"));
   try {
     for (const [rel, body] of Object.entries(files)) write(join(dir, rel), body);
+    // deploy.sh stages the config home by copying it: every copy carries the
+    // instant it was made as its mtime, which the tar keeps
+    if (opts.mtime)
+      for (const rel of Object.keys(files)) utimesSync(join(dir, rel), opts.mtime, opts.mtime);
     for (const [rel, target] of Object.entries(opts.symlinks ?? {})) {
       mkdirSync(dirname(join(dir, rel)), { recursive: true });
       symlinkSync(target, join(dir, rel));
@@ -418,6 +435,16 @@ function runUpdater(
 }
 
 const GOOD = [`1.2.3@${DAEMON_DIGEST}`, "--memory-digest", MEMORY_DIGEST];
+/** The new image's `qcr config check --json` on a staged config that loaded. */
+const checkOut = (over: { memory_enabled?: boolean; session_dir?: string } = {}): string =>
+  JSON.stringify({
+    ok: true,
+    config_home: "/cfg",
+    errors: [],
+    memory_enabled: true,
+    session_dir: "state/pi-sessions",
+    ...over,
+  });
 const events = (s: Sb): string[] => readFileSync(s.events, "utf8").split("\n").filter(Boolean);
 const idxOf = (lines: string[], needle: string, from = 0): number => {
   const i = lines.findIndex((l, n) => n >= from && l.includes(needle));
@@ -551,6 +578,65 @@ describe("qcr-update status", () => {
     expect(after.last_run.version).toBe("1.2.3");
   });
 
+  // A re-tune written after deploy.sh staged the config is not on the VM, so
+  // the instant the deploy tab compares re-tunes against is the staging, never
+  // the run: the run starts after it and finishes long after.
+  // MUTATION: drop `config_at` from record_last_run — this fails.
+  // MUTATION: stamp `at` with `$TS` again — this fails.
+  it("the last run says when the shipped config was staged (config_at) and when the run finished (at)", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "probe-sleep"), "1.2");
+    const staged = new Date("2026-01-02T03:04:05.700Z");
+    const r = await runUpdater(sb, GOOD, tarOf(undefined, { mtime: staged }));
+    expect(r.code, r.stderr).toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { at: string; config_at: string | null; result: string };
+      }
+    ).last_run;
+    expect(last.result).toBe("ok");
+    // the staging instant, floored to the second: never later than it was
+    expect(last.config_at).toBe("20260102T030405Z");
+    // the run's own start stamp names its backup; it finished after that
+    const started = readdirSync(sb.backups)[0]!.replace(/^1\.2\.3-/, "");
+    expect(started).toMatch(/^\d{8}T\d{6}Z$/);
+    expect(last.at > started, `${last.at} after ${started}`).toBe(true);
+  });
+
+  // MUTATION: drop the clamp to the run's start in stage-config — this fails.
+  it("a staged file dated after the run started is no staging time: config_at is the run's start", async () => {
+    sb = setup("release");
+    const r = await runUpdater(
+      sb,
+      GOOD,
+      tarOf(undefined, { mtime: new Date("2099-01-01T00:00:00Z") }),
+    );
+    expect(r.code, r.stderr).toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { config_at: string | null };
+      }
+    ).last_run;
+    expect(last.config_at).toBe(readdirSync(sb.backups)[0]!.replace(/^1\.2\.3-/, ""));
+  });
+
+  it("a run refused before the config was staged records no staging time", async () => {
+    sb = setup("release");
+    writeFileSync(
+      sb.status,
+      JSON.stringify({ written_at: "x", draining: false, running_rounds: 0 }),
+    );
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code).not.toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { config_at: string | null; result: string } | null;
+      }
+    ).last_run;
+    expect(last?.result).toBe("refused");
+    expect(last?.config_at).toBeNull();
+  });
+
   it("calls a legacy container legacy, a missing one none, and an unreadable heartbeat null", async () => {
     sb = setup("legacy");
     expect(
@@ -585,7 +671,7 @@ describe("qcr-update — the happy path", () => {
       `docker stop -t 90 ${MEMORY}`,
       `docker rename ${MEMORY} ${MEMORY}-prev`,
       `docker run -d --name ${MEMORY}`,
-      `docker exec ${MEMORY} curl -fsS http://127.0.0.1:1933/ready`,
+      `docker exec ${MEMORY} curl -fsS --max-time 10 http://${MEMORY}:1933/ready`,
       `docker rename ${DAEMON} ${DAEMON}-prev`,
       `docker run -d --name ${DAEMON}`,
     ].map((needle) => idxOf(lines, needle));
@@ -719,6 +805,8 @@ describe("qcr-update — the happy path", () => {
       `${sb.root}/sandbox/repo:/opt/qcr/repo`,
       `${sb.root}/sandbox/wt:/opt/quickreview/sandbox/wt`,
       `${sb.root}/sandbox/repo:/opt/quickreview/sandbox/repo`,
+      // the sidecar's provisioning report, read-only where the daemon reads it
+      `${sb.root}/memory-report:/opt/qcr/state/openviking:ro`,
     ]) {
       expect(vols, v).toContain(v);
     }
@@ -739,6 +827,10 @@ describe("qcr-update — the happy path", () => {
     );
     expect(mem.filter((_a, i) => mem[i - 1] === "-v")).toContain(
       `${sb.memState}:${sb.root}/state/openviking`,
+    );
+    // …and the directory its boot provisioning writes the daemon's report to
+    expect(mem.filter((_a, i) => mem[i - 1] === "-v")).toContain(
+      `${sb.root}/memory-report:/opt/quickreview/report`,
     );
   });
 
@@ -1031,6 +1123,7 @@ describe("qcr-update — every refusal before the stop changes nothing", () => {
     "runspec",
     "stage-config",
     "config-check",
+    "redrain",
   ]) {
     it(`a failure injected at '${step}' changes nothing`, async () => {
       sb = setup("release");
@@ -1162,6 +1255,73 @@ describe("qcr-update — the rescue", () => {
     expectRescued(sb, "release", r, "sidecar-ready");
   });
 
+  // Boot provisioning starts a short-lived server on the sidecar's loopback
+  // before the long-lived one binds the memory network, which is where the
+  // daemon reaches it.
+  // MUTATION: probe http://127.0.0.1:<port>/ready again in deploy/qcr-update.sh
+  // — the loopback answer passes for ready and this fails.
+  it("an answer from the sidecar's loopback alone is not the sidecar being ready", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "loopback-only"), "");
+    const r = await runUpdater(sb, GOOD, tarOf(), { QCR_MEMORY_READY_TIMEOUT_S: "1" });
+    expect(r.stderr).toContain("was not ready within 1s");
+    expect(events(sb).filter((l) => l.includes("/ready"))[0]).toContain(
+      `http://${MEMORY}:1933/ready`,
+    );
+    expectRescued(sb, "release", r, "sidecar-ready");
+  });
+
+  // MUTATION: count naps instead of the clock in the sidecar-ready loop of
+  // deploy/qcr-update.sh — three slow probes run and this fails.
+  it("the readiness deadline is the clock's: the time a slow probe takes counts against it", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "probe-sleep"), "3");
+    writeFileSync(join(sb.fake, "ready-rc"), "22");
+    const r = await runUpdater(sb, GOOD, tarOf(), { QCR_MEMORY_READY_TIMEOUT_S: "2" });
+    expect(r.stderr).toContain("was not ready within 2s");
+    expect(events(sb).filter((l) => l.includes("/ready"))).toHaveLength(1);
+    expectRescued(sb, "release", r, "sidecar-ready");
+  });
+
+  // The forward path refuses an operator dir that is a symlink; the rescue's
+  // `drain on` goes through the same channel and must refuse it the same way.
+  // MUTATION: make send_drain_on `mkdir -p` and write into $OPERATOR_DIR by
+  // path again — the drain lands in the link's target and this fails.
+  it("the rescue never seals or writes the operator channel through a symlink", async () => {
+    sb = setup("release");
+    const opDir = join(sb.root, "sandbox", "commands", "operator");
+    const elsewhere = join(sb.dir, "elsewhere");
+    mkdirSync(elsewhere);
+    rmSync(opDir, { recursive: true });
+    symlinkSync(elsewhere, opDir);
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain(`${opDir} is a symlink`);
+    expect(r.stderr).toContain("COULD NOT CONFIRM drain on");
+    expect(r.stderr).toContain("RESCUE INCOMPLETE");
+    expect(readdirSync(elsewhere)).toEqual([]);
+    expect(lstatSync(opDir).isSymbolicLink()).toBe(true);
+    // the old daemon runs again, on the old config
+    expect(configText(sb)).toBe("# OLD CONFIG\n");
+    expect(imageOf(sb, DAEMON)).toBe(OLD_DAEMON_REF);
+    expect(running(sb, DAEMON)).toBe("true");
+  });
+
+  // MUTATION: drop the symlink refusal from the snapshot's session path in
+  // deploy/qcr-update.sh — tar reads through the link and this fails.
+  it("a symlink on the session dir's path is refused at the snapshot, never followed", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "config-check-out"), checkOut({ session_dir: "state/linked/s" }));
+    const elsewhere = join(sb.dir, "elsewhere");
+    write(join(elsewhere, "s", "pr-7", "round.jsonl"), '{"turn":1}\n');
+    symlinkSync(elsewhere, join(sb.root, "state", "linked"));
+    const r = await runUpdater(sb, GOOD);
+    expect(r.stderr).toContain("is a symlink — refusing to snapshot the sessions");
+    expectRescued(sb, "release", r, "snapshot");
+    const dirs = readdirSync(sb.backups);
+    expect(readdirSync(join(sb.backups, dirs[0]!))).not.toContain("pi-sessions.tar.gz");
+  });
+
   it("an old sidecar that will not restart makes the rescue INCOMPLETE", async () => {
     sb = setup("release");
     writeFileSync(join(sb.fake, "ready-rc"), "22");
@@ -1264,6 +1424,31 @@ describe("qcr-update — a first install, an interrupted swap, an incomplete res
     expect(configText(sb)).toBe("# NEW CONFIG\n");
   });
 
+  // A first install has no state.db for the preflight to migrate, and no
+  // daemon yet to sign in through (onboarding's VM login is a `docker exec`
+  // into it): the preflight is told it checks a first install.
+  // MUTATION: drop QCR_PREFLIGHT_FIRST_INSTALL from the preflight's `docker
+  // run` in deploy/qcr-update.sh — the fake image refuses the empty scratch
+  // and this fails.
+  it("a fresh VM's preflight runs as a first install; an existing install's never does", async () => {
+    sb = setup("none");
+    rmSync(sb.status);
+    for (const f of ["state.db", "state.db-wal", "state.db-shm"]) rmSync(join(sb.root, "state", f));
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code, r.stderr).toBe(0);
+    const argv = readFileSync(join(sb.fake, "preflight.argv"), "utf8").split("\n");
+    expect(argv.filter((_a, i) => argv[i - 1] === "-e")).toContain("QCR_PREFLIGHT_FIRST_INSTALL=1");
+    rmSync(sb.dir, { recursive: true, force: true });
+    sb.stopDaemon();
+
+    sb = setup("release");
+    const existing = await runUpdater(sb, GOOD);
+    expect(existing.code, existing.stderr).toBe(0);
+    expect(readFileSync(join(sb.fake, "preflight.argv"), "utf8")).not.toContain(
+      "QCR_PREFLIGHT_FIRST_INSTALL",
+    );
+  });
+
   it("a missing daemon container over live state is not a fresh install: the drain is still required", async () => {
     sb = setup("none");
     rmSync(sb.status);
@@ -1350,5 +1535,127 @@ describe("qcr-update — a failure AFTER the recreate", () => {
       result: string;
     };
     expect(last.result).toBe("failed-forward");
+  });
+});
+
+describe("qcr-update — what the staged config and the clock decide", () => {
+  // A Slack-enabled config names token files under the secrets dir, and the
+  // new image's check refuses a config whose token files it cannot read.
+  // MUTATION: drop the secrets mount (or QCR_SECRETS_MOUNT) from the config
+  // check's `docker run` in deploy/qcr-update.sh — this fails.
+  it("runs the config check with the VM's secrets mounted read-only where the daemon has them", async () => {
+    sb = setup("release");
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code, r.stderr).toBe(0);
+    const check = events(sb).find((l) => l.includes("config check --json"))!;
+    expect(check).toContain(`-v ${join(sb.root, "secrets")}:/opt/quickreview/secrets:ro`);
+    expect(check).toContain("-e QCR_SECRETS_MOUNT=/opt/quickreview/secrets");
+    expect(check).toContain("--network none");
+    // nothing the check is given is writable to it
+    const vols = [...check.matchAll(/-v (\S+)/g)].map((m) => m[1]!);
+    expect(vols).toHaveLength(2);
+    expect(vols.filter((v) => !v.endsWith(":ro"))).toEqual([]);
+  });
+
+  // With memory off the sidecar idles and serves no /ready on purpose.
+  // MUTATION: await /ready whatever the config check says about memory in
+  // deploy/qcr-update.sh — the run waits out the timeout, is rescued, and this fails.
+  it("memory off in the staged config: no /ready is awaited and the release completes", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "config-check-out"), checkOut({ memory_enabled: false }));
+    writeFileSync(join(sb.fake, "ready-rc"), "22");
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.stderr).toContain("memory is off in the staged config");
+    expect(events(sb).filter((l) => l.includes("/ready"))).toEqual([]);
+    expect(imageOf(sb, MEMORY)).toBe(MEMORY_REF);
+    expect(imageOf(sb, DAEMON)).toBe(DAEMON_REF);
+  });
+
+  it("memory on in the staged config: /ready is awaited as before", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "config-check-out"), checkOut({ memory_enabled: true }));
+    writeFileSync(join(sb.fake, "ready-rc"), "22");
+    const r = await runUpdater(sb, GOOD, tarOf(), { QCR_MEMORY_READY_TIMEOUT_S: "1" });
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toContain("was not ready within 1s");
+  });
+
+  // MUTATION: tar state/pi-sessions whatever [pi] session_dir says in
+  // deploy/qcr-update.sh — the configured sessions are in neither the backup
+  // nor the preflight's copy and this fails.
+  it("snapshots and preflights the session dir the staged config names under state/", async () => {
+    sb = setup("release");
+    writeFileSync(
+      join(sb.fake, "config-check-out"),
+      checkOut({ session_dir: "./state/sessions/live/" }),
+    );
+    write(join(sb.root, "state", "sessions", "live", "pr-9", "round.jsonl"), '{"turn":1}\n');
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code, r.stderr).toBe(0);
+    const b = join(sb.backups, readdirSync(sb.backups)[0]!);
+    const listing = execFileSync("tar", ["-tzf", join(b, "pi-sessions.tar.gz")], {
+      encoding: "utf8",
+    });
+    expect(listing).toContain("sessions/live/pr-9/round.jsonl");
+    expect(listing).not.toContain("pi-sessions");
+    // the preflight's scratch, mounted as state/, holds them where the config says
+    expect(readFileSync(join(sb.fake, "preflight-scratch"), "utf8")).toContain("sessions");
+  });
+
+  it("a session dir outside state/ is in no snapshot, and says so", async () => {
+    sb = setup("release");
+    for (const outside of ["sessions", "state/../elsewhere", "state", "/abs/state/x"]) {
+      writeFileSync(join(sb.fake, "config-check-out"), checkOut({ session_dir: outside }));
+      const r = await runUpdater(sb, GOOD);
+      expect(r.code, `${outside}: ${r.stderr}`).toBe(0);
+      expect(r.stderr, outside).toContain("is not a path under state/");
+      for (const d of readdirSync(sb.backups))
+        expect(readdirSync(join(sb.backups, d)), outside).not.toContain("pi-sessions.tar.gz");
+      rmSync(sb.backups, { recursive: true, force: true });
+      writeFileSync(
+        sb.status,
+        JSON.stringify({ written_at: "x", draining: true, running_rounds: 0 }),
+      );
+    }
+  });
+
+  // A drain with an expiry can lapse while the images download; the daemon
+  // then starts rounds, and the stop would cut them off.
+  // MUTATION: drop the redrain step from deploy/qcr-update.sh — the stop runs
+  // on a lapsed drain and this fails.
+  it("a drain that lapses during the pulls is caught before the stop: nothing changes", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "lapse-on-pull"), "");
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("step 'redrain'");
+    expect(r.stderr).toContain("not drained");
+    expect(r.stderr).toContain("nothing was changed");
+    expectUntouched(sb, "release");
+  });
+
+  // MUTATION: drop the draining_until check from require_drained in
+  // deploy/qcr-update.sh — a drain that lapses before the stop passes and this fails.
+  it("a drain whose expiry falls before the stop is refused; one that outlasts it is not", async () => {
+    sb = setup("release");
+    const until = (v: string): void =>
+      writeFileSync(
+        sb!.status,
+        JSON.stringify({ written_at: "x", draining: true, running_rounds: 0, draining_until: v }),
+      );
+    until(new Date(Date.now() + 30_000).toISOString());
+    let r = await runUpdater(sb, GOOD);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("the drain lapses at");
+    expectUntouched(sb, "release");
+    until("not-a-time");
+    r = await runUpdater(sb, GOOD);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("is unreadable");
+    expectUntouched(sb, "release");
+    until(new Date(Date.now() + 24 * 3600_000).toISOString());
+    r = await runUpdater(sb, GOOD);
+    expect(r.code, r.stderr).toBe(0);
   });
 });

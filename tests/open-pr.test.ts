@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -27,7 +28,7 @@ import { TUI_DEFAULTS, type TuiConfig } from "../src/config.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { sdkRuntime } from "@quickchatai/pi-quickreview/src/engine/sdkruntime.js";
 import { HOST_CONTEXT_STUB, REVIEWER_STUB } from "../src/hostroute.js";
-import { BOT_OPEN_EXTENSIONS, runOpen, type OpenDeps } from "../src/opencli.js";
+import { BOT_OPEN_EXTENSIONS, findSession, runOpen, type OpenDeps } from "../src/opencli.js";
 import {
   OPEN_PR_RECORD,
   cutAtTime,
@@ -40,6 +41,7 @@ import {
   type PrPull,
   type PrPullDeps,
 } from "../src/openpr.js";
+import { newestSessionFile } from "../src/sessionjsonl.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import {
   FAKE_MODEL,
@@ -209,7 +211,10 @@ describe("[open-pr] the box's answer is data, never script", () => {
   it("keeps the PR's own sessions and archive manifest, and drops anything else", () => {
     const listing = [
       `live 100 1700 ${dir}/a.jsonl`,
-      `live 100 1700 ${dir}/nested/b.jsonl`, // not directly in the dir
+      `live 100 1700.25 ${dir}/nested/b.jsonl`, // a spawn in a subdirectory: the worker's too
+      `rotated 100 1600 ${dir}/a.jsonl.rotated-20261001T000000Z`,
+      `rotated 100 1600 ${dir}/a.jsonl`, // not a rotated name
+      `live 100 1700 ${dir}/a.jsonl.rotated-20261001T000000Z`, // not a live name
       `live 100 1700 ${root}/${SESSION_DIR}/pr-8/c.jsonl`, // another PR
       `live 100 1700 ${dir}/../pr-8/c.jsonl`, // a traversal
       `live 100 1700 ${dir}/has space.jsonl`,
@@ -223,6 +228,13 @@ describe("[open-pr] the box's answer is data, never script", () => {
     ].join("\n");
     expect(parseListing(listing, root, SESSION_DIR, 7)).toEqual([
       { kind: "live", bytes: 100, mtimeS: 1700, path: `${dir}/a.jsonl` },
+      { kind: "live", bytes: 100, mtimeS: 1700.25, path: `${dir}/nested/b.jsonl` },
+      {
+        kind: "rotated",
+        bytes: 100,
+        mtimeS: 1600,
+        path: `${dir}/a.jsonl.rotated-20261001T000000Z`,
+      },
       { kind: "lens", bytes: 50, mtimeS: 1700, path: `${dir}/lens-sessions/L1/x.jsonl` },
       {
         kind: "archive-manifest",
@@ -408,6 +420,102 @@ describe("[open-pr] a live session", () => {
     const root = liveRoot(whole + '{"type":"message","id":"zz');
     const got = await pullPrSession({ pr: 7 }, rig(root).deps);
     expect(got.ok && readFileSync(got.file, "utf8")).toBe(whole);
+  });
+
+  it("picks the JSONL the worker resumes: the newest at any depth, a spawn in a subdirectory too", async () => {
+    const top = session("sess-top", VM_CWD, TURNS.slice(0, 2));
+    const root = liveRoot(top, 7, "2026-10-02T10-00-00-000Z_sess-top.jsonl");
+    utimesSync(
+      join(root, SESSION_DIR, "pr-7", "2026-10-02T10-00-00-000Z_sess-top.jsonl"),
+      Date.parse("2026-10-02T12:00:00Z") / 1000,
+      Date.parse("2026-10-02T12:00:00Z") / 1000,
+    );
+    const nested = session("sess-nested", VM_CWD, TURNS);
+    put(
+      root,
+      `${SESSION_DIR}/pr-7/spawn/2026-10-03T10-00-00-000Z_sess-nested.jsonl`,
+      nested,
+      Date.parse("2026-10-03T12:00:00Z"),
+    );
+    const got = await pullPrSession({ pr: 7 }, rig(root).deps);
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    const worker = newestSessionFile(join(root, SESSION_DIR, "pr-7"))!;
+    expect(basename(got.file)).toBe(basename(worker));
+    expect(readFileSync(got.file, "utf8")).toBe(nested);
+  });
+
+  it("--round cuts the session that held the round, not the one restart-session started after it", async () => {
+    // Rounds 1 and 2 ran in session A, which restart-session rotated aside;
+    // round 3 ran in its replacement B, born after round 2 finished.
+    const a = session("sess-a", VM_CWD, TURNS.slice(0, 2));
+    const b = session("sess-b", VM_CWD, TURNS.slice(2));
+    const root = mkdtempSync(join(tmp, "root-"));
+    put(
+      root,
+      `${SESSION_DIR}/pr-7/2026-10-01T10-00-00-000Z_sess-a.jsonl.rotated-20261002T120000Z`,
+      a,
+      Date.parse("2026-10-02T11:30:00Z"),
+    );
+    put(
+      root,
+      `${SESSION_DIR}/pr-7/2026-10-03T10-00-00-000Z_sess-b.jsonl`,
+      b,
+      Date.parse("2026-10-03T11:30:00Z"),
+    );
+    const why = {
+      rounds: [1, 2, 3].map((n) => ({
+        round_no: n,
+        status: "done",
+        verdict: "COMMENT",
+        finished_at: `2026-10-0${n}T11:00:00.000Z`,
+      })),
+    };
+    const r = rig(root, why);
+    const two = await pullPrSession({ pr: 7, round: 2 }, r.deps);
+    expect(two.ok).toBe(true);
+    if (!two.ok) return;
+    const copy = readFileSync(two.file, "utf8");
+    expect(sessionIdOf(copy)).toBe("sess-a");
+    expect(copy).toContain("round two order");
+    expect(a.startsWith(copy)).toBe(true);
+    // the copy of a rotated session is a `*.jsonl` that `qcr open pr` finds
+    expect(two.file.endsWith(".jsonl")).toBe(true);
+    const found = findSession(two.dir, undefined, {
+      detachedHome: join(r.home, "d"),
+      runsDir: join(r.home, "r"),
+      scanDir: join(r.home, "s"),
+      root: ROOT,
+      cwd: r.home,
+      env: {},
+      out: () => {},
+      prepare: () => ({ agentDir: "", cwd: "", cleanup: () => {} }),
+      spawn: () => 0,
+    });
+    expect(found).toMatchObject({ ok: true, file: two.file });
+    const three = await pullPrSession({ pr: 7, round: 3 }, r.deps);
+    expect(three.ok && sessionIdOf(readFileSync(three.file, "utf8"))).toBe("sess-b");
+    // the PR's session, with no round, is the one the worker resumes: never a rotated one
+    const whole = await pullPrSession({ pr: 7 }, r.deps);
+    expect(whole.ok && sessionIdOf(readFileSync(whole.file, "utf8"))).toBe("sess-b");
+    for (const s of r.scripts) expect(s).not.toMatch(WRITES);
+  });
+
+  it("--round names an archive it could not read when no live session held the round", async () => {
+    const root = liveRoot(session("sess-b", VM_CWD, TURNS.slice(2)));
+    put(root, "archive/pr-7/manifest.json", "not a manifest\n");
+    const why = {
+      rounds: [
+        {
+          round_no: 2,
+          status: "done",
+          verdict: "COMMENT",
+          finished_at: "2026-10-02T11:00:00.000Z",
+        },
+      ],
+    };
+    const got = await pullPrSession({ pr: 7, round: 2 }, rig(root, why).deps);
+    expect(!got.ok && got.error).toBe("pr-7's archive manifest does not parse");
   });
 
   it("--round keeps the session as it stood when that round finished", async () => {
@@ -601,6 +709,95 @@ describe("[open-pr] an archived session", () => {
       for (const s of r.scripts) expect(s, s).not.toMatch(WRITES);
       // the scratch mirror went with the pull
       expect(readdirSync(join(r.home, "open")).filter((n) => n.startsWith("pull-"))).toEqual([]);
+    },
+  );
+
+  it(
+    "a later revision under a versioned archive name comes through as a `*.jsonl`",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const { f, texts } = await archived();
+      const dir = join(f.root, "archive", "pr-7");
+      const manifestFile = join(dir, "manifest.json");
+      const m = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+        entries: Array<{ kind: string; archive?: string; source?: string }>;
+      };
+      const newest = f.transcripts[2]!;
+      const e = m.entries.find((x) => x.kind === "transcript" && x.source === newest)!;
+      const v2 = e.archive!.replace(/\.jsonl\.gz$/, ".jsonl.v2.gz");
+      renameSync(join(dir, e.archive!), join(dir, v2));
+      e.archive = v2;
+      writeFileSync(manifestFile, `${JSON.stringify(m, null, 1)}\n`);
+      const r = rig(f.root);
+      const got = await pullPrSession({ pr: 7 }, r.deps);
+      expect(got.ok).toBe(true);
+      if (!got.ok) return;
+      expect(readFileSync(got.file, "utf8")).toBe(texts[2]);
+      expect(basename(got.file)).toBe(basename(newest).replace(/\.jsonl$/, ".v2.jsonl"));
+    },
+  );
+
+  it(
+    "a worker lens pass the archive took is pulled from the archive, verified, by id or prefix",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = prFixture({ pr: 7 });
+      open.push(f);
+      f.transcripts.forEach((rel, i) =>
+        put(f.root, rel, session(`spawn-${i}`, VM_CWD, TURNS.slice(0, i + 1)), f.mtimes.get(rel)),
+      );
+      const lens = session("lens-w", VM_CWD, TURNS.slice(0, 1));
+      const lensRel = "state/lens/pr-7/r2/lens-sessions/wrk789/2026_w.jsonl";
+      put(f.root, lensRel, lens, f.mtimes.get(f.transcripts[0]!));
+      const a = onArchiver(f);
+      await a.tick();
+      a.stop();
+      expect(existsSync(join(f.root, lensRel))).toBe(false);
+      const before = snapshot(f.root);
+      const r = rig(f.root);
+      const got = await pullPrSession({ pr: 7, lens: "wrk" }, r.deps);
+      expect(got).toMatchObject({ ok: true, kind: "lens", source: "archive" });
+      if (!got.ok) return;
+      expect(readFileSync(got.file, "utf8")).toBe(lens);
+      expect(got.file).toBe(
+        join(r.home, "open", "pr-7", "lens-sessions", "wrk789", "2026_w.jsonl"),
+      );
+      const unknown = await pullPrSession({ pr: 7, lens: "zzz" }, r.deps);
+      expect(!unknown.ok && unknown.error).toContain("it kept: wrk789");
+      expect(snapshot(f.root)).toEqual(before);
+      for (const s of r.scripts) expect(s, s).not.toMatch(WRITES);
+    },
+  );
+
+  it(
+    "--round on an archived PR cuts the archived spawn that held the round",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = prFixture({ pr: 7 });
+      open.push(f);
+      // one spawn per round, each born when its round began
+      const texts = f.transcripts.map((rel, i) => {
+        const t = session(`spawn-${i}`, VM_CWD, TURNS.slice(i, i + 1));
+        put(f.root, rel, t, f.mtimes.get(rel));
+        return t;
+      });
+      const a = onArchiver(f);
+      await a.tick();
+      a.stop();
+      const why = {
+        rounds: [1, 2, 3].map((n) => ({
+          round_no: n,
+          status: "done",
+          verdict: "COMMENT",
+          finished_at: `2026-10-0${n}T11:00:00.000Z`,
+        })),
+      };
+      const r = rig(f.root, why);
+      const got = await pullPrSession({ pr: 7, round: 2 }, r.deps);
+      expect(got.ok).toBe(true);
+      if (!got.ok) return;
+      expect(got.source).toBe("archive");
+      expect(readFileSync(got.file, "utf8")).toBe(texts[1]);
     },
   );
 

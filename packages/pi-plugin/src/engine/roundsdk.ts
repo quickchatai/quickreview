@@ -32,6 +32,7 @@ import {
 } from "../../extensions/finding-clusters.js";
 import { createLedgerPin, ledgerPinConfigFromEnv } from "../../extensions/ledger-pin.js";
 import { HOST_CONTEXT_STUB, reviewerStubSource } from "../reviewerstub.js";
+import { BASH_ENV_ALLOW } from "./bashenv.js";
 import { DEFAULT_TOOLS } from "./pisdk.js";
 import type { SessionSpec } from "./port.js";
 import type { SessionExtras } from "./sdkruntime.js";
@@ -55,9 +56,8 @@ export interface RoundSdkOptions {
 }
 
 /** The names the model's bash may draw from the spec's env besides the host
- * defaults: the git isolation pins and the QCR_* names the round's scripts read.
- * The proc route's bash saw the whole env; the API keys in it are not carried. */
-export const BASH_ENV_ALLOW = ["GIT_*", "QCR_*"] as const;
+ * defaults, defined in the leaf every bash route reads (bashenv.ts). */
+export { BASH_ENV_ALLOW };
 
 /** The reviewer stub as a context file at `<cwd>/AGENTS.override.md`. A
  * checkout keeps it at `deploy/reviewer/`; the release and bench images install
@@ -71,6 +71,18 @@ export function reviewerStub(root: string, cwd: string): { path: string; content
   };
 }
 
+/** The core extensions of a normal round, in the proc route's `--extension`
+ * order (bash-guard, ledger-pin, the lens tool, finding-clusters). The one
+ * roster: the SDK factories above are built in exactly this order, and the
+ * tool list in the request follows it. */
+export const ROUND_EXTENSION_ORDER = [
+  "bash-guard",
+  "ledger-pin",
+  "lens",
+  "finding-clusters",
+] as const;
+type RoundExtension = (typeof ROUND_EXTENSION_ORDER)[number];
+
 /** The per-session pieces of a round's main session on the SDK runtime. */
 export function roundSdkExtras(
   options: RoundSdkOptions = {},
@@ -80,22 +92,25 @@ export function roundSdkExtras(
     if (root === undefined)
       throw new Error("a round's spec names its production tree (QCR_SANDBOX_ROOT)");
     const lens = options.lens;
-    return {
-      // The proc route's `--extension` order: bash-guard, ledger-pin, the lens
-      // tool, finding-clusters. The tool list in the request follows it.
-      extensions: [
-        createBashGuard(bashGuardConfigFromEnv(spec.env, spec.cwd)),
-        // The snapshot lands under the production tree (QCR_SANDBOX_ROOT),
-        // which a round's spec always names.
+    const parts: Record<RoundExtension, ExtensionFactory[]> = {
+      "bash-guard": [createBashGuard(bashGuardConfigFromEnv(spec.env, spec.cwd))],
+      // The snapshot lands under the production tree (QCR_SANDBOX_ROOT),
+      // which a round's spec always names.
+      "ledger-pin": [
         createLedgerPin(
           ledgerPinConfigFromEnv(spec.env, root, {
             ...(options.log ? { log: options.log } : {}),
             ...(options.debug ? { debug: options.debug } : {}),
           }),
         ),
-        ...(lens?.factories ?? []),
-        createFindingClusters(),
       ],
+      lens: [...(lens?.factories ?? [])],
+      "finding-clusters": [createFindingClusters()],
+    };
+    return {
+      // The proc route's `--extension` order: bash-guard, ledger-pin, the lens
+      // tool, finding-clusters. The tool list in the request follows it.
+      extensions: ROUND_EXTENSION_ORDER.flatMap((name) => parts[name]),
       tools: [
         ...DEFAULT_TOOLS,
         ...(lens?.toolNames ?? []),

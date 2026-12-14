@@ -63,9 +63,15 @@ export interface MemoryEntry {
  * setup's pin proposals). */
 export const PINNED_BUDGET_CHARS = 1900;
 
-/** What the pinned entries among `entries` take of that head. */
+/** What the pinned entries among `entries` take of that head: their texts
+ * joined by one blank line, as the head delivers them
+ * (src/openviking/context.ts `pinnedHead`). */
 export function pinnedBudget(entries: MemoryEntry[]): { chars: number; over: boolean } {
-  const chars = entries.filter((e) => e.pinned).reduce((n, e) => n + e.text.length + 2, 0);
+  const chars = entries
+    .filter((e) => e.pinned)
+    .map((e) => e.text.trim())
+    .filter((t) => t !== "")
+    .join("\n\n").length;
   return { chars, over: chars > PINNED_BUDGET_CHARS };
 }
 
@@ -230,17 +236,33 @@ export interface MemoryStore extends MemorySource {
   putDocuments?(docs: readonly DocumentPut[]): Promise<DocumentPutResult[]>;
 }
 
+/**
+ * One whole-store read that says what it could not read, for an engine that
+ * can (OpenViking's `sweep`); null for a store without it, whose caller falls
+ * back to `read()` / `search()` and has no `unread` to report. The one place
+ * the optional capability is named, so a caller never re-declares its shape.
+ */
+export async function sweepIfAble(
+  memory: MemorySource,
+): Promise<{ entries: MemoryEntry[]; unread: string[] } | null> {
+  const sweeper = memory as MemorySource & {
+    sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
+  };
+  return typeof sweeper.sweep === "function" ? await sweeper.sweep() : null;
+}
+
 /** Normalize a tag for comparison: leading `#`s dropped, lowercased. */
 export function normalizeTag(tag: string): string {
   return tag.replace(/^#+/, "").toLowerCase();
 }
 
 /** Every `#tag` token ANYWHERE in an entry's text — what `MemoryEntry.tags`
- * carries for search and the import's classifier. Never the privileged
- * reader: placement and event headers read the header alone
- * (`eventtags.ts` `parseHashTags`). */
+ * carries for search and the import's classifier. A dotted tag
+ * (`#baseline.authz`) is one tag; a sentence's closing dot is not part of
+ * it. Never the privileged reader: placement and event headers read the
+ * header alone (`eventtags.ts` `parseHashTags`). */
 export function tagsOf(text: string): string[] {
-  return [...text.matchAll(/(^|\s)#([\w-]+)/g)].map((m) => m[2]!);
+  return [...text.matchAll(/(^|\s)#([\w-]+(?:\.[\w-]+)*)/g)].map((m) => m[2]!);
 }
 
 /** Every `[[link]]` token in an entry's text — `MemoryEntry.links`. */

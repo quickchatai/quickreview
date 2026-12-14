@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "smol-toml";
 import { type StepContext, OnboardingEngine, checklistComplete } from "../src/onboard/engine.js";
-import { configFillStep, patchToml } from "../src/onboard/steps/configfill.js";
+import { TomlPatchError, configFillStep, patchToml } from "../src/onboard/steps/configfill.js";
+import { linesInMultilineValue } from "../src/onboard/toml.js";
 import { escalationStep } from "../src/onboard/steps/escalation.js";
 import { llmAuthStep } from "../src/onboard/steps/llmauth.js";
 import { normalizeHostname } from "../src/onboard/steps/ingress.js";
@@ -87,6 +88,92 @@ describe("onboarding regression seams", () => {
     expect(parse(patched)).toEqual({
       owner: { name: 'Dana\n[owner]\ngithub_login = "quoted-body"\n', github_login: "new" },
     });
+  });
+  // MUTATION: drop the multi-line string scan from sectionAt (configfill.ts) — this fails.
+  it("a bracket line in a multi-line string under a dotted key opens no table", () => {
+    const text =
+      '[github]\nrepo = "a/b"\n[review]\nx.note = """\n[github]\nbase_branch = "body"\n"""\nk = 1\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", base_branch: "develop" },
+      review: { x: { note: '[github]\nbase_branch = "body"\n' }, k: 1 },
+    });
+  });
+  it("a key appended to a table that ends in a multi-line string lands after the string", () => {
+    const text = '[github]\nrepo = "a/b"\nnote = """\nx\n\n"""\n[ops]\ntimezone = "UTC"\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", note: "x\n\n", base_branch: "develop" },
+      ops: { timezone: "UTC" },
+    });
+  });
+  // MUTATION: stop counting [ and { in linesInMultilineValue (src/onboard/toml.ts) — this fails.
+  it("a bracket line inside a multi-line array opens no table", () => {
+    // The last element, `["github"]` alone on its line, reads as a [github] header.
+    const text =
+      '[github]\nrepo = "a/b"\n[review]\nmatrix = [\n  [1, 2],\n  ["github"]\n]\nk = 1\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", base_branch: "develop" },
+      review: { matrix: [[1, 2], ["github"]], k: 1 },
+    });
+  });
+  it("marks the lines that begin inside a multi-line value, and only those", () => {
+    const lines = [
+      '[a] # ["x"',
+      "k = [ # [",
+      '  "]", { b = 1 },',
+      '  ["[s]"]',
+      "]",
+      's = """',
+      "[t]",
+      '"""',
+      "m = [ [1,",
+      "2] ]",
+      "[b]",
+    ];
+    expect(linesInMultilineValue(lines)).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+    ]);
+  });
+  // MUTATION: return the patched text without assertEditsLanded in patchToml — this fails.
+  it("refuses a patch whose output does not parse, or does not read back where the edit was aimed", () => {
+    // [github] defined by dotted keys at the root: an appended [github] header redefines it.
+    expect(() =>
+      patchToml('github.repo = "a/b"\n', [
+        { section: "github", key: "base_branch", value: '"develop"' },
+      ]),
+    ).toThrow(TomlPatchError);
+    // A dotted key is written as one and parses as a nested table, not as the key aimed at.
+    expect(() =>
+      patchToml('[github]\nrepo = "a/b"\n', [{ section: "github", key: "a.b", value: "1" }]),
+    ).toThrow(/\[github\] a\.b/);
+    // The last edit of a key is the one that must land.
+    const text = '[github]\nrepo = "a/b"\n';
+    expect(
+      parse(
+        patchToml(text, [
+          { section: "github", key: "base_branch", value: '"x"' },
+          { section: "github", key: "base_branch", value: '"y"' },
+        ]),
+      ),
+    ).toEqual({ github: { repo: "a/b", base_branch: "y" } });
   });
   it.each(["review-.example.com", "review.example-.com"])("rejects invalid hostname %s", (name) => {
     expect(normalizeHostname(name)).toBeNull();
@@ -177,6 +264,47 @@ describe("onboarding regression seams", () => {
     expect(report.checks.some((check) => !check.ok && check.name === "embedder-runtime")).toBe(
       true,
     );
+  });
+  it("checks the active embedder of a memory engine that runs while the daemon is stopped", async () => {
+    // MUTATION: run activeEmbedderCheck only when the daemon is running again — this fails.
+    const c = ctx();
+    c.adapters.runner = {
+      run: async (_cmd, args) => ({
+        code: 0,
+        stdout: args.includes("exec")
+          ? JSON.stringify({ provider: "openai", model: "text-embedding-3-small", dimension: 1536 })
+          : JSON.stringify([
+              { Service: "daemon", State: "exited" },
+              { Service: "memory", State: "running" },
+            ]),
+        stderr: "",
+      }),
+    };
+    const report = await embeddingsStep().verify(c);
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((check) => check.name === "embedder-runtime")).toMatchObject({
+      ok: false,
+    });
+  });
+  it("with the daemon and the memory engine both stopped there is no active embedder to read", async () => {
+    const c = ctx();
+    const execs: string[][] = [];
+    c.adapters.runner = {
+      run: async (_cmd, args) => {
+        if (args.includes("exec")) execs.push([...args]);
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { Service: "daemon", State: "exited" },
+            { Service: "memory", State: "exited" },
+          ]),
+          stderr: "",
+        };
+      },
+    };
+    const report = await embeddingsStep().verify(c);
+    expect(execs).toHaveLength(0);
+    expect(report.checks.some((check) => check.name === "embedder-runtime")).toBe(false);
   });
   it("an unreadable active embedder names the exit and stderr and does not blame daemon access", async () => {
     const c = ctx();
@@ -353,6 +481,24 @@ describe("onboarding regression seams", () => {
     expect(
       stream.run.mock.calls.some((call) => (call as unknown[])[1]?.toString().includes("1.2.0")),
     ).toBe(false);
+  });
+  // A run interrupted after the config write loses its step data, so the retry's
+  // edit is a no-op: the owed delivery has to survive on disk.
+  //
+  // MUTATION: drop the markConfigDeliveryOwed call before writeAtomic in
+  // escalation.ts (or the marker check in deliverConfigChange) - this fails.
+  it("keeps an escalation delivery owed across a run whose step data was lost", async () => {
+    const input = { enable: "yes", targets: "alice", why: "owns schema", paths: "db/**" };
+    const c1 = ctx();
+    c1.input = input;
+    const failing = { run: vi.fn(async () => ({ code: 1, stdout: "", stderr: "restart failed" })) };
+    await escalationStep({ transport: { stream: failing } }).run(c1);
+    const c2 = ctx();
+    c2.input = input; // fresh data: the first run's report never reached the store
+    const ok = { run: vi.fn(async () => ({ code: 0, stdout: "", stderr: "" })) };
+    const retry = await escalationStep({ transport: { stream: ok } }).run(c2);
+    expect(ok.run).toHaveBeenCalledOnce();
+    expect(retry.data?.restart_owed).toBe(false);
   });
   it("delivers changed escalation config and keeps a failed restart owed", async () => {
     const c = ctx();

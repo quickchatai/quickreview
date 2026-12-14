@@ -187,7 +187,8 @@ export function fileLease(
       writeFileSync(tmp, text);
       renameSync(tmp, join(dir, `${gen}.json`));
       return true;
-    } catch {
+    } catch (err) {
+      lastError = `generation ${gen} could not be rewritten (${err instanceof Error ? err.message : String(err)})`;
       return false;
     }
   };
@@ -277,6 +278,7 @@ export function fileLease(
         !isLive(cur.record, clock())
       ) {
         mine = null;
+        lastError = "the lease was taken over by a newer generation or lapsed";
         return false;
       }
       return rewrite(mine, record(run));

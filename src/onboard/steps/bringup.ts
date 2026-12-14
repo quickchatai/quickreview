@@ -47,7 +47,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { githubCloneDir, parseConfig } from "../../config.js";
-import { installName } from "../../install.js";
+import { composeReadsLiterally, installName } from "../../install.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import {
   composeArgs,
@@ -73,6 +73,7 @@ import {
   type StreamRunner,
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
+import { deliverConfigChange } from "./configdelivery.js";
 import {
   declaredEmbedderOf,
   describeEmbedder,
@@ -82,7 +83,7 @@ import {
 } from "./embeddings.js";
 import { CHOICE_KEYS } from "../choices.js";
 import { readEnvKey, readTomlKey, setEnvKey } from "./ingress.js";
-import { UID_CHOICE_KEY } from "./preflight.js";
+import { ROOT_UID_DETAIL, UID_CHOICE_KEY } from "./preflight.js";
 import { topologyOf } from "./topology.js";
 
 export const BRINGUP_STEP_ID = "bringup";
@@ -163,6 +164,39 @@ export function cloneDirOfConfig(configText: string): string {
     clone_dir: readTomlKey(configText, "github", "clone_dir") ?? "",
     repo: readTomlKey(configText, "github", "repo") ?? "",
   });
+}
+
+/** scripts/deploy.sh's BASE_CLONE_RESERVED, word for word, as that script
+ * spells it: one space-separated list. */
+const DEPLOY_CLONE_RESERVED =
+  ".git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md " +
+  "AGENTS.override.md BUILD_SHA pihome dist packages package.json package-lock.json src extensions agents prompts seeds " +
+  "profiles schemas scripts config.example.toml docker docker-compose.yml tests";
+
+/**
+ * Names the base clone may not take: the compose file mounts the base clone
+ * at /opt/qcr/<name>, beside the daemon's other volumes there and the image's
+ * own tree. deploy.sh's list, plus `login`, which the compose file also mounts
+ * there (tests/compose-stack.test.ts holds both).
+ */
+export const CLONE_DIR_RESERVED: readonly string[] = [...DEPLOY_CLONE_RESERVED.split(" "), "login"];
+
+/** Why a base-clone name cannot be the compose file's `QCR_CLONE_DIR`, or
+ * null: it must be one plain directory name, and one nothing else under the
+ * daemon's app root already is (two volumes cannot share a mount point). */
+export function cloneDirProblem(dir: string): string | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(dir) || dir === "." || dir === "..")
+    return (
+      `the base clone's directory name "${dir}" ([github] clone_dir, else the repo's name) is not one plain directory name — ` +
+      "Fix: set [github] clone_dir in config.toml to one, then run this step again"
+    );
+  if (CLONE_DIR_RESERVED.includes(dir))
+    return (
+      `the base clone's directory name "${dir}" ([github] clone_dir, else the repo's name) is already a directory of the ` +
+      `daemon's (/opt/qcr/${dir}), so the clone and it would share one mount point — Fix: set [github] clone_dir in ` +
+      "config.toml to a free name, then run this step again"
+    );
+  return null;
 }
 
 /** The project `.env` lines the host commands write, for a host this process
@@ -257,6 +291,10 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
         });
         return { ok: false, checks };
       }
+      if (uid === 0) {
+        checks.push({ name: "uid", ok: false, detail: ROOT_UID_DETAIL });
+        return { ok: false, checks };
+      }
       if (!existsSync(ctx.adapters.paths.configPath)) {
         checks.push({
           name: "config",
@@ -274,7 +312,9 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
       // is created or written.
       const mount = configMountOf(ctx.adapters.paths.configPath);
       const secretsDir = secretsDirFor(ctx.adapters, ctx.choices);
-      const uninterpolable = [mount.dir, mount.name, secretsDir].filter((p) => /[$\n]|\s#/.test(p));
+      const uninterpolable = [mount.dir, mount.name, secretsDir].filter(
+        (p) => !composeReadsLiterally(p),
+      );
       if (uninterpolable.length > 0) {
         checks.push({
           name: "mount-paths",
@@ -287,9 +327,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
         return { ok: false, checks };
       }
 
+      let configText = readFileSync(ctx.adapters.paths.configPath, "utf8");
+      const cloneProblem = cloneDirProblem(cloneDirOfConfig(configText));
+      if (cloneProblem !== null) {
+        checks.push({ name: "clone-dir", ok: false, detail: cloneProblem });
+        return { ok: false, checks };
+      }
+
       // The memory sidecar replaces the in-container OpenViking: the daemon
       // must be told to probe it instead of supervising its own.
-      let configText = readFileSync(ctx.adapters.paths.configPath, "utf8");
       const patched = memoryEndpointPatch(configText);
       if (patched !== null) {
         try {
@@ -339,7 +385,7 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
             "there is no `docker compose` where this wizard runs (inside the qcr image there never is: no docker CLI, no socket), " +
             `so nothing was started. Run these on the host, in order — the images are ${releaseImage(version)} and ${memoryImage(version)}; ` +
             `the paths in the .env are the install's default config home, so edit those two lines if yours is elsewhere:\n${commands.join("\n")}\n` +
-            "Then run this step again to confirm the stack is up.",
+            "This wizard cannot see a stack on the host, so running this step again does not turn it green: confirm there with `docker compose ps` (the daemon and memory services up).",
         });
         return { ok: false, checks };
       }
@@ -356,7 +402,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
       // reads it from on this route. config.toml is the truth; this is its
       // mirror, re-asserted on every bring-up so the two cannot drift apart.
       const embedder = declaredEmbedderOf(configText);
-      for (const [key, value] of embedderEnvEntries(embedder)) next = setEnvKey(next, key, value);
+      // An embedder CHANGE on an install that already had one recorded: the
+      // memory container is recreated by `up`, but the daemon reads config.toml
+      // too, so its reload is owed and delivered below.
+      let embedderChanged = false;
+      for (const [key, value] of embedderEnvEntries(embedder)) {
+        const before = readEnvKey(envText, key);
+        if (before !== null && before !== undefined && before !== value) embedderChanged = true;
+        next = setEnvKey(next, key, value);
+      }
       // And the local embedder's port and threads — the daemon
       // reads them from config.toml, the boot renders ov.conf from these.
       for (const [key, value] of localEmbedderEnvEntries(configText))
@@ -442,6 +496,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
           memory: memoryOn(configText),
         }),
       );
+      if (embedderChanged && checks.every((c) => c.ok)) {
+        const delivery = await deliverConfigChange(
+          ctx,
+          opts.stream ? { stream: opts.stream } : {},
+          true,
+          BRINGUP_STEP_ID,
+        );
+        checks.push(...delivery.checks);
+      }
       const ok = checks.every((c) => c.ok);
       if (ok) ctx.recordChoice(CHOICE_KEYS.broughtUpAt, ctx.adapters.clock().toISOString());
       return { ok, checks, data: { profile, up_at: ctx.adapters.clock().toISOString() } };

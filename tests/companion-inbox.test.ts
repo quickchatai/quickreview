@@ -18,7 +18,9 @@ import {
   INBOX_MAX_TEXT_CHARS,
   companionInboxDir,
   inboxClassForAnomaly,
+  parseInboxItem,
   type InboxClass,
+  type InboxItem,
 } from "../src/companioninbox.js";
 import { startEodTimer } from "../src/eod.js";
 import { startEodPinWatch, type PinnedEntryView } from "../src/eodpinwatch.js";
@@ -44,6 +46,14 @@ afterEach(() => {
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
 describe("the inbox directory and the item shape", () => {
+  it("refuses an item whose created_at could escape a local file name", () => {
+    const mk = (created_at: string) =>
+      JSON.stringify({ id: "a", class: "anomaly", text: "x", created_at });
+    expect(parseInboxItem(mk("2026-08-20T09:00:00.000Z"))).not.toBeNull();
+    expect(parseInboxItem(mk("../../etc/x"))).toBeNull();
+    expect(parseInboxItem(mk("a/b"))).toBeNull();
+  });
+
   it("lives at <root>/inject/companion-inbox/ and holds { id, class, text, created_at }", () => {
     expect(inbox.dir).toBe(join(root, "inject", "companion-inbox"));
     expect(companionInboxDir(root)).toBe(inbox.dir);
@@ -158,10 +168,30 @@ describe("bounded", () => {
     expect(one.list().map((i) => i.class)).toEqual(["login"]);
   });
 
-  it("caps one item's text and marks the cut", () => {
-    const item = inbox.add("anomaly", "x".repeat(INBOX_MAX_TEXT_CHARS + 500));
-    expect(item.text.length).toBeLessThan(INBOX_MAX_TEXT_CHARS + 100);
-    expect(item.text).toContain("[truncated: 500 more characters]");
+  // The cap bounds the stored text, the cut notice included ("one item's
+  // text is capped at INBOX_MAX_TEXT_CHARS"), and the notice counts what was
+  // really cut: the original text is the kept part plus that many characters.
+  // MUTATION: keep `text.slice(0, maxTextChars)` and append the notice after it — this fails.
+  it.each([
+    ["the shipped cap", INBOX_MAX_TEXT_CHARS, INBOX_MAX_TEXT_CHARS + 500],
+    ["a small cap", 80, 1000],
+    ["a cap just over the text", 120, 121],
+    ["a cap that cannot hold the notice", 12, 1000],
+  ])("caps one item's stored text, the cut notice included (%s)", (_label, cap, length) => {
+    const capped = new CompanionInbox({ root, maxTextChars: cap, now: () => clock });
+    const original = "x".repeat(length);
+    const item = capped.add("anomaly", original);
+    expect(item.text.length).toBeLessThanOrEqual(cap);
+    expect(item.text.length).toBe(cap);
+    const cut = /\n\n\[truncated: (\d+) more characters\]$/.exec(item.text);
+    if (cut) expect(cut.index + Number(cut[1])).toBe(original.length);
+    else expect(item.text).toBe(original.slice(0, cap));
+    if (cap >= 80) expect(cut).not.toBeNull();
+  });
+
+  it("stores a text at the cap whole", () => {
+    const capped = new CompanionInbox({ root, maxTextChars: 50, now: () => clock });
+    expect(capped.add("anomaly", "y".repeat(50)).text).toBe("y".repeat(50));
   });
 });
 
@@ -184,6 +214,32 @@ describe("every source writes exactly one item", () => {
     await tick();
     expect(inbox.list().map((i) => [i.class, i.text])).toEqual([
       ["anomaly", "ANOMALY (malformed) — #42"],
+    ]);
+    policy.stop();
+    store.close();
+  });
+
+  // The item names the anomaly it is the wake of, kind and PR, on disk: the
+  // TUI files its alert by that, never by the wording. An item that is no
+  // anomaly's wake names none. MUTATION: write the item without `anomaly` in
+  // AnomalyWakePolicy.deliver — this fails.
+  it("an anomaly's item names its kind and PR; the EOD sweep and the heartbeat name none", async () => {
+    const { store, policy } = wireSink();
+    store.logAnomaly("malformed", 42, 1, "verdict file is malformed", "MALFORMED VERDICT — #42");
+    store.logAnomaly("pi_auth_expired", null, null, "refused", "MODEL CREDENTIAL REFUSED");
+    await inbox.eodWriter()("EOD sweep", "2026-10-19");
+    await inbox.heartbeatWriter()("HEARTBEAT", "2026-10-19");
+    await tick();
+    const onDisk = readdirSync(companionInboxDir(root))
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => JSON.parse(readFileSync(join(companionInboxDir(root), f), "utf8")) as InboxItem)
+      .sort((a, b) => a.class.localeCompare(b.class))
+      .map((i) => [i.class, i.anomaly ?? null]);
+    expect(onDisk).toEqual([
+      ["anomaly", { kind: "malformed", pr: 42 }],
+      ["eod", null],
+      ["heartbeat", null],
+      ["login", { kind: "pi_auth_expired", pr: null }],
     ]);
     policy.stop();
     store.close();
@@ -361,6 +417,48 @@ describe("every source writes exactly one item", () => {
     watch.stop();
     policy.stop();
     store.close();
+  });
+
+  // MUTATION: drop `sweepPending` from the pin watch in wire.ts, or have
+  // `eodPending` answer false (src/companioninbox.ts) — the window closes
+  // while the sweep still sits in the inbox, and this fails.
+  it("the pinned-area watch: a sweep still in the inbox is not judged; its window runs from the TUI's ack", async () => {
+    const pin: PinnedEntryView = { id: "b1", ts: "2026-08-20 09:00:00", block: 0, hash: "h1" };
+    let wall = new Date("2026-08-20T16:00:00Z");
+    const timers: Array<() => void> = [];
+    const said: string[] = [];
+    let reads = 0;
+    const watch = startEodPinWatch({
+      readPinned: async () => (reads++, [pin]),
+      logAnomaly: () => {},
+      timeZone: "Europe/Warsaw",
+      windowMin: 90,
+      now: () => wall,
+      setTimer: (cb) => (timers.push(cb), timers.length),
+      clearTimer: () => {},
+      sweepPending: (date) => inbox.eodPending(date),
+      log: (m) => void said.push(m),
+    });
+    const later = (ms: number): void => {
+      wall = new Date(wall.getTime() + ms);
+      for (const cb of timers.splice(0)) cb();
+    };
+    await watch.wrapInject(inbox.eodWriter())("sweep", "2026-08-20");
+    expect(inbox.eodPending("2026-08-20")).toBe(true);
+    later(3 * 60 * 60_000);
+    await watch.settled();
+    expect(watch.isOpen()).toBe(true);
+    expect(reads).toBe(1);
+    // The TUI's pull acks it: the curator has it from here.
+    expect(inbox.ack("eod-2026-08-20")).toBe(true);
+    expect(inbox.eodPending("2026-08-20")).toBe(false);
+    later(60_000);
+    later(91 * 60_000);
+    await watch.settled();
+    expect(watch.isOpen()).toBe(false);
+    expect(reads).toBe(2);
+    expect(said.some((l) => l.includes("unchanged across the 2026-08-20 sweep"))).toBe(true);
+    watch.stop();
   });
 
   it("writes only inbox files: no other directory under inject/ appears", async () => {

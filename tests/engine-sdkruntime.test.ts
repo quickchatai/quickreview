@@ -15,7 +15,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { stagesFromEvents, usageFromEvents } from "../src/bench/aacr.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import {
@@ -40,6 +45,8 @@ import {
   type PortHarness,
 } from "./helpers/port-contract.js";
 import { pricedFaux } from "./helpers/priced-faux.js";
+import { EventCostMeter } from "@quickchatai/pi-quickreview/src/pricing.js";
+import { ledgerLineOf } from "@quickchatai/pi-quickreview/src/lensresult.js";
 
 useOfflineGuard({ loopback: true });
 
@@ -176,6 +183,35 @@ describe("[sdkRuntime] what is its own", () => {
         expect(types, t).toContain(t);
       expect(types).not.toContain("message_update");
       expect(types).not.toContain("tool_execution_update");
+    });
+
+    // Spend charged before a turn is in flight (a warm-up that settled ahead of
+    // the first prompt) is the turn's, not lost.
+    // MUTATION: make `charge` a no-op when no budget exists - the turn's
+    // spentUsd is 0 and this fails.
+    it("counts spend charged before the first prompt against that turn's budget", async () => {
+      const limits = { timeoutMs: 20_000, capUsd: 5 };
+      const plain = await open("echo", { limits });
+      const base = (await plain.prompt("go")).spentUsd ?? 0;
+      await plain.dispose();
+      const s = await open("echo", { limits });
+      s.charge!(
+        ledgerLineOf(
+          "warmup",
+          "w1",
+          {
+            agent: "warmup",
+            model: "m",
+            usage: { input: 1, output: 1, cacheRead: 0, cost: 0.4 },
+            messages: [],
+            exitCode: 0,
+          },
+          { endedAtMs: 0 },
+        ) as unknown as SessionEvent,
+      );
+      const r = await s.prompt("go");
+      await s.dispose();
+      expect((r.spentUsd ?? 0) - base).toBeCloseTo(0.4);
     });
 
     it("writes the header once for the session, not once per turn", async () => {
@@ -383,6 +419,177 @@ describe("[sdkRuntime] what is its own", () => {
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PI_BIN = join(ROOT, "node_modules", ".bin", "pi");
+
+describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
+  let dir: string;
+  let host: PiHost | undefined;
+  let summaries: number;
+  let pricedCalls: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "sdk-compact-"));
+    summaries = 0;
+    pricedCalls = 0;
+  });
+  afterEach(() => {
+    host?.dispose();
+    host = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A file-backed session two turns long on a model whose catalog prices
+   * output at `output` dollars a million, its summary request answered at
+   * once (`ok`) or never until aborted (`hang`). */
+  async function twoTurns(summary: "ok" | "hang", output = 0, each?: number, capUsd?: number) {
+    const opts = {
+      provider: "faux",
+      models: [
+        {
+          id: "m",
+          maxTokens: 16_384,
+          contextWindow: 200_000,
+          cost: { input: 0, output, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    };
+    // `each`: every answer, the summary's too, carries that price (the faux
+    // alone prices everything at 0).
+    const faux =
+      each === undefined
+        ? fauxProvider(opts)
+        : pricedFaux(() => {
+            pricedCalls++;
+            return each;
+          }, opts);
+    faux.setResponses(
+      Array.from(
+        { length: 10 },
+        () => async (context: TranscriptContext, options: { signal?: AbortSignal } | undefined) => {
+          if (!JSON.stringify(context.messages).includes("<conversation>"))
+            return fauxAssistantMessage("x".repeat(400));
+          summaries++;
+          if (summary === "hang")
+            await new Promise<void>((resolve) => {
+              const signal = options?.signal;
+              if (!signal || signal.aborted) return resolve();
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          return fauxAssistantMessage("the summary");
+        },
+      ),
+    );
+    host = await PiHost.create({
+      agentDir: join(dir, "agent"),
+      settings: { compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } },
+      configureModels: (r) => {
+        r.registerNativeProvider(faux.provider);
+      },
+    });
+    const s = await sdkRuntime(host).create({
+      cwd: dir,
+      env: { PATH: process.env["PATH"] },
+      model: "faux/m",
+      eventsFile: join(dir, "events.jsonl"),
+      stderrFile: join(dir, "stderr.log"),
+      sessionFile: join(dir, "session.jsonl"),
+      limits: { timeoutMs: 20_000 },
+    });
+    const limits = capUsd === undefined ? undefined : { timeoutMs: 20_000, capUsd };
+    await s.prompt(`one ${"y".repeat(400)}`, limits);
+    await s.followUp(`two ${"z".repeat(400)}`, limits);
+    return s;
+  }
+
+  it("with no limits it compacts as before", async () => {
+    const s = await twoTurns("ok");
+    expect(await s.compact!()).toMatchObject({ status: "compacted" });
+    expect(summaries).toBe(1);
+    await s.dispose();
+  });
+
+  // A summary is a paid request like a turn: what it cost is in the session's
+  // spend (what a later cap is held against) and in the event stream the
+  // round's price is read from (`EventCostMeter`, the worker's total_usd).
+  // MUTATION: drop the summary's usage from SdkSession.compact's spend — the
+  // spend stays at the two turns', and this fails.
+  // MUTATION: drop the compaction_end case from EventCostMeter.add — the
+  // stream's price stays at the two turns', and this fails.
+  it("what the summary cost is in the session's spend and the stream's price", async () => {
+    // Metered as a turn is: under a dollar cap.
+    const s = await twoTurns("ok", 0, 0.5, 100);
+    expect(pricedCalls).toBe(2);
+    expect(s.stats().spentUsd).toBeCloseTo(1, 9);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 99 })).toMatchObject({
+      status: "compacted",
+    });
+    // pi's summary may take more than one request (the history, the split
+    // turn's prefix): every one of them is paid for.
+    expect(pricedCalls).toBeGreaterThan(2);
+    expect(s.stats().spentUsd).toBeCloseTo(0.5 * pricedCalls, 9);
+    await s.dispose();
+    const meter = new EventCostMeter();
+    for (const line of readFileSync(join(dir, "events.jsonl"), "utf8").split("\n")) meter.add(line);
+    expect(meter.costUsd).toBeCloseTo(0.5 * pricedCalls, 9);
+  });
+
+  // MUTATION: ignore `limits` in SdkSession.compact — a summary with no time
+  // or dollars left is asked of the model, and this fails.
+  it("no time or no dollars left: skipped, and the model is never asked", async () => {
+    const s = await twoTurns("ok");
+    expect(await s.compact!({ timeoutMs: 0 })).toMatchObject({ status: "skipped" });
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 0 })).toMatchObject({
+      status: "skipped",
+    });
+    expect(summaries).toBe(0);
+    await s.dispose();
+  });
+
+  // MUTATION: drop the abortCompaction timer from SdkSession.compact — the
+  // summary that never answers holds the caller past its wall clock, and this
+  // fails on the test's own timeout.
+  it("a summary still running when the wall clock runs out is cut off", async () => {
+    const s = await twoTurns("hang");
+    const started = Date.now();
+    const outcome = await s.compact!({ timeoutMs: 300 });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: expect.stringMatching(/wall clock/),
+    });
+    expect(summaries).toBe(1);
+    expect(Date.now() - started).toBeLessThan(4_000);
+    await s.dispose();
+  });
+
+  // MUTATION: run SdkSession.compact outside the turn chain again (await the
+  // tail, then work, without taking a place in it) — a follow-up sent while the
+  // summary runs starts at once, over the compaction, and is "handled" not "queued".
+  it("a follow-up sent while a summary runs waits behind it", async () => {
+    const s = await twoTurns("hang");
+    const compacting = s.compact!({ timeoutMs: 300 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.stats().busy).toBe(true);
+    const delivery = await s.followUp("three");
+    expect(delivery.status).toBe("queued");
+    await compacting;
+    if (delivery.status === "queued") await delivery.result;
+    await s.dispose();
+  });
+
+  // MUTATION: drop the ceiling check (summaryCeilingUsd) — a summary whose
+  // output alone may cost $1.64 is asked under a $1 cap, and this fails.
+  it("a cap below the summary's most — the model's whole output at its price — skips it; a cap above lets it run", async () => {
+    const s = await twoTurns("ok", 100);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 1 })).toMatchObject({
+      status: "skipped",
+      reason: expect.stringMatching(/up to \$1\.64/),
+    });
+    expect(summaries).toBe(0);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 5 })).toMatchObject({
+      status: "compacted",
+    });
+    expect(summaries).toBe(1);
+    await s.dispose();
+  });
+});
 
 describe("[sdkRuntime] against a real pi CLI on a local endpoint", () => {
   let server: FakeOpenAI;

@@ -188,6 +188,108 @@ describe("enforceLedgerFreshness", () => {
     ]);
   });
 
+  // A push at idle after round 1 approved head A is a recheck at head B, not a
+  // round: no later round row exists. When that recheck rewrites the ledger
+  // at B before round 1's delayed check fires, the check must not demand A's
+  // header back over it.
+  // MUTATION: drop the newer-ledger branch of the numbered supersession — the
+  // check nudges a rewrite to the older head.
+  it("a delayed check for round N never rewrites a ledger a recheck since has moved to a newer head", async () => {
+    const B = "b".repeat(40);
+    const C = "c".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: B,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: HEAD });
+    store.finishRound(id, "APPROVE", null);
+    const injects: string[] = [];
+    const d = deps(injects);
+
+    // The recheck at B (the PR's head now) rewrote the ledger.
+    writeLedger(7, `LEDGER PR #7 @ ${B.slice(0, 12)}\n- upheld`);
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    // A head a recheck upheld since the round, after the PR moved on again.
+    store.logEvent("recheck_upheld", 7, { file: "f", head_sha: B, reason: null });
+    store.upsertPr({ ...store.getPr(7)!, head_sha: C });
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    expect(injects).toEqual([]);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+
+    // A ledger naming no newer work is still the round's to fix.
+    writeLedger(7, `LEDGER PR #7 @ ${"0".repeat(40)}`);
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe("nudged");
+    expect(injects).toEqual([`7:${ledgerRewriteWake(7, HEAD)}`]);
+  });
+
+  // A recheck that decides request_changes re-opened a finding, so it rewrote
+  // the ledger at its head (prompts/round-recheck.md) — and it opens no round
+  // either. A push to C before round 1's delayed check leaves that head
+  // neither the PR's head nor an upheld one, yet it is newer work all the same.
+  // MUTATION: read only `recheck_upheld` events in StateStore.recheckHeads —
+  // both of these fail.
+  it("a delayed check for round N never rewrites a ledger a request-changes recheck since moved", async () => {
+    const B = "b".repeat(40);
+    const C = "c".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: C,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: HEAD });
+    store.finishRound(id, "APPROVE", null);
+    store.logEvent("recheck_request_changes", 7, { file: "f", head_sha: B, reason: "regressed" });
+    writeLedger(7, `LEDGER PR #7 @ ${B.slice(0, 12)}\n- re-opened`);
+    const injects: string[] = [];
+    expect(await enforceLedgerFreshness(deps(injects), { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    expect(injects).toEqual([]);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+  });
+
+  it("a recheck uphold accepts the ledger a request-changes recheck since wrote", async () => {
+    const B = "b".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: HEAD,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: "0".repeat(40) });
+    store.finishRound(id, "APPROVE", null);
+    store.logEvent("recheck_request_changes", 7, { file: "f", head_sha: B, reason: "regressed" });
+    // The uphold at HEAD changed nothing, so the ledger still names B.
+    writeLedger(7, `LEDGER PR #7 @ ${B}`);
+    const injects: string[] = [];
+    expect(
+      await enforceLedgerFreshness(deps(injects), { pr: 7, roundNo: null, headSha: HEAD }),
+    ).toBe("fresh");
+    expect(injects).toEqual([]);
+    expect(anomalyKinds()).toEqual([]);
+  });
+
   it("a round-less (recheck) check for a head the PR has moved past never queues a rewrite", async () => {
     store.upsertPr({
       number: 7,
@@ -279,6 +381,59 @@ describe("enforceLedgerFreshness", () => {
     await enforceLedgerFreshness(d, { pr: 7, roundNo: 2, headSha: HEAD });
     await enforceLedgerFreshness(d, { pr: 7, roundNo: 2, headSha: HEAD });
     expect(anomalyKinds().filter((k) => k === "ledger_stale_unresolved")).toHaveLength(2);
+  });
+
+  // A closed PR's worker refuses every wake (worker-session-host.ts inject).
+  // The round tail is owed work, retried until it returns: a refused nudge
+  // must never read, on that retry, as a nudge the session ignored.
+  // MUTATION: drop the closed-PR branch in enforceLedgerFreshness — this fails.
+  it("a closed PR is nudged nothing, and a retry after a refused nudge raises no ignored-nudge anomaly", async () => {
+    const pr = (state: "reviewing" | "closed") =>
+      store.upsertPr({
+        number: 7,
+        state,
+        head_sha: HEAD,
+        title: "t",
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const refusing: LedgerCheckDeps = {
+      ...deps([]),
+      inject: async (n) => {
+        if (store.getPr(n)?.state === "closed") throw new Error(`PR #${n} is closed — refusing`);
+      },
+    };
+    pr("closed");
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+    expect(store.heldWakes(7)).toEqual([]);
+    // The miss stays on the quiet record; nothing claims the session ignored a nudge.
+    expect(anomalyKinds()).toEqual(["ledger_stale", "ledger_stale"]);
+
+    // The close lands between the once-mark and the inject: the worker refuses
+    // that one nudge, and the tail's retry finds the PR closed.
+    pr("reviewing");
+    const closing: LedgerCheckDeps = {
+      ...refusing,
+      inject: async (n) => {
+        pr("closed");
+        return refusing.inject(n, "");
+      },
+    };
+    await expect(
+      enforceLedgerFreshness(closing, { pr: 7, roundNo: 2, headSha: HEAD }),
+    ).rejects.toThrow("is closed");
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 2, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(anomalyKinds()).not.toContain("ledger_stale_unresolved");
   });
 
   it("the wake text is bookkeeping-only: rewrite the ledger, nothing else", () => {

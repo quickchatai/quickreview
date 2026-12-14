@@ -25,8 +25,10 @@
 // borrowed like any other (packages/pi-plugin/src/engine/auth.ts
 // `borrowedCredentials`), with nothing to renew it: no login file is an empty
 // store, a login shorter than a round is left out, and the refusal a person
-// sees is the route's (`login-too-short`, or `no-credential`). This is the one
-// extension that may reach packages/pi-plugin/src/engine/pisdk.ts (tests/helpers/engine-fences.ts).
+// sees is the route's (`login-too-short`, or `no-credential`). A host refused
+// as `login-too-short` is not kept: the next lens borrows the login again.
+// This is the one extension that may reach
+// packages/pi-plugin/src/engine/pisdk.ts (tests/helpers/engine-fences.ts).
 //
 // A lens whose agent file pins no model runs on the model the session is on
 // when that first lens is asked for: the host is handed the session's model as
@@ -37,6 +39,11 @@
 // hands its model over as a stated choice instead: it runs on a key the
 // environment holds for that provider, or the lens is refused, and never
 // moves to another provider on its own.
+//
+// A pass's bash gets the git config-scope pins of the env its pi runs under
+// (`GIT_*`), and a pi whose env names a production tree (a reopened round)
+// gives its passes that tree's reviewer stub as their context file, as a
+// round's own passes have both.
 //
 // VERIFY-ON-PIN: defineTool's and registerTool's definition shape, as in
 // finding-clusters.ts.
@@ -49,7 +56,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { agentDirSettings } from "../src/engine/agentdir.js";
-import { borrowedCredentials } from "../src/engine/auth.js";
+import { LENS_LOGIN_WINDOW_MS, borrowedCredentials } from "../src/engine/auth.js";
 import { LENS_LEDGER_FILE, LENS_SESSIONS_DIR } from "../src/engine/openable.js";
 import { resolvePassDeadlineMs } from "../src/engine/lens/deadline.js";
 import {
@@ -57,8 +64,10 @@ import {
   type AgentRegistry,
   type LensAgent,
 } from "../src/engine/lens/registry.js";
+import { localPermits, type Permits } from "../src/engine/lens/permits.js";
 import {
   createLensRunner,
+  lensSemaphoreFor,
   type LensRunConfig,
   type LensRunner,
 } from "../src/engine/lens/runlens.js";
@@ -72,6 +81,7 @@ import { LensWave } from "../src/engine/lens/wave.js";
 import { PiHost, type PiHostOptions } from "../src/engine/pisdk.js";
 import { listPrice } from "../src/modelpick.js";
 import type { ModelRoute, SkippedLogin } from "../src/modelroute.js";
+import { reviewerStubFile } from "../src/reviewerstub.js";
 import { bashGuardConfigFromEnv, createBashGuard } from "./bash-guard.js";
 import { STATE_FAMILY } from "../src/passes.js";
 import { STATE_EXPLORE_TOOL, createStateExplore } from "./state-explore.js";
@@ -124,9 +134,9 @@ export function stateLeafTools(
       : [];
 }
 
-/** How long a lens session has before its login must not expire: the
- * longest a round runs. */
-const LOGIN_WINDOW_MS = 90 * 60_000;
+/** The names a pass's bash takes from the pi's env beside the host defaults:
+ * the git config-scope pins the pi itself runs under. */
+export const LENS_BASH_ENV_ALLOW = ["GIT_*"] as const;
 
 /** The agent dir an interactive pi runs over; anything but an absolute path is refused. */
 function requireAgentDir(env: Readonly<Record<string, string | undefined>>): string {
@@ -136,10 +146,44 @@ function requireAgentDir(env: Readonly<Record<string, string | undefined>>): str
   return agentDir;
 }
 
+/** Where an interactive pi's lens agents are: `QCR_LENS_AGENTS_DIR` when it
+ * names one (the native companion, whose agent dir is the user's own and
+ * holds no link to the shipped set), else the agent dir's own `agents`
+ * (where the container's entrypoint links it). Anything but an absolute path
+ * is refused, as the agent dir is. */
+function lensAgentsDir(
+  env: Readonly<Record<string, string | undefined>>,
+  agentDir: string,
+): string {
+  const named = env["QCR_LENS_AGENTS_DIR"];
+  if (named === undefined || named === "") return join(agentDir, "agents");
+  if (!isAbsolute(named))
+    throw new Error(`lens: QCR_LENS_AGENTS_DIR is not an absolute path (${named})`);
+  return named;
+}
+
+/** Where an interactive pi's lens ledger goes: beside a round's ledger
+ * (`QCR_LEDGER_FILE`), else the file `QCR_LENS_LEDGER_FILE` names (the native
+ * companion's per-install dir: its agent dir is the user's own, which every
+ * install on the machine shares), else the agent dir (a container's own).
+ * Anything but an absolute path is refused, as the agent dir is. */
+function lensLedgerPath(
+  env: Readonly<Record<string, string | undefined>>,
+  agentDir: string,
+): string {
+  const round = env["QCR_LEDGER_FILE"];
+  if (round) return join(dirname(round), LENS_LEDGER_FILE);
+  const named = env["QCR_LENS_LEDGER_FILE"];
+  if (named === undefined || named === "") return join(agentDir, LENS_LEDGER_FILE);
+  if (!isAbsolute(named))
+    throw new Error(`lens: QCR_LENS_LEDGER_FILE is not an absolute path (${named})`);
+  return named;
+}
+
 /** The runner of an interactive pi, from its environment. Exported so the shim's
  * wiring can be tested with a host of its own, and so an engine route (the bench)
  * can build its round's runner the same way over agents it keeps elsewhere
- * (`registry`; omitted: the agent dir's own `agents`). */
+ * (`registry`; omitted: `lensAgentsDir`). */
 export function lensRunConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
   host: PiHost,
@@ -153,14 +197,15 @@ export function lensRunConfigFromEnv(
   return {
     host,
     permits: resolveMaxConcurrency({ ...env }),
-    registry: registry ?? loadBuiltAgents(join(agentDir, "agents")),
+    registry: registry ?? loadBuiltAgents(lensAgentsDir(env, agentDir)),
     cwd,
     env,
+    bashEnv: { allow: LENS_BASH_ENV_ALLOW },
     bashGuard: createBashGuard(bashGuardConfigFromEnv(env, cwd)),
     leafTools: stateLeafTools(cwd, env["PATH"] ?? "", env["QCR_WORKTREE"]),
-    ledgerPath: join(ledger ? dirname(ledger) : agentDir, LENS_LEDGER_FILE),
+    ledgerPath: lensLedgerPath(env, agentDir),
     // A round's lens sessions are kept beside its ledger; an interactive pi
-    // with no round keeps none, and never writes into its own agent dir.
+    // with no round keeps none, and never writes them into its agent dir.
     ...(ledger ? { sessionsDir: join(dirname(ledger), LENS_SESSIONS_DIR) } : {}),
     ...(deadlineMs !== undefined ? { deadlineMs } : {}),
     // The round's context pack belongs to a wave the engine launches; an
@@ -226,7 +271,22 @@ export function sessionRoute(session: LensSession): LensHostRoute | undefined {
   };
 }
 
-/** The shim's runner: the host and the runner are built by the first pass. */
+/** Whether `host`'s route is refused for a login too short for a round. */
+async function loginTooShort(host: PiHost): Promise<boolean> {
+  try {
+    const r = await host.route();
+    return !r.ok && r.refusal.code === "login-too-short";
+  } catch {
+    return false;
+  }
+}
+
+/** The shim's runner: the host and the runner are built by the first pass.
+ * A host that failed to build is not kept, and neither is one whose route
+ * was refused for a login too short for a round: the asks already waiting
+ * on it get its refusal, and the next ask borrows the login again, so a login
+ * renewed since is used. Every host it builds counts its passes against the
+ * first one's cap. */
 function lazyRunner(
   env: Readonly<Record<string, string | undefined>>,
   cwd: () => string,
@@ -234,18 +294,33 @@ function lazyRunner(
   adjust: (config: LensRunConfig) => LensRunConfig,
   session: () => LensSession,
 ): LensToolDeps["runner"] {
-  let built: Promise<LensRunner> | undefined;
-  const ensure = (): Promise<LensRunner> => {
-    built ??= (async () => {
-      const agentDir = requireAgentDir(env);
-      const host = await makeHost(agentDir, sessionRoute(session()));
-      return createLensRunner(adjust(lensRunConfigFromEnv(env, host, cwd())));
-    })();
-    // A host that failed to build is not kept: the next ask tries again.
-    built.catch(() => {
-      built = undefined;
-    });
-    return built;
+  type Built = { runner: LensRunner; short: boolean };
+  let built: Promise<Built> | undefined;
+  let permits: Permits | undefined;
+  const forget = (p: Promise<Built>): void => {
+    if (built === p) built = undefined;
+  };
+  const ensure = async (): Promise<LensRunner> => {
+    let building = built;
+    if (building === undefined) {
+      const made = (async (): Promise<Built> => {
+        const agentDir = requireAgentDir(env);
+        const host = await makeHost(agentDir, sessionRoute(session()));
+        const config = adjust(lensRunConfigFromEnv(env, host, cwd()));
+        permits ??= config.permitPort ?? localPermits(lensSemaphoreFor(host, config.permits));
+        const runner = createLensRunner({ ...config, permitPort: permits });
+        return { runner, short: await loginTooShort(host) };
+      })();
+      built = made;
+      made.then(
+        (b) => {
+          if (b.short) forget(made);
+        },
+        () => forget(made),
+      );
+      building = made;
+    }
+    return (await building).runner;
   };
   return { run: async (request) => (await ensure()).run(request) };
 }
@@ -288,7 +363,7 @@ async function interactiveHost(
 ): Promise<PiHost> {
   const borrowed = borrowedCredentials({
     srcDir: agentDir,
-    needMs: LOGIN_WINDOW_MS,
+    needMs: LENS_LOGIN_WINDOW_MS,
     owner: false,
   });
   const hostRoute = lensHostRoute(route, borrowed.skipped);
@@ -357,7 +432,23 @@ export function interactiveLens(
    * Omitted: nowhere. */
   warn?: (line: string) => void,
 ): ExtensionFactory {
-  return interactiveLensBoard(env, cwd, makeHost, lensWarnTo(warn)).factory;
+  const stub = lensReviewerStub(env);
+  const warnTo = lensWarnTo(warn);
+  return interactiveLensBoard(env, cwd, makeHost, (c) => warnTo(stub(c))).factory;
+}
+
+/** A runner config adjustment that gives the passes the reviewer stub of the
+ * production tree `env` names (`QCR_SANDBOX_ROOT`) as their context file in
+ * their cwd, read from that tree. An env that names no absolute tree, or a
+ * tree that holds no stub, leaves the config as it is. */
+export function lensReviewerStub(
+  env: Readonly<Record<string, string | undefined>>,
+): (config: LensRunConfig) => LensRunConfig {
+  return (config) => {
+    const root = env["QCR_SANDBOX_ROOT"]?.trim();
+    const stub = root && isAbsolute(root) ? reviewerStubFile(root, config.cwd) : null;
+    return stub === null ? config : { ...config, agentsFiles: [stub] };
+  };
 }
 
 /** A runner config adjustment that sends its warnings to `warn`, prefixed. */

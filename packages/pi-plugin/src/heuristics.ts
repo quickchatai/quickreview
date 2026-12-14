@@ -59,7 +59,7 @@ export function isMigrationPath(path: string): boolean {
   return MIGRATION_DIR_RE.test(path);
 }
 
-export function migrationGate(files: PrFile[]): boolean {
+export function migrationGate<F extends { filename: string }>(files: readonly F[]): boolean {
   return files.some((f) => isMigrationPath(f.filename));
 }
 

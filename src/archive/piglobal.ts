@@ -1,5 +1,6 @@
-// The PI-GLOBAL store (docs/archiving.md §5): pi's default global session
-// store (`~/.pi/agent/sessions/`, the pihome volume) — older lens transcripts
+// The PI-GLOBAL store: pi's default global session
+// store (`<agent dir>/sessions/`: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`,
+// the pihome volume) — older lens transcripts
 // from pass children that ran without `--session-dir`, and any interactive pi
 // run in the container. Pass children now keep no session file, so what is
 // there is history. `measureUsage` stats this tree at every round end and
@@ -20,10 +21,9 @@
 //
 // Nothing is restored from here (nothing reads it live). Daemon bookkeeping
 // only (rule 9).
-import { rmdir } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import type { FileIdentity } from "./fsutil.js";
+import { piAgentDir } from "../piagentdir.js";
+import { removeEmptyDir, type FileIdentity } from "./fsutil.js";
 import { identityOrNull } from "./gzfile.js";
 import { type SpanMeter, walkFiles } from "./prfiles.js";
 import {
@@ -44,10 +44,13 @@ export const PI_GLOBAL_STORE = "pi-global";
 /** A file must be at least this old to leave the global store. */
 export const PI_GLOBAL_MIN_AGE_MS = 86_400_000;
 
-/** pi's default global session store under this process's home (in the
- * container, the pihome volume) — the one the auth watch also reads. */
-export function piGlobalSessionsDir(): string {
-  return join(homedir(), ".pi", "agent", "sessions");
+/** pi's default global session store: `sessions/` in the agent dir pi
+ * itself reads (`$PI_CODING_AGENT_DIR`, else `~/.pi/agent`; in the container,
+ * the pihome volume) — the one the auth watch also reads. */
+export function piGlobalSessionsDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return join(piAgentDir(env), "sessions");
 }
 
 /** The store's `*.jsonl` files, split by the age rule. */
@@ -111,18 +114,14 @@ export async function measurePiGlobal(deps: {
 
 export interface PiGlobalPassDeps extends Omit<StorePassDeps, "dir" | "subject" | "liveOf"> {
   root: string;
-  /** pi's global session store (`~/.pi/agent/sessions`). */
+  /** pi's global session store (`piGlobalSessionsDir`). */
   storeDir: string;
 }
 
 /** Cleanup converges independently of whether this pass found old files. */
 async function removeEmptyDirs(dirs: string[]): Promise<void> {
   for (const dir of [...dirs].reverse()) {
-    try {
-      await rmdir(dir);
-    } catch {
-      /* nonempty, changed or gone: keep it */
-    }
+    await removeEmptyDir(dir);
   }
 }
 
@@ -165,7 +164,7 @@ export async function archivePiGlobal(deps: PiGlobalPassDeps): Promise<StorePass
   const { removed, stop: unlinkStop } = await writer.unlinkAll(pass.unlinks, () =>
     deps.signal.aborted ? "stopping" : unlinkStopOf(deps.stopReason()),
   );
-  await writer.finish(removed, []);
+  res.unsettled = !(await writer.finish(removed));
   // Emptied directories, deepest first, never recursively, never the store.
   await removeEmptyDirs(dirs);
   const stop = pass.stop ?? unlinkStop;

@@ -13,7 +13,14 @@ import { randomUUID } from "node:crypto";
 import { validateCommand, type Command } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { SshRunner } from "./remote.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  pollCommandReceipt,
+  stampedCommandFileName,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** The kill switch's four payloads, read from the daemon's own `Command`. */
@@ -25,9 +32,16 @@ export type LessonSwitchCommand = Extract<
 export interface LessonSwitchOutcome {
   ok: boolean;
   reason?: string;
+  /** No receipt was read, so whether the daemon ran the command is not
+   * known — never a refusal. */
+  unknown?: true;
   changed?: boolean;
   lessons_off?: boolean;
   suppressed?: number;
+  /** Set when the daemon flipped the switch but rebuilding the validator's
+   * agents threw: the flip is recorded, and the validator keeps composing the
+   * lesson addendum as it was until the agents tick rebuilds it. */
+  agents_rebuild?: string;
   /** Who the daemon decided the writer was. `session` means the operator
    * directory was not sealed and the command was refused. */
   issuer?: "operator" | "session";
@@ -42,8 +56,7 @@ export function lessonSwitchPayload(cmd: LessonSwitchCommand): string {
 }
 
 export function lessonSwitchFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-lessons-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-lessons", clientId, seq);
 }
 
 /** `experiences/x.md` → the reviewer's full URI; a full URI as given. */
@@ -51,6 +64,22 @@ export function lessonUriOf(idOrUri: string, user: string): string {
   const t = idOrUri.trim();
   if (t.startsWith("viking://")) return t;
   return `viking://user/${user}/memories/${t.replace(/^\/+/, "")}`;
+}
+
+/** What `qcr lessons off|on|suppress|unsuppress` prints for a receipt the
+ * daemon answered `ok`, and its exit code. A flip whose validator rebuild
+ * failed is not in force yet, so it is never the plain ✓. */
+export function lessonSwitchReport(res: LessonSwitchOutcome): { lines: string[]; code: number } {
+  const state = `lessons ${res.lessons_off ? "OFF (kill switch)" : "on"}; ${res.suppressed ?? "?"} suppressed`;
+  if (res.agents_rebuild !== undefined)
+    return {
+      code: 1,
+      lines: [
+        `⚠ recorded — ${state}`,
+        `  the validator's agents were NOT rebuilt (${res.agents_rebuild}): until they are, rounds compose the lesson addendum as it was`,
+      ],
+    };
+  return { code: 0, lines: [`✓ ${res.changed === false ? "already so" : "done"} — ${state}`] };
 }
 
 export class LessonSwitchSender {
@@ -77,26 +106,15 @@ export class LessonSwitchSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: payload,
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${write.stderr.trim() || `exit ${write.code}`})`,
-      };
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let v: Record<string, unknown>;
-      try {
-        v = JSON.parse(body) as Record<string, unknown>;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      if (typeof v !== "object" || v === null || Array.isArray(v)) continue;
+    // A dropped ssh may have published the file: the receipt decides.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    if (polled.receipt) {
+      const v = polled.receipt;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)
@@ -110,9 +128,14 @@ export class LessonSwitchSender {
         ...(typeof v["changed"] === "boolean" ? { changed: v["changed"] } : {}),
         ...(typeof v["lessons_off"] === "boolean" ? { lessons_off: v["lessons_off"] } : {}),
         ...(typeof v["suppressed"] === "number" ? { suppressed: v["suppressed"] } : {}),
+        // Untrusted like the reason: the result sits in a session-writable dir.
+        ...(v["agents_rebuild"] !== undefined
+          ? { agents_rebuild: resultReason(v["agents_rebuild"], "failed") }
+          : {}),
         ...(issuer ? { issuer } : {}),
       };
     }
-    return { ok: false, reason: "no result before timeout (daemon down?)" };
+    // No receipt: whether the daemon ran it is not known — never a refusal.
+    return { ok: false, unknown: true, reason: noReceiptReason(failed) };
   }
 }

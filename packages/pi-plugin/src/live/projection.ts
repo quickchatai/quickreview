@@ -1,21 +1,24 @@
 // The round-progress v2 projection of a LiveEvent log.
 //
-// extensions/round-progress.ts publishes `state/round-progress/pr-<n>.json`
-// (and the append-only transition log beside it) from inside the tmux pi, by
-// listening to pi's events. This module reproduces both from the LiveEvent log
-// alone, so the engine routes - which have no such extension - and a viewer
-// reading a finished or running round all get the same snapshot, with the
-// contract in packages/pi-plugin/src/round-progress.ts unchanged: board.ts, requiredpasses.ts and
-// the supervisor read it as they always have.
+// The retired tmux extension (extensions/round-progress.ts, no longer in the
+// tree) published `state/round-progress/pr-<n>.json` (and the append-only
+// transition log beside it) from inside the tmux pi, by listening to pi's
+// events. This module reproduces both from the LiveEvent log alone, so the
+// engine routes - which have no such extension - and a viewer reading a
+// finished or running round all get the same snapshot, with the contract in
+// packages/pi-plugin/src/round-progress.ts unchanged: board.ts,
+// requiredpasses.ts and the supervisor read it as they always have.
 //
-// The extension is the REFERENCE. Every rule here mirrors the handler it
-// stands for, line by line, because the golden test
-// (tests/live-projection-golden.test.ts) holds the two byte-equal on the same
-// events. The one place the log is coarser than pi's stream is time: a held
-// update is stamped at its window's flush (~250 ms), so a heartbeat or a
-// `started_at` taken from an update can differ from the extension's by that
-// much. Nothing the supervisor decides on (the milestones' order, statuses,
-// command identity) depends on it.
+// The extension's recorded output is the REFERENCE. Every rule here mirrors the
+// handler it stood for, because the golden test
+// (tests/live-projection-golden.test.ts) holds this projection byte-equal to
+// goldens recorded from that extension on the same events. The one place the
+// log is coarser than pi's stream is time: a coalesced text delta is stamped
+// when its ~250 ms window opened, and a held tool update at its latest update
+// in the window (not at the flush), so a heartbeat or a `started_at` taken
+// from an update can differ from the extension's by up to that window.
+// Nothing the supervisor decides on (the milestones' order, statuses, command
+// identity) depends on it.
 //
 // One field goes past the extension: `current_target`, the path a running
 // lens's current tool works on, which only our lens tools report (their
@@ -128,6 +131,10 @@ export class RoundProgressProjection {
   private readonly agents = new Map<string, LiveAgentProgress>();
   private readonly callAgents = new Map<string, string[]>();
   private readonly runKeys = new Map<string, string>();
+  /** Executions a call's start made that a run it reports already held: call
+   * key → the key the run lives under. They leave the snapshot as soon as
+   * that is known, and their `pass_end` is the call's end. */
+  private readonly shadowed = new Map<string, string>();
   private readonly endLogged = new Set<string>();
   /** The children of each open lens call, rebuilt from the changed slots. */
   private readonly calls = new Map<string, LiveResult[]>();
@@ -154,6 +161,15 @@ export class RoundProgressProjection {
   /** The bytes of `pr-<n>.jsonl` (before its size-cap rotation). */
   get transitionsJsonl(): string {
     return this.log.map((l) => `${JSON.stringify(l)}\n`).join("");
+  }
+
+  /** The lens run (a result's `id`) bound to an execution of the snapshot;
+   * undefined while no line has named that execution's run. The snapshot keeps
+   * the extension's shape, which has no run id, so a reader that must open an
+   * execution's own log (`lens-<id>.jsonl`) asks here. */
+  runOf(executionId: string): string | undefined {
+    for (const [run, key] of this.runKeys) if (key === executionId) return run;
+    return undefined;
   }
 
   apply(event: LiveEvent): void {
@@ -191,6 +207,27 @@ export class RoundProgressProjection {
     if (held !== undefined) return held;
     this.runKeys.set(run, key);
     return key;
+  }
+
+  /** The names a call's executions are keyed by: the name the call started
+   * them under (a tier alias, a spelling the result no longer carries), else
+   * the result's own. */
+  private keyNames(
+    fallbacks: readonly string[],
+    reported: readonly { agent: LiveAgentProgress; slot: number }[],
+  ): string[] {
+    return reported.map(({ agent, slot }) => {
+      const started = fallbacks[slot] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined);
+      return started ?? agent.agent;
+    });
+  }
+
+  /** A run that is already bound to another execution is that execution: the
+   * one this call's start made for it is not a second pass. */
+  private shadow(callKey: string, key: string): void {
+    if (callKey === key) return;
+    this.agents.delete(callKey);
+    this.shadowed.set(callKey, key);
   }
 
   private executionKeys(callId: string, names: readonly string[]): string[] {
@@ -263,6 +300,7 @@ export class RoundProgressProjection {
     this.agents.clear();
     this.callAgents.clear();
     this.runKeys.clear();
+    this.shadowed.clear();
     this.endLogged.clear();
     return {
       version: 2,
@@ -357,8 +395,7 @@ export class RoundProgressProjection {
         });
         this.transition({ event: "pass_start", execution_id: key, agent });
       }
-      snapshot.first_lens_started_at ??= at;
-      snapshot.fanout_started_at ??= snapshot.first_lens_started_at;
+      this.fanoutSeen();
       snapshot.active_tool = `subagent: ${names.join(", ")}`;
       this.activity(`${names.join(", ")} started`);
       return;
@@ -381,14 +418,12 @@ export class RoundProgressProjection {
         fallbacks[index] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined),
         ev.mode === "parallel" ? result.exit_code === -1 : true,
       );
-      return agent ? [{ agent, run: result.id ?? null }] : [];
+      return agent ? [{ agent, run: result.id ?? null, slot: index }] : [];
     });
-    const updateKeys = this.executionKeys(
-      ev.id,
-      updated.map(({ agent }) => agent.agent),
-    );
+    const updateKeys = this.executionKeys(ev.id, this.keyNames(fallbacks, updated));
     for (const [index, { agent, run }] of updated.entries()) {
       const key = this.bindRun(run, updateKeys[index]!);
+      this.shadow(updateKeys[index]!, key);
       const previous = this.agents.get(key);
       // A parallel slot can finish while its siblings still run: a terminal
       // record carries its completion milestone from the first update that
@@ -425,14 +460,12 @@ export class RoundProgressProjection {
         result,
         fallbacks[index] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined),
       );
-      return agent ? [{ agent, run: result.id ?? null }] : [];
+      return agent ? [{ agent, run: result.id ?? null, slot: index }] : [];
     });
-    const endKeys = this.executionKeys(
-      id,
-      ended.map(({ agent }) => agent.agent),
-    );
+    const endKeys = this.executionKeys(id, this.keyNames(fallbacks, ended));
     for (const [index, { agent, run }] of ended.entries()) {
       const key = this.bindRun(run, endKeys[index]!);
+      this.shadow(endKeys[index]!, key);
       const previous = this.agents.get(key);
       // A child the call returns still running (a placeholder) carries no
       // finish time, as in toolUpdate: the parser refuses the pair.
@@ -447,6 +480,14 @@ export class RoundProgressProjection {
       this.agents.set(key, finalAgent);
       finalAgents.push(finalAgent);
       this.passEnded(finalAgent);
+    }
+    // The call is over: its start's executions that were another's run end
+    // with it, so the log's starts and ends pair.
+    for (const [callKey, key] of [...this.shadowed]) {
+      if (!callKey.startsWith(`${id}:`)) continue;
+      this.shadowed.delete(callKey);
+      const bound = this.agents.get(key);
+      if (bound && bound.status !== "running") this.passEnded({ ...bound, execution_id: callKey });
     }
     if (finalAgents.length === 0 && fallbacks.length > 0) {
       const failed = ev.is_error;

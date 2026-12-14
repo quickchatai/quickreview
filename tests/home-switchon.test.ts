@@ -38,10 +38,11 @@ import {
 import type { OnboardAdapters, ProcessResult } from "../src/onboard/engine.js";
 import { BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../src/onboard/steps/golive.js";
-import { memoryOnStack } from "../src/home/memory.js";
-import { MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
+import { MEMORY_ON, memoryOnStack } from "../src/home/memory.js";
+import { MEMORY_CHOICE_KEY, MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID } from "../src/onboard/steps/memorykeys.js";
 import { PROOF_CHOICE_KEY, PROOF_STEP_ID, proofRoundStep } from "../src/onboard/steps/proof.js";
+import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
 import type { StepReport } from "../src/onboard/engine.js";
 
 const CLOCK = (): Date => new Date("2026-10-26T12:00:00Z");
@@ -249,6 +250,70 @@ describe("running switch-on", () => {
     });
   });
 
+  // The bring-up starts the whole stack, memory with it; a step after it
+  // that fails must not leave running the memory the person said no to.
+  // MUTATION: return the failed walk before stopMemory in runSwitchOn — this fails.
+  it("a walk that fails after the bring-up still keeps memory off when the person said no", async () => {
+    const ran: Ran[] = [];
+    const stops: string[] = [];
+    const out = await runSwitchOn({
+      checklist: checklistOver(fakeSteps(ran, { fail: "verify_stack" })),
+      answers: { memory: false, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: async () => {
+        stops.push("memory");
+        return { ok: true, detail: "memory stopped" };
+      },
+    });
+    expect(ran.map((r) => r.id)).toContain("bringup");
+    expect(out.ok).toBe(false);
+    expect(stops).toEqual(["memory"]);
+    expect(out.steps).toContain("memory: kept off");
+  });
+
+  // MUTATION: answer `started: false` for every failed walk in runSwitchOn
+  // (or set it before the bring-up) — this fails.
+  it("says whether the daemon came up: a step after the bring-up failing is not a start that failed", async () => {
+    const run = (o: { fail?: string; dry?: boolean | null }) =>
+      runSwitchOn({
+        checklist: checklistOver(fakeSteps([], o.fail ? { fail: o.fail } : {})),
+        answers: { memory: null, confirmed: true },
+        repo: null,
+        dryRun: () => (o.dry === undefined ? true : o.dry),
+        stopMemory: stopped,
+      });
+    const after = await run({ fail: "verify_stack" });
+    expect(after).toMatchObject({ ok: false, started: true });
+    expect(after.detail).toBe(
+      "Auto-review started, but a step after it did not finish: step verify_stack: verify_stack: it broke",
+    );
+    for (const fail of ["daemon_start", "bringup", "login_share"])
+      expect(await run({ fail }), fail).toMatchObject({ ok: false, started: false });
+    const unread = await run({ dry: null });
+    expect(unread).toMatchObject({ ok: false, started: true, live: null });
+    expect(unread.detail).toMatch(/^Auto-review started, but whether it posts live is unknown/);
+    expect(await run({})).toMatchObject({ ok: true, started: true });
+  });
+
+  it("memory's phase B failing after the bring-up is after the start too", async () => {
+    const out = await runSwitchOn({
+      checklist: checklistOver(
+        fakeSteps([], {
+          memory: (n) =>
+            n === 1
+              ? PHASE_A
+              : { ok: false, checks: [{ name: "user-keys", ok: false, detail: "refused" }] },
+        }),
+      ),
+      answers: { memory: true, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out).toMatchObject({ ok: false, started: true });
+  });
+
   it("an already-live config skips the go-live: nothing to move", async () => {
     const ran: Ran[] = [];
     const out = await runSwitchOn({
@@ -297,6 +362,90 @@ describe("running switch-on", () => {
     await runSwitchOn({ ...base, answers: { memory: true, confirmed: true } });
     expect(ran.map((r) => r.id)).toEqual(["memory", DAEMON_START_STEP_ID]);
     expect(ran[0]!.input).toEqual({ choice: "configure" });
+  });
+
+  // The engine is stopped after the walk (stopMemory); a daemon still told
+  // memory is on would watch it as a failed service.
+  // MUTATION: run the memory step over a recorded answer only on a yes in
+  // runSteps — this fails.
+  it("a memory no runs the memory step again over an earlier yes, before the engine stops", async () => {
+    const ran: Ran[] = [];
+    const checklist = checklistOver(fakeSteps(ran));
+    const base = { checklist, repo: null, dryRun: () => false, stopMemory: stopped };
+    await runSwitchOn({ ...base, answers: { memory: true, confirmed: true } });
+    ran.length = 0;
+    const out = await runSwitchOn({ ...base, answers: { memory: false, confirmed: true } });
+    expect(ran.map((r) => r.id)).toEqual(["memory", DAEMON_START_STEP_ID]);
+    expect(ran[0]!.input).toEqual({ choice: "declined" });
+    expect(out.steps.at(-2)).toBe("memory: kept off");
+  });
+
+  // The home asks "This machine" and the steps are this machine's; on a
+  // checklist that records the server route every one of them is off its
+  // route, and a walk over them said auto-review was on having started
+  // nothing here.
+  // MUTATION: drop the recorded-server refusal at the top of runSteps — this fails.
+  it("a checklist that records another server is refused: never a successful walk over nothing", async () => {
+    const ran: Ran[] = [];
+    const thisMachine = [
+      LOGIN_SHARE_STEP_ID,
+      DAEMON_START_STEP_ID,
+      "bringup",
+      MEMORY_KEYS_STEP_ID,
+      "verify_stack",
+    ];
+    const checklist = checklistOver(fakeSteps(ran, { disabled: thisMachine }));
+    const choices = checklist.choices() as Record<string, unknown>;
+    choices[TOPOLOGY_CHOICE_KEY] = "vm";
+    choices[SSH_ALIAS_CHOICE_KEY] = "review-box";
+    const out = await runSwitchOn({
+      checklist,
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out.ok).toBe(false);
+    expect(out.detail).toMatch(/review-box/);
+    expect(out.detail).toMatch(/nothing was started here/);
+    expect(ran).toEqual([]);
+    expect(out.steps.join("\n")).not.toMatch(/not yet: auto-review is in dry-run/);
+  });
+
+  // "Not offered" is the person not asked: the memory step's own default
+  // with nothing on record is a yes, which sets memory up unasked.
+  // MUTATION: hand the memory steps {} when memory was not offered and no
+  // answer is on record — this fails.
+  it("memory not offered, with no answer on record, is left as it is: never the wizard's yes", async () => {
+    const ran: Ran[] = [];
+    const out = await runSwitchOn({
+      checklist: checklistOver(fakeSteps(ran)),
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out.ok).toBe(true);
+    const ids = ran.map((r) => r.id);
+    expect(ids).not.toContain("memory");
+    expect(ids).not.toContain(MEMORY_KEYS_STEP_ID);
+    expect(ids).toContain("bringup");
+    expect(out.steps).toContain("memory: not offered, and no answer on record: left as it is");
+  });
+
+  it("memory not offered keeps the answer on record", async () => {
+    const ran: Ran[] = [];
+    const checklist = checklistOver(fakeSteps(ran));
+    (checklist.choices() as Record<string, unknown>)[MEMORY_CHOICE_KEY] = "configure";
+    await runSwitchOn({
+      checklist,
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(ran.find((r) => r.id === "memory")?.input).toEqual({});
+    expect(ran.map((r) => r.id)).toContain(MEMORY_KEYS_STEP_ID);
   });
 
   it("skips a step the recorded route disables", async () => {
@@ -419,7 +568,7 @@ describe("memory's two phases on a fresh switch-on", () => {
       },
       sleep: async () => {},
     });
-    expect(r).toEqual({ ok: true, detail: "Memory is on." });
+    expect(r).toEqual({ ok: true, detail: MEMORY_ON });
     expect(log).toEqual(["up memory"]);
     expect(ran.map((x) => x.id)).toEqual(["memory", "memory", MEMORY_KEYS_STEP_ID]);
     expect(ran[0]!.input).toEqual({ choice: "configure" });
@@ -569,6 +718,57 @@ describe("the daemon start", () => {
     expect(r.ok).toBe(true);
     expect(calls).toEqual([]);
   });
+
+  /** A stack brought up before whose containers `docker compose down`
+   * removed: nothing is left to start, the volumes (its data) are kept. */
+  const downed = (calls: string[][], up: ProcessResult) => {
+    const c = new SetupChecklist(
+      new StepRegistry([daemonStartStep()]),
+      adaptersOver(
+        (args) =>
+          args.includes("ps")
+            ? ok("")
+            : args.includes("start")
+              ? { code: 1, stdout: "", stderr: 'service "daemon" has no container to start' }
+              : args.includes("up")
+                ? up
+                : ok(),
+        calls,
+      ),
+      { file: null },
+    );
+    (c.choices() as Record<string, unknown>)[BROUGHT_UP_CHOICE_KEY] = "2026-10-01T00:00:00Z";
+    return c;
+  };
+
+  // MUTATION: drop the `up -d` fallback from daemonStartStep — the start
+  // fails on the missing container, and this fails.
+  it("a stack whose containers were removed is created again over its volumes", async () => {
+    const calls: string[][] = [];
+    const r = await downed(calls, ok()).runStep(DAEMON_START_STEP_ID);
+    expect(r.ok, r.failures.join()).toBe(true);
+    const compose = calls.filter((c) => c.includes("compose") && !c.includes("ps"));
+    expect(compose.map((c) => c.slice(c.indexOf("--project-directory") + 2))).toEqual([
+      ["start", "daemon"],
+      ["up", "-d", "daemon"],
+    ]);
+    expect(r.checks[0]!.detail).toMatch(/created again .* its data as it was/);
+    expect(calls.some((c) => c.includes("down") || c.includes("rm") || c.includes("-v"))).toBe(
+      false,
+    );
+  });
+
+  it("a recreate that fails too says both what the start and the recreate said", async () => {
+    const calls: string[][] = [];
+    const r = await downed(calls, {
+      code: 1,
+      stdout: "",
+      stderr: "Error response from daemon: pull access denied",
+    }).runStep(DAEMON_START_STEP_ID);
+    expect(r.ok).toBe(false);
+    expect(r.failures.join()).toMatch(/has no container to start/);
+    expect(r.failures.join()).toMatch(/up -d daemon` exited 1: Error response from daemon/);
+  });
 });
 
 // ---- one login per box: the login step (src/onboard/steps/loginshare.ts) -----
@@ -583,13 +783,16 @@ describe("the login step: the stack reviews on the home's own login", () => {
     /** The running daemon's answer to the login probe (exit code). */
     probe?: number;
     compose?: string;
+    /** Every docker call's answer, in place of the probe's. */
+    answer?: (args: string[]) => ProcessResult;
   }) => {
     const calls: string[][] = [];
     const adapters = adaptersOver(
-      (args) =>
-        args.includes("exec") && o.probe !== undefined
-          ? { code: o.probe, stdout: "", stderr: "" }
-          : ok(),
+      o.answer ??
+        ((args) =>
+          args.includes("exec") && o.probe !== undefined
+            ? { code: o.probe, stdout: "", stderr: "" }
+            : ok()),
       calls,
     );
     writeFileSync(adapters.paths.configPath, o.config ?? EXAMPLE);
@@ -651,6 +854,38 @@ describe("the login step: the stack reviews on the home's own login", () => {
     expect(again.ok).toBe(true);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]).toEqual(expect.arrayContaining(["exec", ...DAEMON_LOGIN_PROBE]));
+  });
+
+  // MUTATION: recreate the daemon only when this run wrote something — this fails.
+  it("a retry after a failed recreate recreates the daemon again, though the files are written already", async () => {
+    let recreateCode = 1;
+    let onLogin = false;
+    const s = setUp({
+      broughtUp: true,
+      answer: (args) => {
+        if (args.includes("--force-recreate")) {
+          onLogin = recreateCode === 0;
+          return { code: recreateCode, stdout: "", stderr: "Error: no space left on device" };
+        }
+        // the old container is not handed the login until it is recreated
+        if (args.includes("exec")) return { code: onLogin ? 0 : 3, stdout: "", stderr: "" };
+        return ok();
+      },
+    });
+    const first = await s.checklist.runStep(LOGIN_SHARE_STEP_ID);
+    expect(first.ok).toBe(false);
+    expect(first.failures.join()).toMatch(/--force-recreate daemon` exited 1/);
+    expect(s.env()).toContain(`${PI_LOGIN_DIR_ENV}=${s.loginDir}\n`);
+
+    recreateCode = 0;
+    s.calls.length = 0;
+    const again = await s.checklist.runStep(LOGIN_SHARE_STEP_ID);
+    expect(again.ok, again.failures.join("; ")).toBe(true);
+    expect(s.calls).toContainEqual(
+      expect.arrayContaining(["up", "-d", "--no-deps", "--force-recreate", "daemon"]),
+    );
+    expect(s.calls.at(-1)).toEqual(expect.arrayContaining(["exec", ...DAEMON_LOGIN_PROBE]));
+    expect(s.calls.some((c) => c.includes("down") || c.includes("rm"))).toBe(false);
   });
 
   // MUTATION: push the "daemon" check as ok whatever the probe answers — this fails.

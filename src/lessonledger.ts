@@ -23,7 +23,8 @@
 //   matched on (`match`: `class` — the lesson's class matched the finding's
 //   too, what the validator's `lesson-shape` license needs; `lens` — lens and
 //   path alone), and why (src/lessonshadow.ts `matchShadow`). Re-recording a
-//   round's findings replaces its marks. A ledger without tiers (no `match`
+//   round's findings (or its selection) replaces its marks; a mark that was
+//   already there keeps the time it was first made. A ledger without tiers (no `match`
 //   column, `lesson_class` NOT NULL) is migrated ONCE (`migrateMarkTiers`):
 //   every existing row kept as `class` — the only tier that matcher had — and
 //   each recorded round's tiered marks added where it holds none for that
@@ -267,6 +268,11 @@ function markParams(
   ];
 }
 
+/** A mark's identity within its round: the (finding, lesson) pair. */
+function markIdentity(m: { finding_key: string; lesson_uri: string }): string {
+  return `${m.finding_key}\u0000${m.lesson_uri}`;
+}
+
 /** A selection role's order — discovery rows, the validator, the addable
  * lenses — over the column `col`. */
 function roleOrderSql(col: string): string {
@@ -424,7 +430,7 @@ export class LessonLedger {
       .prepare("SELECT lessons_off, changed_at FROM lesson_switch WHERE id = 1")
       .get() as { lessons_off: number; changed_at: string | null } | undefined;
     return {
-      lessons_off: (row?.lessons_off ?? 0) === 1,
+      lessons_off: row !== undefined && row.lessons_off === 1,
       changed_at: row?.changed_at ?? null,
       suppressed: this.suppressedUris(),
     };
@@ -434,7 +440,13 @@ export class LessonLedger {
    * Apply one OPERATOR change. The caller (wire.ts's command handler) is only
    * ever reached from the sealed operator channel — `executeCommand` refuses
    * every other issuer — so this does not ask who is calling. Idempotent: a
-   * second `lessons-off` is a no-op that still answers with the state.
+   * second `lessons-off` is a no-op that still answers with the state. A
+   * replayed delivery never reaches it: the four switches ride the command
+   * watcher's delivery journal (src/commands.ts), which answers a file
+   * delivered again from its receipt, so a replay never overrides a newer
+   * command. One IMMEDIATE transaction: it reads before it writes, and a
+   * deferred one would throw SQLITE_BUSY at once beside a second writer
+   * instead of waiting inside busy_timeout.
    */
   apply(change: LessonSwitchChange, file: string): LessonSwitchState & { changed: boolean } {
     const at = this.ts();
@@ -476,7 +488,7 @@ export class LessonLedger {
         }
       }
     });
-    tx();
+    tx.immediate();
     const state = this.switchState();
     this.store.logEvent("lesson_switch_changed", null, {
       action: change.action,
@@ -492,13 +504,17 @@ export class LessonLedger {
   // ---- selections ----------------------------------------------------------------
 
   /** Record one round's selection (all its roles) — REPLACING a previous
-   * record of the same round. */
+   * record of the same round. The round's marks are derived again from it
+   * (none for a `lessons_off` record, or before the findings land), each
+   * keeping the time it was first made. One IMMEDIATE transaction: it reads
+   * the marks it replaces before it writes. */
   recordRound(
     round: Omit<LessonRoundRow, "recorded_at">,
     selections: readonly RoleSelection[],
   ): void {
     const at = this.ts();
     const tx = this.store.db.transaction(() => {
+      const firstMarked = this.markTimes(round.pr, round.round_no);
       this.store.db.prepare("DELETE FROM lesson_selections WHERE round_id = ?").run(round.round_id);
       // Marks are derived from the newest selection for this PR/round.
       this.store.db
@@ -553,8 +569,18 @@ export class LessonLedger {
           s.status === "timeout" ? 1 : 0,
           at,
         );
+      const matched = this.matchRound(round.pr, round.round_no);
+      if (matched)
+        this.insertMarks(
+          round.pr,
+          round.round_no,
+          matched.round.round_id,
+          matched.marks,
+          at,
+          firstMarked,
+        );
     });
-    tx();
+    tx.immediate();
   }
 
   /**
@@ -631,7 +657,11 @@ export class LessonLedger {
 
   // ---- shadow marks ---------------------------------------------------------------
 
-  /** Replace the marks of one round (pr, round_no) with `marks`. */
+  /** Replace the marks of one round (pr, round_no) with `marks`. A mark the
+   * round already held for the same (finding, lesson) keeps the time it was
+   * first made: the findings hook is retried until it returns, and a report
+   * window must not read its replay as new evidence. One IMMEDIATE
+   * transaction: it reads the marks it replaces before it writes. */
   replaceMarks(
     pr: number,
     roundNo: number,
@@ -640,15 +670,40 @@ export class LessonLedger {
   ): void {
     const at = this.ts();
     const tx = this.store.db.transaction(() => {
+      const firstMarked = this.markTimes(pr, roundNo);
       this.store.db
         .prepare("DELETE FROM lesson_shadow_marks WHERE pr = ? AND round_no = ?")
         .run(pr, roundNo);
-      const ins = this.store.db.prepare(
-        `INSERT OR REPLACE INTO lesson_shadow_marks ${MARK_INSERT_COLUMNS}`,
-      );
-      for (const m of marks) ins.run(...markParams(pr, roundNo, roundId, m, at));
+      this.insertMarks(pr, roundNo, roundId, marks, at, firstMarked);
     });
-    tx();
+    tx.immediate();
+  }
+
+  /** When each mark a round holds was first made, by (finding, lesson). */
+  private markTimes(pr: number, roundNo: number): Map<string, string> {
+    const rows = this.store.db
+      .prepare(
+        "SELECT finding_key, lesson_uri, marked_at FROM lesson_shadow_marks WHERE pr = ? AND round_no = ?",
+      )
+      .all(pr, roundNo) as Array<{ finding_key: string; lesson_uri: string; marked_at: string }>;
+    return new Map(rows.map((r) => [markIdentity(r), r.marked_at]));
+  }
+
+  /** Insert a round's marks, each stamped with the time it was first made
+   * (`firstMarked`), else `at`. Inside the caller's transaction. */
+  private insertMarks(
+    pr: number,
+    roundNo: number,
+    roundId: number | null,
+    marks: readonly ShadowMark[],
+    at: string,
+    firstMarked: ReadonlyMap<string, string>,
+  ): void {
+    const ins = this.store.db.prepare(
+      `INSERT OR REPLACE INTO lesson_shadow_marks ${MARK_INSERT_COLUMNS}`,
+    );
+    for (const m of marks)
+      ins.run(...markParams(pr, roundNo, roundId, m, firstMarked.get(markIdentity(m)) ?? at));
   }
 
   marks(pr: number, roundNo: number): ShadowMarkRow[] {

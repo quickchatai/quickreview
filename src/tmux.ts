@@ -34,6 +34,50 @@ export function isNoTmuxServer(stderr: string): boolean {
   return /no server running|error connecting to .*\(No such file or directory\)/i.test(stderr);
 }
 
+/** `;` as a `send-keys -H` key code. */
+const SEMICOLON_HEX = "3b";
+
+/**
+ * The `send-keys` argument groups that type `text` literally, each one run as
+ * its own `send-keys` invocation, in order.
+ *
+ * tmux parses its argv into a command list, and an argument that ENDS in `;`
+ * is the separator between two commands: `send-keys -l -- "x;"` types `x` and
+ * the `;` is gone, and a lone `;` types nothing. The backslash escape for that
+ * is unescaped once more by newer tmux, so no spelling of a trailing `;`
+ * survives every version. A `;` inside the text is plain text; the trailing
+ * ones travel as `-H` key codes, which hold no `;` for tmux to split on. `--`
+ * ends tmux's options, so text that begins with `-` is text, not flags.
+ */
+export function literalKeyGroups(text: string): string[][] {
+  const body = text.replace(/;+$/, "");
+  const groups: string[][] = body.length > 0 ? [["-l", "--", body]] : [];
+  const trailing = text.length - body.length;
+  if (trailing > 0) groups.push(["-H", ...Array<string>(trailing).fill(SEMICOLON_HEX)]);
+  return groups;
+}
+
+/** The tmux target of exactly session `name`'s active pane. A bare name is
+ * resolved by prefix, then as a pattern, when no session has it exactly, so
+ * keys or a capture for a `debug-pr-12` that is gone would land in
+ * `debug-pr-123`. `=` makes the match exact; the trailing `:` makes it a
+ * target tmux 3.5 takes for a pane too (it rejects a bare `=name` there). */
+export function exactPaneTarget(name: string): string {
+  return `=${name}:`;
+}
+
+/**
+ * One `send-keys` invocation, its argv after `tmux`, typing one key group — a
+ * `literalKeyGroups` group or a run of tmux key names — into exactly session
+ * `name`. Every path that types into a tmux session builds its argv here: the
+ * daemon's `Tmux.send`, the board's pi pane (src/tui/remote.ts `sendKeysArgv`)
+ * and the companion column (src/tui/sidebar.ts), so a trailing `;` is handled
+ * once, by `literalKeyGroups`, for all three.
+ */
+export function sendKeysArgs(name: string, group: readonly string[]): string[] {
+  return ["send-keys", "-t", exactPaneTarget(name), ...group];
+}
+
 /** A successful listing's session names, one per non-blank line. */
 function sessionNames(stdout: string): string[] {
   return stdout
@@ -147,7 +191,8 @@ export class Tmux {
    * ("can't find pane"), while the trailing colon keeps exact-match session
    * semantics and resolves to the active window's active pane. */
   async send(name: string, text: string, enter = true): Promise<void> {
-    await runOrThrow(this.exec, this.bin, ["send-keys", "-t", `=${name}:`, "-l", text]);
-    if (enter) await runOrThrow(this.exec, this.bin, ["send-keys", "-t", `=${name}:`, "Enter"]);
+    for (const group of literalKeyGroups(text))
+      await runOrThrow(this.exec, this.bin, sendKeysArgs(name, group));
+    if (enter) await runOrThrow(this.exec, this.bin, sendKeysArgs(name, ["Enter"]));
   }
 }

@@ -25,7 +25,10 @@
 // A login shorter than a review is left out, as `qcr review` leaves it out,
 // unless the bot's refresher is renewing it right now: a worker keeps such a
 // login then (src/loginrefresh/owner.ts `loginOwnerOf`), so the verb does too, and
-// the answer in the daemon's container is the route its workers run on.
+// the answer in the daemon's container is the route its workers run on. On an
+// install with a config of its own, "a review" is one of the bot's rounds
+// (`[daemon] round_deadline_min`, a worker's wall clock), not a one-shot
+// review's hour: a worker keeps or skips a login by that, and so does the verb.
 //
 // Inside a daemon's container (`inDaemonContainer`) the environment pi's
 // credential lookups read is the part of the process's a worker inherits
@@ -106,8 +109,9 @@ export interface ModelCliDeps {
   /** Where the route host's private agent dir is made and removed: the state
    * home's tmp. */
   tmpDir: string;
-  /** `[models]` of the install's config: the pin and the tiers. */
-  models: Pick<ModelsConfig, "model" | "tiers">;
+  /** `[models]` of the install's config: the pin, the tiers, and the lenses
+   * it moves onto a model of their own. */
+  models: Pick<ModelsConfig, "model" | "tiers" | "pass_models">;
   /** The install's config file, or null when the shipped defaults stand in. */
   configPath: string | null;
   /** The install's secrets dir, when one is located. */
@@ -118,9 +122,13 @@ export interface ModelCliDeps {
   /** The bot's refresher is renewing the login right now (`refresherOwnsLogin`):
    * a login shorter than a review is kept, as a worker keeps it. Absent: no. */
   owner?: boolean;
+  /** The providers that refresher says it leaves alone: `owner` does not
+   * cover a login of one. Absent: none. */
+  unrenewed?: readonly string[];
   out: (line: string) => void;
   err: (line: string) => void;
-  /** How long a review may last; default `REVIEW_WINDOW_MS`. */
+  /** How long a review may last; default `REVIEW_WINDOW_MS`. A daemon's:
+   * its round deadline (`roundWindowMs`). */
   needMs?: number;
   now?: () => number;
 }
@@ -193,6 +201,7 @@ async function resolve(
     srcDir: loginDir,
     needMs: deps.needMs ?? REVIEW_WINDOW_MS,
     owner: deps.owner === true,
+    ...(deps.unrenewed ? { unrenewed: deps.unrenewed } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
   const modelEnv =
@@ -303,7 +312,8 @@ function levelsLine(deps: ModelCliDeps): string {
 
 /** What a review on the route costs to know, in one line: the measured
  * estimate when every model a review here uses is the measured one (the
- * tiers the config pins included), else that there is none and
+ * tiers the config pins, and the lenses its `[models.pass_models]` moves,
+ * included), else that there is none and
  * where such a review stops, else that pi has no price at all. A repo's own
  * rates and limits (`.git/qcr-review.json`) are not this verb's to read: it
  * answers for the pi home, not for one repository. */
@@ -313,6 +323,9 @@ function priceLine(deps: ModelCliDeps, r: Resolved, route: ModelRoute): string {
   const specs = [
     specAsRun(deps.models.model, on, route.thinking),
     ...PASS_TIER_ORDER.map((tier) => specAsRun(deps.models.tiers[tier], on, TIER_LEVELS[tier])),
+    // A moved lens runs on its own model whatever its tier; the estimate is
+    // read off the model, so the level it runs at does not matter here.
+    ...Object.values(deps.models.pass_models).map((spec) => specAsRun(spec, on, null)),
   ];
   if (specsMeasured(specs, r.inventory))
     return `price: an estimate before each review (measured on ${MEASURED.model_id}); a review stops at twice it`;
@@ -501,16 +514,18 @@ export async function cmdModel(
  * rule a worker's spec is built with: `[login_refresh] enabled` in the
  * install's own config (`toml`; null when the shipped defaults stand in, and
  * no daemon runs on those), and the refresher's status file beside the login
- * saying it works. A file that is not there or cannot be read says nothing
- * renews the login.
+ * saying it works (`owner`). A file that is not there or cannot be read says
+ * nothing renews the login. `unrenewed`: the providers that file says the
+ * refresher leaves alone, which `owner` does not cover.
  */
 export async function refresherOwnsLogin(o: {
   toml: string | null;
   loginDir: string;
   now: number;
   alive?: (pid: number) => boolean;
-}): Promise<boolean> {
-  if (o.toml === null) return false;
+}): Promise<{ owner: boolean; unrenewed: string[] }> {
+  const none = { owner: false, unrenewed: [] };
+  if (o.toml === null) return none;
   let enabled = false;
   try {
     const { parse } = await import("smol-toml");
@@ -520,23 +535,51 @@ export async function refresherOwnsLogin(o: {
       section !== null &&
       (section as Record<string, unknown>)["enabled"] === true;
   } catch {
-    return false;
+    return none;
   }
-  if (!enabled) return false;
+  if (!enabled) return none;
   // Loaded only where a refresher may run: the daemon's own module.
-  const { LOGIN_STATUS_FILE, loginOwnerOf } = await import("./loginrefresh/owner.js");
+  const { LOGIN_STATUS_FILE, loginOwnerOf, refresherAliveIn, unrenewedOf } =
+    await import("./loginrefresh/owner.js");
   let statusText: string | null = null;
   try {
     statusText = readFileSync(join(o.loginDir, LOGIN_STATUS_FILE), "utf8");
   } catch {
     // no file, or one that cannot be read: nothing is known to renew the login
   }
-  return loginOwnerOf({
+  const owner = loginOwnerOf({
     enabled,
     statusText,
     now: o.now,
-    ...(o.alive ? { alive: o.alive } : {}),
+    // This verb may run on the host, outside the refresher's PID namespace:
+    // its lock, not the pid it wrote, says whether it is there.
+    alive: o.alive ?? refresherAliveIn(o.loginDir),
   });
+  return owner ? { owner, unrenewed: unrenewedOf(statusText) } : none;
+}
+
+/**
+ * How long one of the bot's rounds may run: `[daemon] round_deadline_min` of
+ * the install's config (`toml`), the wall clock a worker's spec is given
+ * (src/workerworld.ts), so a login the verb keeps is one a worker keeps. The
+ * shipped default when the config names none.
+ */
+export async function roundWindowMs(toml: string): Promise<number> {
+  const { DEFAULT_ROUND_DEADLINE_MIN } = await import("./config.js");
+  let min: unknown;
+  try {
+    const { parse } = await import("smol-toml");
+    const daemon = (parse(toml) as Record<string, unknown>)["daemon"];
+    min =
+      typeof daemon === "object" && daemon !== null
+        ? (daemon as Record<string, unknown>)["round_deadline_min"]
+        : undefined;
+  } catch {
+    min = undefined;
+  }
+  const minutes =
+    typeof min === "number" && Number.isFinite(min) && min > 0 ? min : DEFAULT_ROUND_DEADLINE_MIN;
+  return Math.round(minutes * 60_000);
 }
 
 /**
@@ -615,12 +658,14 @@ export async function runModelCli(
       // model step: a relative one is under the app's root.
       secretsDir: oneShotSecretsDir(loaded.cfg.github.secrets_dir, sandboxRoot()),
       daemon: loaded.path !== null,
+      // A daemon's workers keep a login that lasts one of its rounds.
+      ...(loaded.path !== null ? { needMs: await roundWindowMs(loaded.toml) } : {}),
       // What a worker of this install is told as it starts.
-      owner: await refresherOwnsLogin({
+      ...(await refresherOwnsLogin({
         toml: loaded.path !== null ? loaded.toml : null,
         loginDir,
         now: Date.now(),
-      }),
+      })),
       out,
       err,
     };

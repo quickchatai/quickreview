@@ -41,6 +41,7 @@
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import type { TuiConfig } from "../config.js";
+import { errText } from "./jsonfile.js";
 import { shellQuote } from "./remote.js";
 import type { ProbeRunner } from "./sshtriage.js";
 
@@ -179,18 +180,23 @@ export interface MemForwardDeps {
   /** `[tui] target = "local"` — the one forward script's `--local`
    * mode (plain local `docker exec`, no ssh hop). Default false (ssh). */
   local?: boolean;
-  /** Local mode only: mirrors `[tui] sudo_docker` onto the script's
-   * `--no-sudo` flag. Ignored in ssh mode (the script's own defaults rule).
-   * Default true. */
+  /** `[tui] sudo_docker`, mirrored onto the script's `--no-sudo` flag on
+   * both routes: the relay runs docker on the same box, as the same user, as
+   * the board's own docker calls do (remote.ts `dockerPrefix`). Default true
+   * (the script's own default: sudo). */
   sudoDocker?: boolean;
   /** `[tui] ssh_host` — the box the board reads, so the forward reaches the
    * same daemon (the script's `--ssh-host`). SSH mode only; absent = the
    * script's own default and env. */
   sshHost?: string;
   /** The OpenViking container the forward execs into (the script's
-   * `--container`): the memory sidecar when `[tui] memory_container` is set,
-   * else `[tui] container`. Absent = the script's own default and env. */
+   * `--container`), as `tuiMemoryContainer` resolves it: the memory sidecar
+   * when `[tui] memory_container` is set, else `[tui] container`. Absent = the script's own default and env. */
   container?: string;
+  /** `[openviking] port` — where the engine listens inside that container
+   * (the supervisor's `--port`, the sidecar's entrypoint), which the relay
+   * dials (the script's `--remote-port`). Absent = the script's default. */
+  remotePort?: number;
   /** Asked at every `ensure()`: a reason memory is off on this host (no
    * Docker for a local engine to run in), or undefined. A reason settles the
    * forward `off` with it as the detail — no probe, no bind, no retry, and
@@ -229,11 +235,15 @@ async function httpProbe(baseUrl: string, timeoutMs: number): Promise<boolean> {
  */
 export class MemoryForward {
   private readonly deps: Required<
-    Omit<MemForwardDeps, "env" | "sshHost" | "container" | "offReason" | "diagnoseUpstream">
+    Omit<
+      MemForwardDeps,
+      "env" | "sshHost" | "container" | "remotePort" | "offReason" | "diagnoseUpstream"
+    >
   > & {
     env: NodeJS.ProcessEnv;
     sshHost?: string;
     container?: string;
+    remotePort?: number;
     offReason?: MemForwardDeps["offReason"];
     diagnoseUpstream?: MemForwardDeps["diagnoseUpstream"];
   };
@@ -262,6 +272,7 @@ export class MemoryForward {
       sudoDocker: deps.sudoDocker ?? true,
       ...(deps.sshHost ? { sshHost: deps.sshHost } : {}),
       ...(deps.container ? { container: deps.container } : {}),
+      ...(deps.remotePort !== undefined ? { remotePort: deps.remotePort } : {}),
       ...(deps.offReason ? { offReason: deps.offReason } : {}),
       ...(deps.diagnoseUpstream ? { diagnoseUpstream: deps.diagnoseUpstream } : {}),
     };
@@ -359,15 +370,20 @@ export class MemoryForward {
       // The TUI's target rides the script's own flags — the same argv the
       // standalone runner would take — so both entrypoints keep one config
       // parser and cannot drift, and the forward reaches the daemon the
-      // board reads: the configured host (ssh mode) and container.
+      // board reads: the configured host (ssh mode), the docker privilege
+      // the board's own calls use, the container and the engine's port.
       const runArgs = [
         "run",
         ...(this.deps.local
-          ? ["--local", ...(this.deps.sudoDocker ? [] : ["--no-sudo"])]
+          ? ["--local"]
           : this.deps.sshHost
             ? ["--ssh-host", this.deps.sshHost]
             : []),
+        ...(this.deps.sudoDocker ? [] : ["--no-sudo"]),
         ...(this.deps.container ? ["--container", this.deps.container] : []),
+        ...(this.deps.remotePort !== undefined
+          ? ["--remote-port", String(this.deps.remotePort)]
+          : []),
       ];
       const { cfg } = mod.parseArgs(runArgs, this.deps.env);
       const handle = mod.createForwarder(cfg, {
@@ -485,8 +501,4 @@ export class MemoryForward {
     this.binds = null;
     this.status = { ...this.status, state: "off", detail: "stopped with the TUI" };
   }
-}
-
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

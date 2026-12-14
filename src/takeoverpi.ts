@@ -17,7 +17,10 @@
 //   3. runs interactive pi on the PR's REAL session JSONL (`--session`, which
 //      appends: not a fork) in the production tree's root even when the JSONL's
 //      header names the legacy tree (src/picwd.ts), with bash-guard (its takeover policy blocks the post
-//      scripts), the read tools and bash, and no write tools. `--model` is
+//      scripts), the read tools and bash, and no write tools. The bash is the
+//      pane's (extensions/pane-bash.ts): its commands get the reviewer's
+//      allowlist of the pi's env, as the bot's own session's bash does, never
+//      the model env the pi is started on. `--model` is
 //      passed only for a model the config pins: with none, pi resumes the
 //      session on the model it last ran on, which is the one the worker's
 //      route resolved. The login route (extensions/login-route.ts) rides
@@ -32,7 +35,9 @@
 // The model environment (the secrets dir's `model-env/`, src/modelenv.ts) is
 // read here, in the pane's own process, from the directory the spec's env
 // names: the spec file holds the path and never a value. With one, an owner
-// with no stored login is no refusal: the pi runs on the key.
+// with no stored login is no refusal: the pi runs on the key. The key is the
+// pi's alone: its credential lookup reads it, and the model's bash does not
+// (`PANE_BASH_ALLOWLIST`).
 import { spawn } from "node:child_process";
 import {
   chmodSync,
@@ -65,7 +70,7 @@ import {
   toolIsolation,
   toolUidEnv,
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
-import type { TakeoverSpec } from "./takeover.js";
+import { takeoverSession, type TakeoverSpec } from "./takeover.js";
 
 /** The env names the pane's pi may inherit. Everything else is dropped. */
 export const TAKEOVER_ENV_ALLOW: readonly string[] = [
@@ -118,7 +123,7 @@ export function readTakeoverSpec(file: string): TakeoverSpec {
     !raw ||
     raw.v !== 1 ||
     typeof raw.pr !== "number" ||
-    raw.session !== `takeover-pr-${raw.pr}` ||
+    raw.session !== takeoverSession(raw.pr) ||
     typeof raw.session_file !== "string" ||
     typeof raw.agent_dir !== "string" ||
     (raw.login_dir !== undefined && typeof raw.login_dir !== "string") ||
@@ -139,6 +144,23 @@ export function readTakeoverSpec(file: string): TakeoverSpec {
 export function loginRouteExtension(root: string): string {
   return join(root, "extensions", "cli", "login-route.ts");
 }
+
+/** The pane-bash shim under the production tree `root`: pi's bash in its own
+ * place, whose commands get the allowlist `PANE_BASH_ALLOWLIST` names
+ * (extensions/pane-bash.ts). After bash-guard, which judges every bash call
+ * whichever tool runs it. */
+export function paneBashExtension(root: string): string {
+  return join(root, "extensions", "cli", "pane-bash.ts");
+}
+
+/** What a pane's pi tells its bash (extensions/pane-bash.ts `bashAllowOf`): the
+ * reviewer's allowlist, the one the bot's main session's bash has
+ * (packages/pi-plugin/src/engine/bashenv.ts BOT_BASH_ENV_ALLOW). The pi's own env
+ * carries the model env for its credential lookup; the model's commands get the
+ * routing, the memory identity and the basics of it, never a key. A debug round's
+ * pane builds on this env (src/debugroundpi.ts), and its debug extension reads the
+ * same name. */
+export const PANE_BASH_ALLOWLIST = { QCR_DEBUG_BASH_ALLOWLIST: "bot" } as const;
 
 /** The name the login route's shim reads, and the value that says "this pi
  * runs on a borrowed copy of a login": no `/login` is opened or prefilled. */
@@ -225,8 +247,13 @@ export function prepareBorrowedAgent(
   }
   const copy = (srcDir: string, name: string): void => {
     const from = join(srcDir, name);
-    if (!existsSync(from)) return;
     const to = join(spec.borrow_dir, name);
+    // The borrow dir outlives one takeover: a source the owner has since
+    // removed leaves no stale copy to be honoured.
+    if (!existsSync(from)) {
+      rmSync(to, { force: true });
+      return;
+    }
     copyFileSync(from, to);
     chmodSync(to, 0o600);
   };
@@ -268,7 +295,9 @@ export function takeoverArgv(spec: TakeoverSpec): string[] {
     "--tools",
     spec.tools,
     ...(spec.system_prompt_file ? ["--system-prompt", spec.system_prompt_file] : []),
-    ...[...spec.extensions, loginRouteExtension(spec.root)].flatMap((e) => ["--extension", e]),
+    ...[...spec.extensions, paneBashExtension(spec.root), loginRouteExtension(spec.root)].flatMap(
+      (e) => ["--extension", e],
+    ),
     "--name",
     spec.session,
   ];
@@ -277,7 +306,8 @@ export function takeoverArgv(spec: TakeoverSpec): string[] {
 /** The env the pi is started with: the model environment (`paneModelEnv`; it
  * goes in first, so no name below is ever replaced by one of its), the
  * allowlisted part of the pane's env, then the daemon's spec env, then the
- * agent dir and the login route's word that the login is a borrowed copy. No
+ * agent dir, the login route's word that the login is a borrowed copy, and the
+ * bash's word that its commands get the reviewer's allowlist of this env. No
  * GitHub token of any name. */
 export function takeoverEnv(
   base: Readonly<Record<string, string | undefined>>,
@@ -289,6 +319,7 @@ export function takeoverEnv(
   Object.assign(env, spec.env);
   env["PI_CODING_AGENT_DIR"] = spec.borrow_dir;
   env[LOGIN_OPEN_ENV] = LOGIN_OPEN_BORROWED;
+  Object.assign(env, PANE_BASH_ALLOWLIST);
   for (const name of GITHUB_TOKEN_ENVS) delete env[name];
   return env;
 }

@@ -99,7 +99,7 @@ function fullRig(): Rig & { docker: string[][] } {
   installDeployHooks(rig.app, {
     load: async () => ({ dirty: [], plan: [], containerStatus: "Up 2 hours" }),
   } as never);
-  installMessageHooks(rig.app, { send: async () => {} });
+  installMessageHooks(rig.app, { send: async () => ({ state: "handled", label: "✓ rig" }) });
   installScanRig(rig.app);
   const docker: string[][] = [];
   rig.app.sidebar = new CompanionSidebar(
@@ -230,8 +230,8 @@ describe("no hidden mode survives", () => {
       }
     ).lastFrame;
     const row = frame.zones.find((z) => z.action.t === "select-pr" && z.action.pr === 5012)!;
-    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M`);
-    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M`);
+    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M\x1b[<0;${row.x1};${row.y1}m`);
+    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M\x1b[<0;${row.x1};${row.y1}m`);
     expect(rig.app.piFocused()).toBe(true);
     expect(rig.app.tab).toBe("board");
     rig.app.quit();
@@ -397,7 +397,7 @@ describe("the board's verbs are the board's", () => {
     let unwedged = 0;
     rig.app.hooks.unwedge = () => void (unwedged += 1);
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (u) => opened.push(u);
+    rig.app.hooks.openUrl = (u) => void opened.push(u);
     rig.app.selectPr(5012);
     const running = rig.app.run();
     rig.streams.type("u");

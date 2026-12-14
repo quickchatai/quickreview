@@ -113,7 +113,7 @@ it("resumes an unreadable judgement checkpoint as unproven work", async () => {
     rounds: 1,
     outDir: dir,
     defectSetVersion: "v1",
-    pi: { root: dir, cwd: dir, model: "m", env: {}, timeoutMs: 1000 },
+    pi: { root: dir, cwd: dir, model: "m", env: {}, timeoutMs: 1000, runtime: {} as never },
     resume: true,
     log: () => {},
   });

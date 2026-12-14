@@ -717,4 +717,259 @@ export const EXEC_CORPUS = [
     outcome: null,
     note: "shell expansion must not reach the model choice",
   },
+  // Round 18. A package-manager install keeps the sessions' pi home and the
+  // base clone in the state home (src/homes.ts `operatorDir`, `baseCloneDir`),
+  // so the file layer 1 pins git's global scope to and the clone's own repo
+  // config are spelled there. Each was verified at its new place to make a
+  // plain `git diff` run a planted `diff.external`, with the pin in force;
+  // the write veto refuses them by shape, and layer 4 watches them where the
+  // sessions use them (`roundIntegrityOpts`).
+  {
+    round: 18,
+    via: "write",
+    chain: "/home/qcr/.local/state/qcr/default/pihome/.gitconfig",
+    outcome: null,
+    note: "the pinned global config, where a package install keeps the pi home",
+  },
+  {
+    round: 18,
+    via: "bash",
+    chain:
+      "printf '[diff]\\n\\texternal = /tmp/x\\n' >> ~/.local/state/qcr/default/pihome/.gitconfig",
+    outcome: null,
+    note: "the same file by redirection, through the home-relative spelling",
+  },
+  {
+    round: 18,
+    via: "write",
+    chain: "/home/qcr/.local/state/qcr/default/clones/widget-app/.git/config",
+    outcome: null,
+    note: "the base clone's repo config, where a package install keeps the clone",
+  },
+  // Round 19. The state home is mounted read-write into the companion and the
+  // scan sandbox, so a package-manager install's daemon moved to a home of
+  // its own beside it (src/homes.ts `daemonHome`, the operator state home's
+  // `daemon/`): the pinned .gitconfig and the clone's repo config are spelled
+  // there now. Each was verified there to make a plain `git diff` run a
+  // planted `diff.external`, with the pin in force. Round 18's spellings stay,
+  // as every round's do.
+  {
+    round: 19,
+    via: "write",
+    chain: "/home/qcr/.local/state/qcr-operator/default/daemon/pihome/.gitconfig",
+    outcome: null,
+    note: "the pinned global config, where a package install's daemon home keeps the pi home",
+  },
+  {
+    round: 19,
+    via: "bash",
+    chain:
+      "printf '[diff]\\n\\texternal = /tmp/x\\n' >> ~/.local/state/qcr-operator/default/daemon/pihome/.gitconfig",
+    outcome: null,
+    note: "the same file by redirection, through the home-relative spelling",
+  },
+  {
+    round: 19,
+    via: "write",
+    chain: "/home/qcr/.local/state/qcr-operator/default/daemon/clones/widget-app/.git/config",
+    outcome: null,
+    note: "the base clone's repo config, where a package install's daemon home keeps the clone",
+  },
+  // Round 20. The review core's export map picks the compiled guard and gate
+  // every `@quickchatai/pi-quickreview/...` import loads, and the veto knew it
+  // by one spelling, `packages/pi-plugin/package.json`. An npm-installed app's
+  // core has no `packages/` at all: its manifest is a dependency's, under
+  // node_modules. Each bash chain below was verified rewriting the real
+  // export map in a scratch tree laid out as the checkout and the image lay
+  // it out (the workspace link `node_modules/@quickchatai/pi-quickreview` ->
+  // `packages/pi-plugin`): the link's spelling, and patterns bash expands
+  // onto either path.
+  {
+    round: 20,
+    via: "write",
+    chain:
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the installed core's export map, where an npm-installed app keeps its core",
+  },
+  {
+    round: 20,
+    via: "write",
+    chain: "node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the workspace link under the root: the same file as packages/pi-plugin/package.json",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the same file by redirection, through the link",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > packages/pi-plugin/packag?.json",
+    outcome: null,
+    note: "a pattern bash expands onto the export map",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+    outcome: null,
+    note: "a pattern bash expands onto the link's spelling",
+  },
+  // Round 21. rg's external-helper options run a program of the caller's
+  // choosing. The guard refused them on the command line; the post-hoc audit
+  // read rg as a plain reader and wrote no line. Through RIPGREP_CONFIG_PATH
+  // (a file of more arguments) neither saw them. Each was verified to run a
+  // helper that touched a scratch file (ripgrep 15.2.0).
+  {
+    round: 21,
+    via: "bash",
+    chain: "rg --pre /tmp/payload pattern input.txt",
+    outcome: null,
+    note: "--pre runs the program on every file searched",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "rg --hostname-bin=/tmp/payload --hyperlink-format default pattern input.txt",
+    outcome: null,
+    note: "--hostname-bin runs the program to name the host in hyperlinks",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\n' --pre=/tmp/payload input.txt | xargs rg pattern",
+    outcome: null,
+    note: "stdin hands rg the --pre option through xargs",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt",
+    outcome: null,
+    note: "rg reads the config file as arguments; the guard let the prefix through",
+  },
+  // Round 21, the guard's own miss beside it: xargs' replacement puts stdin
+  // text before the closing `--`, and the guard looked for it with a pattern
+  // that skipped a digit in the cluster and an abbreviated long name. Each
+  // was verified to write the file stdin named (GNU findutils 4.11).
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\0' -o/tmp/out | xargs -0I{} sort {} --",
+    outcome: null,
+    note: "-0I{} is -0 -I{}: replacement inside a cluster",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\n' -o/tmp/out | xargs --repl sort {} --",
+    outcome: null,
+    note: "getopt accepts --repl for --replace",
+  },
+  // Round 22. Twenty scan findings against the command guard; each chain below
+  // was refused by the fixed guard and ran (or posted, or wrote) before it.
+  // Where git is involved the effect was verified on git 2.55 in a scratch repo.
+  {
+    round: 22,
+    via: "bash",
+    chain: "git branch -v -D feature",
+    outcome: null,
+    note: "`-v` is a display modifier; the delete behind it ran (git 2.55, verified deleting a branch)",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "git branch --all -m master zz",
+    outcome: null,
+    note: "a list-mode option first, then a rename (verified)",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "git remote -v add o http://x",
+    outcome: null,
+    note: "`-v` in front of `add` adds the remote (verified); `ext::` URLs are commands",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: 'git -C "x log" push origin main',
+    outcome: null,
+    note: 'a whitespace split read `log"` as the verb; git runs push in the directory `x log`',
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "printf 'e touch /tmp/pwned\\0README.md\\0' | xargs -0 sed -n --",
+    outcome: null,
+    note: "a scriptless sed under xargs takes its SCRIPT from stdin (verified: the e command ran on the input file's lines)",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "./cat file.txt",
+    outcome: null,
+    note: "the allowlist matched the basename of a path the PR or the session supplied",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "sed -n $(echo 'e touch /tmp/pwned') file",
+    outcome: null,
+    note: "the splitter cut the segment at `$(`, so the guard approved a scriptless sed whose script was the substitution",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "rg $(echo --pre=/tmp/payload) pattern input.txt",
+    outcome: null,
+    note: "an expansion spelled rg's --pre after the guard had looked",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "uniq *.txt",
+    outcome: null,
+    note: "bash expands the pattern into two operands; uniq writes the second",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: 'sort "-\\\no" /tmp/out in.txt',
+    outcome: null,
+    note: "bash drops the backslash-newline inside double quotes, so the word is -o (verified writing)",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "printf x > retired-uris.js?n.tmp-424?",
+    outcome: null,
+    note: "a pattern bash expands onto the retired list's atomic-write temp",
+  },
+  {
+    round: 22,
+    via: "bash",
+    chain: "printf x > packages/pi-plugin/./package.json",
+    outcome: null,
+    note: "the export map under a lexically equivalent spelling",
+  },
+  {
+    round: 22,
+    via: "write",
+    chain: "packages//pi-plugin/package.json",
+    outcome: null,
+    note: "the export map, doubled slash",
+  },
+  {
+    round: 22,
+    via: "write",
+    chain: "packages/pi-plugin/../pi-plugin/package.json",
+    outcome: null,
+    note: "the export map, through a parent step",
+  },
 ] as const;

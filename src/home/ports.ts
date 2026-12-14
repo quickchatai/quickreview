@@ -27,6 +27,13 @@ export const known = <T>(value: T): Known<T> => ({ kind: "known", value });
 export const unknown = (why: string): Known<never> => ({ kind: "unknown", why });
 export const PENDING: Pending = { kind: "pending" };
 
+/** Do two spellings name one repository? GitHub names one in any case, and a
+ * PR's review state is keyed so (core reviewstate.ts `prTargetKey`): the rule
+ * the home matches a detached run to its repository by, in the registry's
+ * listing (reviews.ts) and in the model's attach alike. */
+export const sameRepo = (a: string | null | undefined, b: string): boolean =>
+  typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+
 /** One provider pi has a usable credential for, as the home shows it. The
  * home reads these from the running pi's own model registry (its inventory:
  * extensions/home.ts), so a key in the environment counts as a stored login
@@ -100,8 +107,13 @@ export interface OpenPull {
 export interface GithubPort {
   /** The `gh` account's login; null when `gh` is not signed in. */
   user(): Promise<Known<string | null>>;
-  /** The repository's open pull requests (closed and merged ones never). */
+  /** The repository's open pull requests (closed and merged ones never):
+   * the newest, up to a cap, so a PR may be open and not in it. */
   openPulls(repo: string): Promise<Known<readonly OpenPull[]>>;
+  /** One pull request by number, whether the list holds it or not: null when
+   * it is not an open pull request of `repo`. Absent: only the list's PRs
+   * can be reached. */
+  pull?(repo: string, pr: number): Promise<Known<OpenPull | null>>;
   /** Open one pull request in the person's browser. */
   openInBrowser(repo: string, pr: number): Promise<{ ok: true } | { ok: false; why: string }>;
 }
@@ -218,6 +230,9 @@ export interface ReviewRunStatus {
     postFile?: string;
     /** It posted already (its own `--to pr`). */
     posted?: boolean;
+    /** It stopped at its spend cap: the findings are those written before
+     * the stop, and the cost what it spent up to it. */
+    partial?: true;
   };
   /** Why it failed or stopped. */
   errors: readonly string[];
@@ -254,6 +269,9 @@ export interface ReviewsPort {
   post(postFile: string): Promise<Outcome<{ line: string }>>;
   /** The install keeps dry_run on: a post is recorded, not sent. */
   dryRun(): Promise<Known<boolean>>;
+  /** The home's session ended: let go of what the port holds for it (the
+   * memory forward its reviews were pointed at). Runs go on. */
+  close?(): void;
 }
 
 /** Auto-review's label: Unknown is the port answering unknown. */
@@ -299,7 +317,9 @@ export interface RunningRound {
  * in the home (src/home/switches.ts). */
 export interface SwitchOnAnswers {
   /** Memory with it: true turns it on, false keeps it off, null leaves it
-   * as it is (it was not offered). */
+   * as it is (it was not offered: it runs already, or this home has no
+   * memory switch). Null keeps the answer on record; with none, switch-on
+   * walks no memory step at all, never the wizard's own default yes. */
   memory: boolean | null;
   /** The one explicit confirm. Only a person's answer in the home sets it.
    * Switch-on comes up in dry-run: the go-live has a confirm of its own. */
@@ -310,13 +330,22 @@ export interface SwitchOnAnswers {
 export interface ProofRound {
   pr: number;
   verdict: string;
+  /** Its review was shown to the person when it was recorded. False for a
+   * record an earlier build made (it said nothing of it) and for a review
+   * that went to GitHub instead of the dry-run record. */
+  review_shown: boolean;
 }
 
 export interface SwitchOnOutcome {
   ok: boolean;
+  /** The daemon came up: true once the walk is past the start (a step after
+   * it may still have failed), false when it stopped before, null when it is
+   * not known (switch-on stopped where it could not say). */
+  started: boolean | null;
   /** Posting live after it: true, false (dry-run), null when unreadable. */
   live: boolean | null;
-  /** What happened, for the notice. */
+  /** What happened, for the notice: a sentence of its own when the daemon
+   * started; else why it did not. */
   detail: string;
   /** Each step that ran or was skipped, in order: `id: what it said`. */
   steps: readonly string[];
@@ -327,6 +356,9 @@ export interface AutoReviewControl {
   machineChecks(): Promise<SwitchResult>;
   /** The config's `dry_run` now: whether it posts live once on. */
   dryRun(): Promise<Known<boolean>>;
+  /** The config's `[github] auth`: whose name a live post goes out under,
+   * "user" the person's own account, "app" the GitHub App's bot. */
+  postsAs(): Promise<Known<"user" | "app">>;
   /** Run switch-on's steps in order; `progress` gets each line as it comes. */
   switchOn(answers: SwitchOnAnswers, progress?: (line: string) => void): Promise<SwitchOnOutcome>;
   /** The proof round the checklist records; null when there is none yet. */
@@ -346,8 +378,14 @@ export interface AutoReviewControl {
 export interface MemoryControl {
   /** What memory costs to run, as the person reads it ("up to 4 GB of RAM"). */
   ramCost(): string;
+  /** What switching memory on sets up besides memory, in the person's words,
+   * for the consent prompt: on a machine whose auto-review stack was never
+   * brought up, the stack itself. null: nothing but memory. Absent: this
+   * switch sets up nothing else. */
+  alsoSetsUp?(): Promise<string | null>;
   switchOn(progress?: (line: string) => void): Promise<SwitchResult>;
-  /** Stop the memory engine. What it learned is kept. */
+  /** Tell auto-review memory is off (a running daemon restarts on it), then
+   * stop the memory engine. What it learned is kept. */
   switchOff(): Promise<SwitchResult>;
 }
 

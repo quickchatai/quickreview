@@ -5,13 +5,15 @@
 // nowhere else — or not at all.
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { TUI_DEFAULTS, type TuiConfig } from "../src/config.js";
+import { cmdHistory } from "../src/cli.js";
+import { loadConfig, TUI_DEFAULTS, type TuiConfig } from "../src/config.js";
 import { DIGEST_KIND, DIGEST_VERSION, type ReviewHistoryDigest } from "../src/reviewhistory.js";
 import { HISTORY_DIGEST_FILE } from "../src/setup/history.js";
 import { pullReviewHistory } from "../src/tui/historypull.js";
 import { historyDigestArgv, type SshRunner } from "../src/tui/remote.js";
+import { COMPOSE_DAEMON_CONTAINER, RELEASE_STATE_DIR, type RouteFacts } from "../src/tui/route.js";
 
 let home: string;
 beforeEach(() => {
@@ -163,5 +165,92 @@ describe("pullReviewHistory", () => {
       reason: expect.stringMatching(/about x\/y.*nothing written/),
     });
     expect(existsSync(join(home, "setup"))).toBe(false);
+  });
+});
+
+describe("`qcr history pull` takes the board's route", () => {
+  const fixture = loadConfig(join(process.cwd(), "tests/fixtures/config.toml"));
+  /** config.toml as a compose install has it before onboarding fills [tui]. */
+  const unfilled = { ...fixture, tui: { ...fixture.tui, target: "ssh" as const, ssh_host: "" } };
+  const composeFacts: RouteFacts = {
+    projectDir: "/srv/qcr-stack",
+    projectEnv: "QCR_VERSION=1.7.1\n",
+    checklist: null,
+    dockerSocketAccess: true,
+  };
+
+  // MUTATION: pass `deps.config ?? loadConfig()` to pullReviewHistory
+  // unrouted in cmdHistory (src/cli.ts) — the digest is asked of `ssh ""`, the
+  // runner is the ssh one, and this fails.
+  it("an empty ssh_host on a compose stack reads the local daemon, as the board does", async () => {
+    const routed: TuiConfig[] = [];
+    const lines: string[] = [];
+    let ssh: ReturnType<typeof runner> | undefined;
+    const exit = await cmdHistory(["pull"], {
+      config: unfilled,
+      routeFacts: composeFacts,
+      runnerFor: (t) => {
+        routed.push(t);
+        ssh = runner(JSON.stringify(digest({ repo: fixture.github.repo })));
+        return ssh;
+      },
+      stateHome: home,
+      log: (l) => lines.push(l),
+    });
+    expect(exit, lines.join("\n")).toBe(0);
+    expect(routed).toHaveLength(1);
+    expect(routed[0]!.target).toBe("local");
+    expect(routed[0]!.container).toBe(COMPOSE_DAEMON_CONTAINER);
+    expect(ssh!.calls[0]!.argv).toEqual(historyDigestArgv(routed[0]!));
+    expect(ssh!.calls[0]!.argv.join(" ")).toContain(`exec ${COMPOSE_DAEMON_CONTAINER} `);
+    expect(lines.join("\n")).toContain("this machine");
+    expect(lines.join("\n")).not.toMatch(/ssh_host is empty/);
+    expect(existsSync(join(home, HISTORY_DIGEST_FILE))).toBe(true);
+    expect(RELEASE_STATE_DIR).toBe(routed[0]!.remote_state_dir); // the release image's state
+  });
+
+  it("with no local stack either, the route stays the file's and the pull writes nothing", async () => {
+    const routed: TuiConfig[] = [];
+    const lines: string[] = [];
+    const exit = await cmdHistory(["pull"], {
+      config: unfilled,
+      routeFacts: { ...composeFacts, projectEnv: null },
+      runnerFor: (t) => {
+        routed.push(t);
+        return runner("", false, "ssh_host is empty"); // what realSshRunner answers ""
+      },
+      stateHome: home,
+      log: (l) => lines.push(l),
+    });
+    expect(exit).toBe(1);
+    expect(routed[0]!.target).toBe("ssh");
+    expect(lines.join("\n")).toMatch(/ssh_host is empty/);
+    expect(existsSync(join(home, "setup"))).toBe(false);
+  });
+
+  // MUTATION: put `const cfg = loadConfig();` back in any one verb below
+  // (cmdDrain, cmdTakeover, cmdArchive's run/restore, opencli's fetchPr …) —
+  // its runner is then built from an unrouted [tui], and this fails. The
+  // fence reads the READER (`runnerFor(<x>.tui)`) and traces <x> back to its
+  // declaration, rather than looking for the helper's name.
+  it("every shell verb that builds a runner from [tui] builds it from the routed config", () => {
+    const root = resolve(import.meta.dirname, "..");
+    const offenders: string[] = [];
+    let readers = 0;
+    for (const file of ["src/cli.ts", "src/opencli.ts"]) {
+      const src = readFileSync(join(root, file), "utf8");
+      for (const m of src.matchAll(/runnerFor\((\w+)\.tui\)/g)) {
+        readers += 1;
+        const before = src.slice(0, m.index);
+        const decl = [...before.matchAll(new RegExp(`(?:const|let) ${m[1]} = ([^;]+);`, "g"))].at(
+          -1,
+        );
+        const init = decl?.[1] ?? "(no declaration)";
+        if (!/^(await operatorConfig\(|routedConfig\()/.test(init))
+          offenders.push(`${file}: runnerFor(${m[1]}.tui) ← ${init.slice(0, 60)}`);
+      }
+    }
+    expect(readers).toBeGreaterThan(5);
+    expect(offenders).toEqual([]);
   });
 });

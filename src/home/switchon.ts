@@ -48,12 +48,13 @@ import {
   type ChecklistAdapters,
   type SetupChecklist,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
-import type {
-  CheckResult,
-  OnboardAdapters,
-  OnboardingStep,
-  ProcessRunner,
-  StepReport,
+import {
+  execFileRunner,
+  type CheckResult,
+  type OnboardAdapters,
+  type OnboardingStep,
+  type ProcessRunner,
+  type StepReport,
 } from "../onboard/engine.js";
 import { BRINGUP_STEP_ID, BROUGHT_UP_CHOICE_KEY, bringUpStep } from "../onboard/steps/bringup.js";
 import {
@@ -70,7 +71,14 @@ import { ESCALATION_STEP_ID, escalationStep } from "../onboard/steps/escalation.
 import { GITHUB_ACCOUNT_STEP_ID, githubAccountStep } from "../onboard/steps/githubaccount.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../onboard/steps/golive.js";
 import { INGRESS_STEP_ID, isUp, readEnvKey, ingressStep } from "../onboard/steps/ingress.js";
-import { MEMORY_STEP_ID, memoryStep, waitsOnServer } from "../onboard/steps/memory.js";
+import { memberOf } from "../onboard/choices.js";
+import {
+  MEMORY_CHOICE_IDS,
+  MEMORY_CHOICE_KEY,
+  MEMORY_STEP_ID,
+  memoryStep,
+  waitsOnServer,
+} from "../onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID, memoryUserKeysStep } from "../onboard/steps/memorykeys.js";
 import { preflightStep } from "../onboard/steps/preflight.js";
 import {
@@ -80,7 +88,12 @@ import {
   proofRoundStep,
   type ProofRecord,
 } from "../onboard/steps/proof.js";
-import { TOPOLOGY_STEP_ID, topologyOf, topologyStep } from "../onboard/steps/topology.js";
+import {
+  TOPOLOGY_STEP_ID,
+  sshAliasOf,
+  topologyOf,
+  topologyStep,
+} from "../onboard/steps/topology.js";
 import { VERIFY_STACK_STEP_ID, verifyStackStep } from "../onboard/steps/verifyup.js";
 import {
   LOGIN_SHARE_STEP_ID,
@@ -233,7 +246,9 @@ export function machineChecksStep(o: MachineCheckOptions = {}): OnboardingStep {
 
 /** Start a stack that was brought up before and switched off since: its
  * containers and volumes are all there, so this is the whole of a second
- * switch-on. Before the first bring-up there is nothing to start. */
+ * switch-on. A stack whose containers were removed since (`docker compose
+ * down`) has its daemon created again over the same volumes. Before the
+ * first bring-up there is nothing to start. */
 export function daemonStartStep(): OnboardingStep {
   const state = async (ctx: Parameters<OnboardingStep["run"]>[0]): Promise<StepReport> => {
     const ps = await composePs(ctx.adapters.runner, rootOf(ctx.adapters));
@@ -266,14 +281,34 @@ export function daemonStartStep(): OnboardingStep {
       const now = await state(ctx);
       if (now.ok) return now;
       const root = rootOf(ctx.adapters);
+      const said = (r: { stdout: string; stderr: string }): string =>
+        (r.stderr || r.stdout).trim().slice(0, 300) || "no output";
       const r = await ctx.adapters.runner.run(
         "docker",
         composeArgs(root, ["start", DAEMON_SERVICE]),
       );
-      return r.code === 0
+      if (r.code === 0)
+        return {
+          ok: true,
+          checks: [{ name: "daemon", ok: true, detail: "started, with its data as it was" }],
+        };
+      // `docker compose down` removes the containers and keeps the volumes:
+      // the record says brought up, and there is nothing left to start. The
+      // daemon is created again from the compose file, over the same volumes.
+      const up = await ctx.adapters.runner.run(
+        "docker",
+        composeArgs(root, ["up", "-d", DAEMON_SERVICE]),
+      );
+      return up.code === 0
         ? {
             ok: true,
-            checks: [{ name: "daemon", ok: true, detail: "started, with its data as it was" }],
+            checks: [
+              {
+                name: "daemon",
+                ok: true,
+                detail: `created again from the compose file (its container could not be started: ${said(r)}), with its data as it was`,
+              },
+            ],
           }
         : {
             ok: false,
@@ -281,7 +316,7 @@ export function daemonStartStep(): OnboardingStep {
               {
                 name: "daemon",
                 ok: false,
-                detail: `\`docker compose start ${DAEMON_SERVICE}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"}`,
+                detail: `\`docker compose start ${DAEMON_SERVICE}\` exited ${r.code}: ${said(r)}; \`docker compose up -d ${DAEMON_SERVICE}\` exited ${up.code}: ${said(up)}`,
               },
             ],
           };
@@ -330,6 +365,8 @@ export function switchOnInput(
     case INGRESS_STEP_ID:
       return { choice: "polling" };
     case MEMORY_STEP_ID:
+      // not offered: the answer on record stands (runSteps does not walk
+      // memory at all when there is none)
       return a.answers.memory === null
         ? {}
         : { choice: a.answers.memory ? "configure" : "declined" };
@@ -368,7 +405,10 @@ export interface SwitchOnRun<A extends ChecklistAdapters> extends Omit<StepsRun<
 const line = (id: string, what: string): string => `${id}: ${what}`;
 const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-export type Walked = { ok: true } | { ok: false; detail: string };
+/** A walk's end. A failed one says whether the stack was up by then: past
+ * the bring-up (or a stack brought up before, started again), a step that
+ * fails is a check after the start, not a start that failed. */
+export type Walked = { ok: true } | { ok: false; detail: string; started: boolean };
 
 /** Memory's phase B on a stack that runs now: start the engine (when the
  * caller can), then run the memory step again until the engine answers, for
@@ -406,10 +446,34 @@ export async function runSteps<A extends ChecklistAdapters>(
     r.progress?.(s);
   };
   const inputs = { answers: { memory: r.memory, confirmed: false as const }, repo: r.repo };
+  // past the bring-up: the daemon start and the bring-up both stand, so the
+  // stack runs
+  let started = false;
   const failed = (id: string, title: string, why: string): Walked => {
     steps.push(line(id, `failed: ${why}`));
-    return { ok: false, detail: `${title}: ${why}` };
+    return { ok: false, detail: `${title}: ${why}`, started };
   };
+  // Switch-on is this machine's: on a checklist that records the server
+  // route every step of this machine's is off its route, and a walk over
+  // them would say auto-review is on having started nothing here. Moving
+  // it back is the topology step's own act, with its own confirm.
+  const choices = r.checklist.choices();
+  if (topologyOf(choices) === "vm") {
+    const alias = sshAliasOf(choices);
+    return failed(
+      TOPOLOGY_STEP_ID,
+      "Where it runs",
+      `auto-review is set up to run on ${alias === "" ? "another server" : `the server ${alias}`}, not on this machine, so nothing was started here`,
+    );
+  }
+  // Memory not offered keeps the answer on record. With none, the person
+  // was never asked, and memory is left as it is: the memory steps' own
+  // default with nothing on record is a yes, which would set memory up
+  // unasked (its keys, and an engine that costs RAM).
+  const recorded = choices[MEMORY_CHOICE_KEY];
+  const memoryUnasked =
+    r.memory === null &&
+    (typeof recorded !== "string" || memberOf(MEMORY_CHOICE_IDS, recorded) === null);
   let memoryWaits = false;
   const phaseB = async (): Promise<Walked> => {
     memoryWaits = false;
@@ -429,10 +493,18 @@ export async function runSteps<A extends ChecklistAdapters>(
       say(line(s.id, "not on this route"));
       continue;
     }
-    // a memory "yes" given now runs even over a recorded answer
-    const answered = s.id === MEMORY_STEP_ID && r.memory === true;
+    if (memoryUnasked && (s.id === MEMORY_STEP_ID || s.id === MEMORY_KEYS_STEP_ID)) {
+      say(line(s.id, "not offered, and no answer on record: left as it is"));
+      continue;
+    }
+    // a memory answer given now runs even over a recorded one: a yes sets
+    // memory up, and a no tells the daemon it is off (`[openviking] enabled
+    // = false`) before runSwitchOn stops the engine, so a daemon never
+    // watches a stopped engine as a failed one
+    const answered = s.id === MEMORY_STEP_ID && r.memory !== null;
     if (s.status === "done" && !EVERY_TIME.has(s.id) && !answered) {
       say(line(s.id, "already done"));
+      if (s.id === BRINGUP_STEP_ID) started = true;
       continue;
     }
     r.progress?.(`${s.title}…`);
@@ -444,6 +516,7 @@ export async function runSteps<A extends ChecklistAdapters>(
     }
     if (!res.ok) return failed(s.id, s.title, res.failures.join("; ") || "it did not finish");
     say(line(s.id, res.checks.map((c) => c.detail).join("; ") || "done"));
+    if (s.id === BRINGUP_STEP_ID) started = true;
   }
   if (memoryWaits) return phaseB();
   return { ok: true };
@@ -465,23 +538,41 @@ export async function runSwitchOn<A extends ChecklistAdapters>(
     r.progress?.(s);
   };
   const walked = await runSteps({ ...r, memory: r.answers.memory }, steps);
-  if (!walked.ok) {
-    const dry = r.dryRun();
-    return { ok: false, live: dry === null ? null : !dry, detail: walked.detail, steps };
-  }
+  // Memory the person left off is kept off whether the walk finished or not:
+  // a bring-up that started it before a later step failed must not leave it
+  // running.
   if (r.answers.memory === false) {
     const stopped = await r.stopMemory();
     say(line("memory", stopped.ok ? "kept off" : `could not be kept off: ${stopped.detail}`));
   }
+  if (!walked.ok) {
+    const dry = r.dryRun();
+    return {
+      ok: false,
+      started: walked.started,
+      live: dry === null ? null : !dry,
+      detail: walked.started
+        ? `Auto-review started, but a step after it did not finish: ${walked.detail}`
+        : walked.detail,
+      steps,
+    };
+  }
   const dry = r.dryRun();
   if (dry === false) {
     say(line(GO_LIVE_STEP_ID, "already live"));
-    return { ok: true, live: true, detail: "Auto-review is on and posts live.", steps };
+    return {
+      ok: true,
+      started: true,
+      live: true,
+      detail: "Auto-review is on and posts live.",
+      steps,
+    };
   }
   if (dry === null) {
     steps.push(line(GO_LIVE_STEP_ID, "unknown: the config's dry_run cannot be read"));
     return {
       ok: false,
+      started: true,
       live: null,
       detail:
         "Auto-review started, but whether it posts live is unknown: the config cannot be read.",
@@ -491,6 +582,7 @@ export async function runSwitchOn<A extends ChecklistAdapters>(
   say(line(GO_LIVE_STEP_ID, "not yet: auto-review is in dry-run"));
   return {
     ok: true,
+    started: true,
     live: false,
     detail:
       "Auto-review is on in dry-run: it reviews, and posts nothing yet. Going live is its own step: one review you read, then one more confirm.",
@@ -538,17 +630,9 @@ export async function runGoLive<A extends ChecklistAdapters>(
 // ---- the real adapters -----------------------------------------------------
 
 /** A process runner for the steps (a minute per call; the long pulls stream
- * through the steps' own runner). */
-export const stepRunner: ProcessRunner = {
-  run: (cmd, args) =>
-    new Promise((resolve) => {
-      execFile(cmd, args, { timeout: 60_000, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
-        const code = err === null ? 0 : typeof err.code === "number" ? err.code : 1;
-        resolve({
-          code,
-          stdout: String(stdout),
-          stderr: err && !stderr ? String(err.message) : String(stderr),
-        });
-      });
-    }),
-};
+ * through the steps' own runner). A timeout or a spawn error says so in the
+ * result (timedOut / noExitCode) rather than passing for the program's exit 1. */
+export const stepRunner: ProcessRunner = execFileRunner(execFile, {
+  timeoutMs: 60_000,
+  maxBuffer: 16 << 20,
+});

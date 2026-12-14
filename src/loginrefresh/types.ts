@@ -1,6 +1,10 @@
 // The refresher's published state. Its own module, so `src/state.ts` can type
 // the heartbeat block without importing the supervisor.
 
+/** The refresh margin beyond pi's window, in minutes, when none is configured
+ * (`[login_refresh] margin_min` and the refresher's own env default). */
+export const DEFAULT_LOGIN_MARGIN_MIN = 90;
+
 /** An OAuth entry the refresher left alone, and why. */
 export interface LoginRefreshSkip {
   provider: string;
@@ -28,6 +32,12 @@ export interface LoginRefreshFileStatus {
   paused: boolean;
   /** The last time the refresher looked at the login, ISO. */
   checked_at: string | null;
+  /** The last time a look found the stored logins different from the look
+   * before it (a login written over them, a re-login), ISO; null until one
+   * did. The refresher's own refreshes are `last_refresh`, never this. A look
+   * that finds the logins as they were is not a change. Absent in a file an
+   * older refresher wrote. */
+  login_changed_at?: string | null;
   /** The due OAuth entries the last look did not refresh, each with its
    * reason (a provider with no OAuth flow to refresh it with). Empty when it
    * skipped none; absent in a file an older refresher wrote. */

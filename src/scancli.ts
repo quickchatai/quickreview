@@ -46,11 +46,11 @@
 // its own (src/setup/scanbuild.ts `SCAN_MODEL_ENV`).
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { join } from "node:path";
-import { loadConfig, sandboxRoot, type ScanSandboxConfig } from "./config.js";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
+import { sandboxRoot, type ScanSandboxConfig } from "./config.js";
 import { stateHome } from "./install.js";
 import { oneShotConfigFile } from "./homes.js";
-import { mountedCheckout, scanEnv } from "./scanenv.js";
+import { mountedCheckout, scanEnv, scanOwnConfig } from "./scanenv.js";
 import {
   IN_SANDBOX_ENV,
   SCANBOX,
@@ -58,6 +58,7 @@ import {
   STARTED_FILE_ENV,
   askOnLogin,
   renderDoctor,
+  scanConfigSource,
   writeStartedFile,
   type DoctorReport,
   type DoctorRoute,
@@ -66,7 +67,7 @@ import { SCAN_MODEL_ENV, loadScanConfig } from "./setup/scanbuild.js";
 import type { DockerRunner } from "./tui/companion.js";
 import type { ScanRouteAnswer } from "./engine/caserunner-sdk.js";
 import {
-  SCAN_AUTH_SRC_ENV,
+  scanLoginIsCompanions,
   scanProviders,
   specProvider,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
@@ -248,8 +249,8 @@ export interface ScanRouteWorld {
   say?: (line: string) => void;
 }
 
-/** How a sandboxed scan's login is signed in: the companion's pi, which is
- * the only login the scan sandbox reads. */
+/** How the companion's login, which the clone route's scan sandbox reads, is
+ * signed in. */
 const SANDBOX_LOGIN = "qcr scan login";
 
 /**
@@ -367,7 +368,9 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
     }
     // A driver's route is the one its cases are handed.
     if (ask.run && answer.result.ok) w.resolved.route = answer.result.route;
-    return routed(answer, Boolean(w.env[SCAN_AUTH_SRC_ENV]?.trim()));
+    // Read in this process over a mounted login: the companion's names its
+    // own way in; the release wrapper's is `qcr login`'s, as a host scan's.
+    return routed(answer, scanLoginIsCompanions(w.env));
   };
 }
 
@@ -485,6 +488,7 @@ export { checkoutOf, mountedCheckout, scanEnv, scanTranscriptsDir, toplevelOf } 
 
 /** The child the launch needs — `child_process.spawn`'s, narrowed. */
 interface DriverChild {
+  readonly pid?: number | undefined;
   on(event: "message", f: (m: unknown) => void): unknown;
   on(event: "error", f: (err: Error) => void): unknown;
   on(event: "exit", f: (code: number | null) => void): unknown;
@@ -493,11 +497,41 @@ interface DriverChild {
   kill(signal?: NodeJS.Signals): boolean;
 }
 
+/** The env a scan reads as paths that resolve against the cwd. A home
+ * override (`QCR_CONFIG_HOME`, `QCR_STATE_HOME`, the XDG dirs) is not among
+ * them: it is read only when absolute, wherever the process stands. */
+const CWD_PATH_ENV = [
+  "QCR_ROOT",
+  "QCR_CONFIG",
+  "QCR_REVIEWED_REPO",
+  "QCR_TRACKER_DIR",
+  "QC_SECRETS_DIR",
+] as const;
+
+/** `env` with each relative `CWD_PATH_ENV` value made absolute against
+ * `cwd`: the paths mean in a process standing elsewhere what they meant
+ * here. A value starting with `~` is a home path its reader expands, and is
+ * handed on as it is. */
+function absolutePathEnv(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const name of CWD_PATH_ENV) {
+    const v = env[name]?.trim();
+    if (v && !isAbsolute(v) && !v.startsWith("~")) out[name] = resolvePath(cwd, v);
+  }
+  return out;
+}
+
 /** Launch the foreground driver detached — this CLI again, under the same
  * node flags, from the app root, its output appended to the driver log
  * (rotated past `logMax`) — and resolve once it says it started (or
  * refused). A driver that exits first, or stays silent past `timeoutMs` (it
- * is then stopped), is a refusal. */
+ * is then stopped), is a refusal.
+ *
+ * The driver is a host driver, so it is told `--sandbox host`: a config that
+ * says "docker" would otherwise send its route to the sandbox and refuse the
+ * host model this launch's plan showed. It stands in the app root, not in
+ * `launchCwd` (this process's), so the env's relative paths are made
+ * absolute against `launchCwd` first (`absolutePathEnv`). */
 export function detachDriver(
   env: NodeJS.ProcessEnv,
   home: string,
@@ -508,11 +542,14 @@ export function detachDriver(
     script?: string;
     timeoutMs?: number;
     logMax?: number;
+    /** Where this launch stands (default this process's cwd). */
+    launchCwd?: string;
   } = {},
 ): ScanCliDeps["detach"] {
   const spawnFn = opts.spawn ?? ((c, a, o) => spawn(c, a, o));
   const timeoutMs = opts.timeoutMs ?? DETACH_TIMEOUT_MS;
   const logMax = opts.logMax ?? DRIVER_LOG_MAX;
+  const driverEnv = absolutePathEnv(env, opts.launchCwd ?? process.cwd());
   return (argv) =>
     new Promise((resolve) => {
       const prepared = prepareDriverLog(home, logMax);
@@ -542,14 +579,16 @@ export function detachDriver(
             opts.script ?? process.argv[1]!,
             "scan",
             ...argv,
+            "--sandbox",
+            "host",
             "--foreground",
             "--json",
           ],
           {
-            cwd: env.QCR_ROOT?.trim() || sandboxRoot(),
+            cwd: driverEnv.QCR_ROOT?.trim() || sandboxRoot(),
             detached: true,
             stdio: ["ignore", fd, fd, "ipc"],
-            env,
+            env: driverEnv,
           },
         );
       } catch (err) {
@@ -577,11 +616,16 @@ export function detachDriver(
         resolve(o);
       };
       const timer = setTimeout(() => {
-        child.kill("SIGTERM");
+        // A signal that did not go is said, never taken for a stop.
+        const signalled = child.kill("SIGTERM");
         done({
           ok: false,
           errors: [
-            `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — it was stopped; see ${log}`,
+            `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — ` +
+              (signalled
+                ? "it was stopped"
+                : `it could not be signalled to stop, and may still be running (pid ${child.pid ?? "?"})`) +
+              `; see ${log}`,
           ],
         });
       }, timeoutMs);
@@ -840,21 +884,18 @@ async function sandboxPorts(
     { buildScanImage, dockerDetach, effectiveSandbox, scanDoctor, scanLoginRoute },
     companion,
     { appStamp },
-    install,
     cfgMod,
   ] = await Promise.all([
     import("./scanbox.js"),
     import("./tui/companion.js"),
     import("./appstamp.js"),
-    import("./install.js"),
     import("./config.js"),
   ]);
-  let cfg: ReturnType<typeof loadConfig> | null = null;
-  try {
-    cfg = loadConfig();
-  } catch {
-    // No readable config: the sandbox defaults; a start then refuses for it.
-  }
+  const appRoot = env.QCR_ROOT?.trim() || sandboxRoot();
+  // The install's own config, as the scan reads it (never the daemon's
+  // loader, whose Slack token check would put a valid config on the
+  // defaults). None: the sandbox defaults.
+  const cfg = scanOwnConfig(env, appRoot);
   const base = cfg?.scan_sandbox ?? {
     ...cfgMod.SCAN_SANDBOX_DEFAULTS,
     pihome_volume: cfgMod.COMPANION_DEFAULTS.pihome_volume,
@@ -873,7 +914,6 @@ async function sandboxPorts(
     exists: (p) => existsSync(p),
     docker,
   });
-  const appRoot = env.QCR_ROOT?.trim() || sandboxRoot();
   const reviewedRepo = mountedCheckout(env);
   // The route a scan here would run on, as a plan asks it: nobody is asked
   // anything, and nothing is remembered. Unknown when it cannot be asked.
@@ -900,10 +940,8 @@ async function sandboxPorts(
           sandbox,
           reviewedRepo,
           appRoot,
-          configSource: () => {
-            const located = install.locateConfig({ env });
-            return existsSync(located.path) ? located.path : undefined;
-          },
+          // The config the host's scan reads, the shipped defaults included.
+          configSource: () => scanConfigSource(env, appRoot),
           // The logins the launch judges: those of the route the driver
           // inside will resolve (under the same `--model`), asked of the scan
           // image. Unknown: the whole login is judged.

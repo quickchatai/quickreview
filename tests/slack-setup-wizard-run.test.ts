@@ -5,7 +5,7 @@
 // polling Slack on the default answer of a [Y/n] question.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,9 +46,11 @@ globalThis.fetch = async (url) => {
 function runWizard(
   stdin: string,
   botToken = "xoxb-1-2-stub",
+  configText?: string,
 ): Promise<{ code: number; out: string }> {
   const config = join(dir, "config.toml");
-  copyFileSync(join(root, "tests/fixtures/config.toml"), config);
+  if (configText === undefined) copyFileSync(join(root, "tests/fixtures/config.toml"), config);
+  else writeFileSync(config, configText);
   const secrets = join(dir, "secrets");
   mkdirSync(secrets, { recursive: true });
   writeFileSync(join(secrets, "slack_bot_token"), botToken);
@@ -84,6 +86,37 @@ describe("collect-slack-secrets: input that runs out", () => {
     expect(out).toContain("Step 8");
     expect(out).toContain("./scripts/deploy.sh release <version>");
     expect(out).not.toContain("deploy.sh rebuild");
+  });
+
+  // MUTATION: leave `membership` out of the finalChecks call — the run calls
+  // the setup complete for a channel the bot is not in, and this fails.
+  it("does not call the setup complete for the channel it found the bot outside of", async () => {
+    const { out } = await runWizard("n\n\nC0ABCDEFG\n");
+    expect(out).toMatch(/✘\S* the bot is a member of the channel/);
+    expect(out).not.toContain("Slack setup is complete.");
+    expect(out).toContain("not ready yet");
+  });
+
+  // MUTATION: drop the provision line from the closing instructions — this fails.
+  it("names provision, the step that carries the tokens to the VM, before the release", async () => {
+    const { out } = await runWizard("n\n\nC0ABCDEFG\n");
+    const provision = out.indexOf("./scripts/deploy.sh provision");
+    expect(provision).toBeGreaterThan(out.indexOf("Step 8"));
+    expect(provision).toBeLessThan(out.indexOf("./scripts/deploy.sh release <version>"));
+    expect(out).toContain("copies the Slack tokens to the VM");
+  });
+
+  // MUTATION: delete the [slack] check after the config is read — the run
+  // walks through every step and dies in step 6, and this fails.
+  it("refuses a config with no [slack] section before asking for anything", async () => {
+    const configText = '[github]\nrepo = "o/r"\n';
+    const { code, out } = await runWizard("n\n\nC0ABCDEFG\n", undefined, configText);
+    expect(code).toBe(1);
+    expect(out).toContain("has no [slack] section");
+    expect(out).toContain("config.example.toml");
+    expect(out).not.toContain("Step 1");
+    expect(out).not.toContain("paste the bot token");
+    expect(readFileSync(join(dir, "config.toml"), "utf8")).toBe(configText);
   });
 
   it("does not keep a whitespace-only token file as present", async () => {

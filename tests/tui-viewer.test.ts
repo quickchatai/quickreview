@@ -15,11 +15,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { TUI_DEFAULTS, type TuiConfig } from "../src/config.js";
+import { piHeader } from "../src/tui/board.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { liveListArgv, liveReadArgv } from "../src/tui/remote.js";
 import { TranscriptViewer, paneSurface, surfaceSession, wrapRow } from "../src/tui/viewer.js";
 import { eventsFromSession, mkReplayRoot, replay, type Replayed } from "./helpers/live-replay.js";
 import { stateDirRunner } from "./helpers/live-state-runner.js";
+import { readLiveEvents } from "@quickchatai/pi-quickreview/src/live/events.js";
+import { projectRoundProgress } from "@quickchatai/pi-quickreview/src/live/projection.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "tui-viewer-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -271,6 +274,27 @@ describe("TranscriptViewer — a hand-written round", () => {
     }
   });
 
+  // A line's envelope can parse while its body is malformed. The read has
+  // already moved past the batch, so a throw here lost every later event of
+  // it for good. MUTATION: drop the try/catch around `this.one(e)` in
+  // LogState.ingest — this fails.
+  it("a malformed event body is named and skipped; the rest of the read still shows", async () => {
+    const root = ROOT("malformed");
+    put(
+      root,
+      "pr-7/r1/main.jsonl",
+      line(1, { type: "message_start", role: "user", text: "the order" }) +
+        line(2, { type: "tool_update", id: "t", tool: "lens", n: 1 }) +
+        line(3, { type: "message_start", role: "user", text: "after the bad line" }),
+    );
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    const lines = text(v.view(7)!.lines).join("\n");
+    expect(lines).toContain("> the order");
+    expect(lines).toContain("(unreadable tool_update event #2 skipped)");
+    expect(lines).toContain("> after the bad line");
+  });
+
   it("wraps to the pane width", async () => {
     const root = ROOT("wide");
     put(
@@ -386,15 +410,26 @@ describe("TranscriptViewer — a hand-written round", () => {
   it("a progress row picks its lens: the nth run of that lens the main log named", async () => {
     const { v } = viewerOver(fixture("rows"));
     await v.refresh(7);
-    expect(v.selectLens(7, "pass-security", 1)).toBe(true);
+    expect(v.selectLens(7, 1, "pass-security", 1)).toBe(true);
     await v.refresh(7);
     expect(text(v.view(7)!.lines).join("\n")).toContain("second lens speaking");
-    expect(v.selectLens(7, "pass-security", 0)).toBe(true);
+    expect(v.selectLens(7, 1, "pass-security", 0)).toBe(true);
     await v.refresh(7);
     expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
     // a lens the round never started has no transcript to show
-    expect(v.selectLens(7, "pass-tests", 0)).toBe(false);
+    expect(v.selectLens(7, 1, "pass-tests", 0)).toBe(false);
     expect(v.view(7)!.viewer?.stream).toBe("pass-security--deep");
+    // nor a run of a lens the main log has not named: never another run instead
+    // (MUTATION: fall back to `runs.at(-1)` again — the third run opens the
+    // second's transcript, red)
+    expect(v.selectLens(7, 1, "pass-security", 2)).toBe(false);
+    await v.refresh(7);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
+    // a row of another round picks nothing in the round the viewer shows
+    // (MUTATION: drop the round check from selectLens — r2's second run opens
+    // r1's, red)
+    expect(v.selectLens(7, 2, "pass-security", 1)).toBe(false);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
   });
 
   it("follows the newest round, and a past round stays pinned and is read no more", async () => {
@@ -568,6 +603,94 @@ describe("TranscriptViewer — selfimprove src-tui-9", () => {
     expect(shown(v.view(7))).toEqual(parked);
   });
 
+  // d8a14a7a127d: an empty listing used to count as "never listed", so a PR
+  // with no transcript (or a round with no logs yet) listed the box on every
+  // refresh instead of every few seconds.
+  it("a PR with no transcript, or a round with no logs, is listed on the throttle too", async () => {
+    const roots = {
+      "no directory": ROOT("no-dir"),
+      "no round": ROOT("no-round"),
+      "an empty round": ROOT("empty-round"),
+    };
+    mkdirSync(join(roots["no round"], "state", "live", "pr-7"), { recursive: true });
+    mkdirSync(join(roots["an empty round"], "state", "live", "pr-7", "r1"), { recursive: true });
+    for (const [what, root] of Object.entries(roots)) {
+      const { v, runner } = viewerOver(root);
+      await v.refresh(7);
+      const first = lists(runner.calls).length;
+      await v.refresh(7);
+      await v.refresh(7);
+      expect(lists(runner.calls).length, what).toBe(first);
+      clock += 4_000;
+      await v.refresh(7);
+      expect(lists(runner.calls).length, what).toBe(first * 2);
+    }
+  });
+
+  it("stepping onto another round lists it at once, whatever the clock says", async () => {
+    const root = fixture("step-lists");
+    put(root, "pr-7/r2/main.jsonl", mainLog(2));
+    const { v, runner } = viewerOver(root);
+    await v.refresh(7);
+    v.stepRound(7, -1);
+    runner.calls.length = 0;
+    await v.refresh(7);
+    expect(lists(runner.calls).map((c) => c.at(-1)!.split("/").at(-1))).toEqual(["pr-7", "r1"]);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 1, streams: 3 });
+  });
+
+  // 589df815763d: a round whose log listing failed showed `main` alone (or the
+  // previous round's lenses) as a known inventory. Unread is unknown.
+  it("a round whose log listing failed shows an unknown stream count, never a guessed one", async () => {
+    const root = fixture("files-unread");
+    const inner = stateDirRunner(root);
+    let down = true;
+    const v = new TranscriptViewer(
+      TUI_DEFAULTS,
+      async (h, a, o) =>
+        down && a[0] === "ls" && /\/r\d+$/.test(a.at(-1)!)
+          ? { ok: false, stdout: "", stderr: "ls: Permission denied", code: 2 }
+          : inner.ssh(h, a, o),
+      () => {},
+      0,
+      () => clock,
+    );
+    v.setViewport({ cols: 60, rows: 6 });
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 1, stream: "main", streamIndex: 1 });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    expect(stripAnsi(piHeader(7, v.view(7)))).toContain("main (1/?)");
+    // `]` has no inventory to step through: it stays on main.
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("main");
+
+    down = false;
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer?.streams).toBe(3);
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("pass-security--deep");
+
+    // A later failure keeps the last names it read, but not the claim that
+    // they are current.
+    down = true;
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ stream: "pass-security--deep", streamIndex: 2 });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    expect(stripAnsi(piHeader(7, v.view(7)))).toContain("(2/?)");
+
+    // A newly followed round whose listing failed never borrows the old
+    // round's lenses (its main log names L1 and L2 as well).
+    put(root, "pr-7/r2/main.jsonl", mainLog(2));
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 2, stream: "main" });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("main");
+  });
+
   it("the log cache stays bounded across visited rounds, main logs included", async () => {
     const root = ROOT("bounded");
     for (let r = 1; r <= 12; r++) put(root, `pr-7/r${r}/main.jsonl`, rows(1, 2));
@@ -582,5 +705,210 @@ describe("TranscriptViewer — selfimprove src-tui-9", () => {
     )!.logs;
     expect(logs.size).toBeLessThanOrEqual(8);
     expect(text(v.view(7)!.lines).join("\n")).toContain("row 2");
+  });
+});
+
+describe("TranscriptViewer — selfimprove b5-p12", () => {
+  const rows = (from: number, to: number): string =>
+    Array.from({ length: to - from + 1 }, (_, i) =>
+      line(from + i, { type: "message_start", role: "user", text: `row ${from + i}` }),
+    ).join("");
+  const shown = (view: ReturnType<TranscriptViewer["view"]>, height = 6): string[] =>
+    text(view!.lines)
+      .slice(0, view!.lines.length - view!.offset)
+      .slice(-height);
+  type Inside = { prs: Map<number, { logs: Map<string, object> }> };
+
+  // cfb99db5b661
+  it("a long log read once keeps only the rows it can show, not the ones the cap dropped", async () => {
+    const root = ROOT("evicted");
+    put(root, "pr-7/r1/main.jsonl", rows(1, 4100));
+    put(root, "pr-7/r2/main.jsonl", rows(1, 2));
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    v.stepRound(7, -1);
+    await v.refresh(7); // r1, read once and final: it is never ingested again
+    expect(text(v.view(7)!.lines).at(-1)).toContain("row 4100");
+    const log = (v as unknown as Inside).prs.get(7)!.logs.get("1/main.jsonl")!;
+    // Every row the cached log holds, in any field: no more than its cap.
+    // (MUTATION: keep the dropped rows on the log again — 4100, red)
+    const held = Object.values(log)
+      .filter((x): x is unknown[] => Array.isArray(x))
+      .reduce((n, a) => n + a.length, 0);
+    expect(held).toBeLessThanOrEqual(4000);
+  });
+
+  /** A round whose lens call names its two `pass-security` runs one line at a
+   * time, in the order `named` gives (slot, id); L1 and L2 have logs. */
+  function slotted(name: string, named: Array<[slot: number, id: string]>): string {
+    const root = ROOT(name);
+    const bodies: Array<Record<string, unknown>> = [
+      { type: "session_start", stream: "main", key: "pr-7", round: 1, pr: 7, session: "s7" },
+      { type: "agent_start" },
+      {
+        type: "tool_start",
+        id: "t1",
+        tool: "lens",
+        executions: [{ agent: "pass-security--deep" }, { agent: "pass-security--deep" }],
+      },
+      ...named.map(([slot, id]) => ({
+        type: "tool_update",
+        id: "t1",
+        tool: "lens",
+        n: 2,
+        results: [
+          {
+            slot,
+            agent: "pass-security--deep",
+            id,
+            progress: { status: "running", tool_count: 1 },
+          },
+        ],
+      })),
+    ];
+    put(root, "pr-7/r1/main.jsonl", bodies.map((b, i) => line(i + 1, b)).join(""));
+    put(root, "pr-7/r1/lens-L1.jsonl", lensLog("L1", 1, "slot zero speaking"));
+    put(root, "pr-7/r1/lens-L2.jsonl", lensLog("L2", 1, "slot one speaking"));
+    return root;
+  }
+
+  /** The executions the board's progress panel numbers, in its order. */
+  const panelOrder = (root: string): Array<string | undefined> =>
+    projectRoundProgress(
+      readLiveEvents(join(root, "state/live/pr-7/r1/main.jsonl")).events,
+    )!.snapshot!.agents.map((a) => a.execution_id);
+
+  // eb2d6b12ce23
+  it("a progress row picks the run in its own slot, whichever run the log named first", async () => {
+    const root = slotted("slot-order", [
+      [1, "L2"],
+      [0, "L1"],
+    ]);
+    // The panel's first pass-security row is slot 0's execution.
+    expect(panelOrder(root)).toEqual(["t1:pass-security--deep", "t1:pass-security--deep#2"]);
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    expect(v.selectLens(7, 1, "pass-security", 0)).toBe(true);
+    await v.refresh(7);
+    // (MUTATION: index the runs by first appearance again — slot one's, red)
+    expect(text(v.view(7)!.lines).join("\n")).toContain("slot zero speaking");
+    expect(v.selectLens(7, 1, "pass-security", 1)).toBe(true);
+    await v.refresh(7);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("slot one speaking");
+  });
+
+  // 99a2d05f5a97
+  it("a row whose run no line has named picks nothing — never a named sibling in its place", async () => {
+    const root = slotted("unnamed-slot", [[1, "L2"]]);
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    // slot 0 started (the panel paints it running) but its run is not named yet
+    // (MUTATION: index among the named runs only — slot one's run, red)
+    expect(v.selectLens(7, 1, "pass-security", 0)).toBe(false);
+    expect(v.view(7)!.viewer?.stream).toBe("main");
+    expect(v.selectLens(7, 1, "pass-security", 1)).toBe(true);
+    await v.refresh(7);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("slot one speaking");
+  });
+
+  // cd2246396fa2
+  it("a CR or CRLF in streamed or whole assistant text starts a row; no row holds a line break", async () => {
+    const root = ROOT("crlf");
+    put(
+      root,
+      "pr-7/r1/main.jsonl",
+      [
+        { type: "message_start", role: "assistant" },
+        { type: "message_delta", text: "first\r\nsecond\r" },
+        // the CRLF split across two deltas: its LF opens no empty row
+        { type: "message_delta", text: "\nthird\rfourth" },
+        { type: "message_end", role: "assistant", text: "first\r\nsecond\r\nthird\rfourth" },
+        { type: "message_start", role: "assistant" },
+        { type: "message_end", role: "assistant", text: "end one\r\nend two" },
+      ]
+        .map((b, i) => line(i + 1, b))
+        .join(""),
+    );
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    const lines = text(v.view(7)!.lines);
+    expect(lines.filter((l) => /[\r\n]/.test(l))).toEqual([]);
+    expect(lines).toEqual([
+      "    first",
+      "    second",
+      "    third",
+      "    fourth",
+      "    end one",
+      "    end two",
+    ]);
+  });
+
+  // 2f1bddc1336f
+  it("a window parked at the top stays full when the cap drops the rows above it", async () => {
+    const root = ROOT("top-cap");
+    const path = put(root, "pr-7/r1/main.jsonl", rows(1, 4000));
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    expect(v.setOffset(7, 10_000)).toBe(4000 - 6);
+    appendFileSync(path, rows(4001, 4010));
+    await v.refresh(7);
+    // (MUTATION: clamp the view's offset to `lines.length - 1` again — one row, red)
+    const window = shown(v.view(7));
+    expect(window).toHaveLength(6);
+    expect(window[0]).toContain("row 11");
+    expect(v.offsetFor(7)).toBe(4000 - 6);
+    // a scroll down from there moves at once: it starts from the painted offset
+    expect(v.scroll(7, -1)).toBe(4000 - 6 - 3);
+    // and a taller pane parked at the top is full as well
+    v.setOffset(7, 10_000);
+    v.setViewport({ cols: 60, rows: 10 });
+    expect(shown(v.view(7), 10)).toHaveLength(10);
+  });
+
+  // b273bcb68f05
+  it("a past round whose turn never settled is not labelled running", async () => {
+    const root = ROOT("cut-off");
+    put(root, "pr-7/r1/main.jsonl", mainLog(1, { settle: false }));
+    const { v } = viewerOver(root, { now: () => clock });
+    await v.refresh(7);
+    expect(v.view(7)!.viewer?.live).toBe(true); // the newest round: its turn may still run
+    put(root, "pr-7/r2/main.jsonl", mainLog(2));
+    clock += 10_000;
+    await v.refresh(7);
+    v.stepRound(7, -1);
+    await v.refresh(7); // the catch-up read: r1 is final now
+    expect(v.view(7)!.viewer).toMatchObject({ round: 1, atLatest: false });
+    // (MUTATION: report `running` of a final log again — true, red)
+    expect(v.view(7)!.viewer?.live).toBeUndefined();
+  });
+
+  // bf981ac5ee04
+  it("a stream key at either end, or a click on the shown lens, keeps the scroll position", async () => {
+    const root = ROOT("edge-keys");
+    put(root, "pr-7/r1/main.jsonl", mainLog(1) + rows(20, 49));
+    put(root, "pr-7/r1/lens-L1.jsonl", lensLog("L1", 1, "first lens speaking"));
+    put(root, "pr-7/r1/lens-L2.jsonl", lensLog("L2", 1, "second lens speaking") + rows(3, 32));
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    expect(v.scroll(7, 1)).toBe(3);
+    // (MUTATION: drop the shown-stream return from pickStream — 0, red)
+    v.stepStream(7, -1); // `[` on main: there is no earlier stream
+    expect(v.view(7)!.viewer?.stream).toBe("main");
+    expect(v.offsetFor(7)).toBe(3);
+
+    v.stepStream(7, 1);
+    v.stepStream(7, 1);
+    await v.refresh(7);
+    expect(v.view(7)!.viewer?.streamIndex).toBe(3);
+    expect(v.scroll(7, 1)).toBe(3);
+    v.stepStream(7, 1); // `]` on the last lens
+    expect(v.view(7)!.viewer?.streamIndex).toBe(3);
+    expect(v.offsetFor(7)).toBe(3);
+    // a click on the row of the lens already shown picks it again, in place
+    expect(v.selectLens(7, 1, "pass-security", 1)).toBe(true);
+    expect(v.offsetFor(7)).toBe(3);
+    // a real change of stream still starts at its tail
+    v.stepStream(7, -1);
+    expect(v.offsetFor(7)).toBe(0);
   });
 });

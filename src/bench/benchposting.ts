@@ -27,6 +27,7 @@
 // `placePosted` pairs it with, one to one: cutting a comment marks ITS entry,
 // never a neighbour's, and a comment with none gets a synthesised entry.
 import { commentsEnvelope } from "./artifacts.js";
+import { readJsonValue } from "./publication.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -60,6 +61,7 @@ import {
   bareTag,
   isSecurityFinding,
   isStateFinding,
+  SEVERITIES,
   stripSanctionedTags,
 } from "@quickchatai/pi-quickreview/src/severity.js";
 import {
@@ -104,7 +106,7 @@ interface Item {
   lens?: string;
 }
 
-const SEV_TAIL = /_\s*(P[0-3]|nit)\s*·\s*confidence/i;
+const SEV_TAIL = new RegExp(`_\\s*(${SEVERITIES.join("|")})\\s*·\\s*confidence`, "i");
 /** The trailer's lens: `_P1 · confidence 0.80 · lens pass-x_`. */
 const LENS_TAIL = /·\s*lens\s+([^_\n]+?)\s*_\s*$/m;
 
@@ -219,19 +221,22 @@ export function policeBenchOutput(args: {
   /** The PR's per-file patches, when known: within one severity the budget
    * then prefers an item on a changed line, as production posting does. */
   patches?: Record<string, string>;
+  /** `[review] quiet`: the quiet backstop, as production posting applies it
+   * (postingpolicy.ts `quietWithholdWord`). */
+  quiet?: boolean;
 }): { comments: unknown[]; reviewMd: string; record: unknown; report: BenchPostingReport } {
   const { policy } = args;
   const runs = args.patches ? runsByPath(args.patches) : undefined;
-  const rawRows = commentsEnvelope(args.comments);
+  const rawRows = commentsEnvelope(args.comments) ?? [];
   const record =
     typeof args.record === "object" && args.record !== null && !Array.isArray(args.record)
       ? (structuredClone(args.record) as Record<string, unknown>)
       : null;
-  const entries: Array<Record<string, unknown>> = Array.isArray(record?.["findings"])
-    ? (record["findings"] as unknown[]).filter(
-        (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
-      )
-    : [];
+  // The entries `recordPostsPartialChain` read, the legacy `candidates`
+  // spelling included; written back as `findings`, as the renderer shapes them.
+  const entries: Array<Record<string, unknown>> = ((record && recordEntries(record)) ?? []).filter(
+    (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
+  );
   const posted = entries.filter((e) => entryDisposition(e) === "posted");
   const keys = recordPostingKeys(entries);
 
@@ -317,6 +322,7 @@ export function policeBenchOutput(args: {
         : {}),
     }),
     policy,
+    { quiet: args.quiet === true },
   );
   const kept = new Set(sel.kept);
 
@@ -346,6 +352,7 @@ export function policeBenchOutput(args: {
         line: item.line,
         lens: "unknown",
         severity: item.severity,
+        side: item.side,
         disposition: "withheld",
         word,
         reason: `${withheldReason(word)} The session posted it without a findings-record entry: ${item.title}`,
@@ -414,14 +421,6 @@ export function policeBenchOutput(args: {
   };
 }
 
-function readJsonOr(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return undefined;
-  }
-}
-
 /** Does a findings record mark a partial exploit chain posted
  * (secevidence.ts `isPartialChain`, read as reviewrender.ts
  * `partialChainEntry` reads it)? */
@@ -442,15 +441,19 @@ export function recordPostsPartialChain(record: unknown): boolean {
  * profile's own when it sets one; under the default policy, the default —
  * whose one cut is a posted partial chain, never posted under any policy or
  * none — only when the case's findings record marks one posted, so every
- * other default-policy case is scored exactly as the session wrote it. Null
- * when there is nothing to enforce.
+ * other default-policy case is scored exactly as the session wrote it. Under
+ * `[review] quiet` there is always something to enforce (the quiet backstop
+ * rides beside whatever policy this returns). Null when there is nothing to
+ * enforce.
  */
 export function benchPolicyToEnforce(
   caseDir: string,
   policy: PostingPolicy | undefined,
+  quiet = false,
 ): PostingPolicy | null {
   if (policy !== undefined && !isDefaultPosting(policy)) return policy;
-  return recordPostsPartialChain(readJsonOr(join(caseDir, CASE_FILES.findings)))
+  if (quiet) return { ...DEFAULT_POSTING_POLICY };
+  return recordPostsPartialChain(readJsonValue(join(caseDir, CASE_FILES.findings)))
     ? { ...DEFAULT_POSTING_POLICY }
     : null;
 }
@@ -459,24 +462,28 @@ export function benchPolicyToEnforce(
  * Apply the policy to one case dir, in place: the session's files move to
  * `POLICED_ORIGINALS`, the policed ones take their names, and the report goes
  * to `posting-policy.json`. Null when the session wrote no comments file, or
- * one that does not parse (nothing to police — the case scores as it stands).
+ * one that does not parse or is in neither accepted envelope (nothing to
+ * police — the case scores as it stands).
  */
 export function enforceBenchPosting(
   caseDir: string,
   policy: PostingPolicy,
   patches?: Record<string, string>,
+  /** `[review] quiet`: the quiet backstop beside the policy. */
+  opts: { quiet?: boolean } = {},
 ): BenchPostingReport | null {
   const cPath = join(caseDir, CASE_FILES.comments);
   if (!existsSync(cPath)) return null;
-  // A comments file that does not parse is left as the session wrote it, so
-  // the case reads as unparseable output — never rewritten as an empty review.
-  const comments = readJsonOr(cPath);
-  if (comments === undefined) return null;
+  // A comments file that does not parse, or parses to neither accepted
+  // envelope, is left as the session wrote it, so the case reads as
+  // unreadable output — never rewritten as an empty review.
+  const comments = readJsonValue(cPath);
+  if (commentsEnvelope(comments) === null) return null;
   const rPath = join(caseDir, CASE_FILES.review);
   const fPath = join(caseDir, CASE_FILES.findings);
   const reviewMd = existsSync(rPath) ? readFileSync(rPath, "utf8") : "";
-  const record = readJsonOr(fPath);
-  const outcome = readJsonOr(join(caseDir, CASE_FILES.outcome)) as
+  const record = readJsonValue(fPath);
+  const outcome = readJsonValue(join(caseDir, CASE_FILES.outcome)) as
     Record<string, unknown> | undefined;
   const out = policeBenchOutput({
     comments,
@@ -488,6 +495,7 @@ export function enforceBenchPosting(
     },
     policy,
     ...(patches ? { patches } : {}),
+    ...(opts.quiet === true ? { quiet: true } : {}),
   });
   renameSync(cPath, join(caseDir, POLICED_ORIGINALS[0]));
   writeFileSync(cPath, JSON.stringify(out.comments, null, 2) + "\n");
@@ -499,7 +507,11 @@ export function enforceBenchPosting(
   }
   writeFileSync(
     join(caseDir, "posting-policy.json"),
-    JSON.stringify({ policy, ...out.report }, null, 2) + "\n",
+    JSON.stringify(
+      { policy, ...(opts.quiet === true ? { quiet: true } : {}), ...out.report },
+      null,
+      2,
+    ) + "\n",
   );
   return out.report;
 }

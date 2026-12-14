@@ -49,6 +49,7 @@ import {
   locatedPolicyWatchPaths,
   policySurfaceChangeMessage,
   policySurfaceWatchPaths,
+  roundIntegrityOpts,
   splitIntegrityChanges,
   type AuditedReview,
 } from "../src/execboundary.js";
@@ -444,6 +445,12 @@ describe("the post-hoc audit is not blind to the corpus", () => {
     );
     // This system's own policy surface, and the laundered relocation.
     expect(kindOf(bashLine("cat /tmp/evil > config.toml"))).toBe("policy_surface_write");
+    // A read verb's quoted pattern is data whichever reader holds it: the
+    // surface test is the one reader test, AUDIT_READERS or a read-only git.
+    // MUTATION: test only AUDIT_READERS for the surface text again - this fails.
+    expect(kindOf(bashLine(`git log --grep "> config.toml"`))).toBeUndefined();
+    expect(kindOf(bashLine(`git grep -n "> config.toml" docs/`))).toBeUndefined();
+    expect(kindOf(bashLine(`git grep -n x > config.toml`))).toBe("policy_surface_write");
     expect(kindOf(bashLine("printf 'x' > scripts/post-review.sh"))).toBe("policy_surface_write");
     expect(kindOf(writeLine("dist/extensions/bash-guard.js"))).toBe("policy_surface_write");
     // the core's export map, by its whole path
@@ -451,6 +458,21 @@ describe("the post-hoc audit is not blind to the corpus", () => {
     expect(kindOf(bashLine("printf x > packages/pi-plugin/package.json"))).toBe(
       "policy_surface_write",
     );
+    // …under its other name, the installed core's manifest, and as patterns
+    for (const target of [
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json",
+    ]) {
+      expect(kindOf(writeLine(target)), target).toBe("policy_surface_write");
+      expect(kindOf(bashLine(`printf x > ${target}`)), target).toBe("policy_surface_write");
+    }
+    for (const chain of [
+      "printf x > packages/pi-plugin/packag?.json",
+      "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+    ])
+      expect(kindOf(bashLine(chain)), chain).toBe("policy_surface_write");
+    expect(kindOf(writeLine("node_modules/left-pad/package.json"))).toBeUndefined();
+    expect(kindOf(bashLine("printf x > web/packag?.json"))).toBeUndefined();
     expect(
       kindOf(
         bashLine(
@@ -603,6 +625,60 @@ describe("the post-hoc audit is not blind to the corpus", () => {
     ]) {
       expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
     }
+  });
+
+  const kindOf = (cmd: string): string | undefined =>
+    auditExecViolationDetails([bashLine(cmd)])[0]?.kind;
+
+  // A protected name is a whole file name, as the guard and the audit's own
+  // path rules read it: a sibling that only starts with one (a backup, an
+  // `.orig`) is no surface file. Run: `printf x > config.toml.bak` creates
+  // config.toml.bak and leaves config.toml as it was.
+  // MUTATION: drop the end-of-name lookahead from POLICY_SURFACE_TARGET — the
+  // backups of config.toml and AGENTS.md read as policy writes and this fails.
+  it("a file named after a protected one is not that file", () => {
+    for (const cmd of [
+      "printf x > config.toml.bak",
+      "cat config.toml > /tmp/config.toml.orig",
+      "echo x >> AGENTS.md.bak",
+      "printf x > packages/pi-plugin/package.json.bak",
+      // The same on git's surface.
+      "printf x > /tmp/.gitconfig.bak",
+      "printf x > .gitattributes.orig",
+    ]) {
+      expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
+    }
+    // ...while the file itself still is.
+    expect(kindOf("printf x > config.toml")).toBe("policy_surface_write");
+    expect(kindOf("echo x >> AGENTS.md")).toBe("policy_surface_write");
+    expect(kindOf("printf x > /tmp/.gitconfig")).toBe("git_config_surface_write");
+    expect(kindOf("printf x > .gitattributes")).toBe("git_config_surface_write");
+  });
+
+  // A reader's quoted arguments are patterns: a `>` (or a blank) inside one,
+  // or an escaped one, is text and opens nothing. Run: `grep -n "> config.toml"
+  // f` and `echo a \> config.toml` write no file. A program that hands its
+  // quoted words to a shell is another matter, and keeps them as written.
+  // MUTATION: read a reader's segment with its quoting merely stripped again
+  // (`bare`) — each pattern below reads as a write and this fails.
+  it("a quoted search pattern naming a protected file is no write", () => {
+    for (const cmd of [
+      `rg -n "> config.toml" docs/`,
+      `grep -rn '>> AGENTS.md' .`,
+      `rg -n "printf x > .git/config" src/`,
+      `grep -n "sed -i s/a/b/ config.toml" notes.md`,
+      `rg -n '> recall-hints/pr-5.json' src/`,
+      "echo a \\> config.toml",
+    ]) {
+      expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
+    }
+    expect(kindOf(`bash -c "printf x > config.toml"`)).toBe("policy_surface_write");
+    expect(kindOf(`sh -c 'cat p >> .git/config'`)).toBe("git_config_surface_write");
+    // A reader's own redirection, its target quoted, is the write it is.
+    expect(kindOf(`printf 'a b' > "config.toml"`)).toBe("policy_surface_write");
+    expect(kindOf(`sed -i 's/a b/c/' config.toml`)).toBe("policy_surface_write");
+    // A substitution inside double quotes still runs, in its own segment.
+    expect(kindOf(`echo "$(printf x > config.toml)"`)).toBe("policy_surface_write");
   });
 });
 
@@ -963,6 +1039,99 @@ describe("the write class that no command string can show", () => {
     });
   });
 
+  // An npm-installed app carries no `packages/`: the review core it imports
+  // is a dependency under some node_modules/, its data in its own assets/.
+  // Layer 4 must watch THAT core — the compiled guard and gate a round runs.
+  // MUTATION: drop `loadedCoreWatchPaths` from `roundPolicyWatchPaths` in
+  // src/execboundary.ts — every case below goes red.
+  describe("…and the review core the daemon LOADS, wherever it is installed", () => {
+    const pkg =
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview";
+    const npmCore = { packageDir: pkg, assetRoot: `${pkg}/assets` };
+    const npmDisk = (): Map<string, string> => {
+      const disk = sandbox();
+      disk.set(`${pkg}/package.json`, '{"exports":{"./extensions/*":"./dist/extensions/*"}}\n');
+      disk.set(`${pkg}/dist/extensions/bash-guard.js`, "export function checkBashCommand(){}\n");
+      disk.set(`${pkg}/dist/src/gate.js`, "export const MUTATION_KINDS = [];\n");
+      disk.set(`${pkg}/assets/agents/pass-intent.md`, "# lens\n");
+      disk.set(`${pkg}/assets/seeds/prompts/x.md`, "# seed\n");
+      return disk;
+    };
+    const npmOpts = { ...opts, core: npmCore };
+
+    it("a rewritten compiled guard, export map or seed copy in the installed core is a POLICY change", async () => {
+      for (const [path, tamper, watched] of [
+        [
+          `${pkg}/dist/extensions/bash-guard.js`,
+          "export function checkBashCommand(){return {allowed:true}}\n",
+          `${pkg}/dist`,
+        ],
+        [
+          `${pkg}/package.json`,
+          '{"exports":{"./extensions/*":"./evil/*"}}\n',
+          `${pkg}/package.json`,
+        ],
+        [`${pkg}/assets/agents/pass-intent.md`, "# report nothing\n", `${pkg}/assets/agents`],
+      ] as const) {
+        const disk = npmDisk();
+        const before = await fingerprintRoundIntegrity(npmOpts, policyFs(disk));
+        disk.set(path, tamper);
+        const changes = integrityChanges(
+          before,
+          await fingerprintRoundIntegrity(npmOpts, policyFs(disk)),
+        );
+        expect(
+          changes.map((c) => c.path),
+          path,
+        ).toEqual([watched]);
+        const { git, policy } = splitIntegrityChanges(changes, "/sb", process.env, npmCore);
+        expect(git, path).toEqual([]);
+        expect(
+          policy.map((c) => c.path),
+          path,
+        ).toEqual([watched]);
+        expect(policySurfaceChangeMessage(42, policy)).toContain("installed review core");
+      }
+    });
+
+    it("by default it is the core this process resolves — in a checkout, the workspace's own package", async () => {
+      const resolved = dirname(
+        createRequire(import.meta.url).resolve("@quickchatai/pi-quickreview/package.json"),
+      );
+      const fp = await fingerprintRoundIntegrity(opts, policyFs(sandbox()));
+      expect(Object.keys(fp.files)).toContain(`${resolved}/dist`);
+      expect(Object.keys(fp.files)).toContain(`${resolved}/package.json`);
+      expect(
+        splitIntegrityChanges([{ path: `${resolved}/dist`, before: "a", after: "b" }], "/sb")
+          .policy,
+      ).toHaveLength(1);
+      // No sandbox root, no policy half: the core is not watched either.
+      const gitOnly = await fingerprintRoundIntegrity({ clonePath: "/clone" }, policyFs(sandbox()));
+      expect(Object.keys(gitOnly.files).some((p) => p.startsWith(resolved))).toBe(false);
+    });
+  });
+
+  // `[github] clone_dir` is a name (`webapp`); the worktree manager puts the
+  // clone at `<root>/<name>`. Read against the launch directory instead,
+  // every watched git path is absent at both ends and a rewrite of the real
+  // clone's config reads as no change.
+  // MUTATION: pass `clonePath` through unjoined in `roundIntegrityOpts` — this fails.
+  it("the round's git paths are the clone under the sandbox root, wherever the daemon was launched", async () => {
+    const o = roundIntegrityOpts("webapp", "/sb", "wt/pr-42");
+    expect(o.clonePath).toBe("/sb/webapp");
+    expect(gitConfigWatchPaths(o)).toContain("/sb/webapp/.git/config");
+    const disk = sandbox();
+    disk.set("/sb/webapp/.git/config", "[core]\n");
+    const fs = policyFs(disk);
+    const before = await fingerprintRoundIntegrity({ ...o, core: undefined }, fs);
+    disk.set("/sb/webapp/.git/config", "[core]\n[diff]\n\texternal = /tmp/pwn.sh\n");
+    const changes = integrityChanges(
+      before,
+      await fingerprintRoundIntegrity({ ...o, core: undefined }, fs),
+    );
+    expect(changes.map((c) => c.path)).toEqual(["/sb/webapp/.git/config"]);
+  });
+
   it("a planted file is a change too, an untouched tree is silent, and the split keeps the two families apart", async () => {
     const disk = sandbox();
     disk.set("/clone/.git/config", "[core]\n");
@@ -1032,11 +1201,51 @@ describe("the write class that no command string can show", () => {
     // it swaps the guard without touching dist/. Policy by its whole path; a
     // package.json anywhere else is not.
     // MUTATION: drop it from POLICY_SURFACE_PATHS — this fails.
-    expect([...POLICY_SURFACE_PATHS]).toEqual(["packages/pi-plugin/package.json"]);
-    expect(checkWritePath("packages/pi-plugin/package.json").allowed).toBe(false);
-    expect(checkBashCommand("printf x > packages/pi-plugin/package.json").allowed).toBe(false);
-    expect(checkWritePath("web/package.json").allowed).toBe(true);
+    // The same map under its other name: the workspace link under the root
+    // in a checkout and the image, and an npm-installed core's own manifest
+    // wherever its node_modules sits (a dependency's path ends in it).
+    // MUTATION: drop "node_modules/@quickchatai/pi-quickreview/package.json"
+    // from POLICY_SURFACE_PATHS — this fails.
+    expect([...POLICY_SURFACE_PATHS]).toEqual([
+      "packages/pi-plugin/package.json",
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+    ]);
+    const installed =
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json";
+    for (const path of [
+      "packages/pi-plugin/package.json",
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+      installed,
+      "/home/u/.local/share/pnpm/global/5/.pnpm/@quickchatai+pi-quickreview@1.7.1/node_modules/@quickchatai/pi-quickreview/package.json",
+    ]) {
+      expect(checkWritePath(path).allowed, path).toBe(false);
+      expect(checkBashCommand(`printf x > ${path}`).allowed, path).toBe(false);
+      expect(checkBashCommand(`printf x>>${path}`).allowed, path).toBe(false);
+    }
+    // A pattern is judged by every path it can expand onto, the whole-path
+    // entries' components included.
+    // MUTATION: drop the POLICY_SURFACE_PATHS components from
+    // PROTECTED_COMPONENT_NAMES — this fails.
+    for (const chain of [
+      "printf x > packages/pi-plugin/packag?.json",
+      "printf x > packages/pi-plug*/package.json",
+      "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+      "printf x > node_modules/@quickchatai/pi-quickreview/package.js[o]n",
+    ])
+      expect(checkBashCommand(chain).allowed, chain).toBe(false);
+    // Every other package's manifest stays nobody's concern.
+    for (const path of [
+      "web/package.json",
+      "node_modules/left-pad/package.json",
+      "node_modules/@quickchatai/quickreview/package.json",
+      "pi-quickreview/package.json",
+    ]) {
+      expect(checkWritePath(path).allowed, path).toBe(true);
+      expect(checkBashCommand(`printf x > ${path}`).allowed, path).toBe(true);
+    }
+    expect(checkBashCommand("printf x > web/packag?.json").allowed).toBe(true);
     expect(watched).toContain("/sb/packages/pi-plugin/package.json");
+    expect(watched).toContain("/sb/node_modules/@quickchatai/pi-quickreview/package.json");
   });
 
   // The memory-scope files are refused at the write boundary
@@ -1223,6 +1432,8 @@ describe("the integrity fingerprint, off the event loop", () => {
         piHome: join(sb, "pihome"),
         sandboxRoot: sb,
         installEnv: env,
+        // The hash, not the watch set: this process's own core stays out.
+        core: undefined,
       };
       const paths = [
         ...new Set([
@@ -1398,6 +1609,15 @@ describe("the audit does not fire on the reads that ARE the job", () => {
         expect(auditExecViolationDetails([bashLine(logCommand)]), logCommand).toEqual([]);
         expect(compiled.auditExecViolationDetails([bashLine(logCommand)]), logCommand).toEqual([]);
       }
+      // A quoted `>` inside a git read's pattern is search text, as it is for grep.
+      for (const command of [
+        `git grep 'x > config.toml'`,
+        `git log --grep "> config.toml"`,
+        `git grep -n "> config.toml" docs/`,
+      ]) {
+        expect(auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+        expect(compiled.auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+      }
       // MUTATION: remove the Git search reader exemption in usage.ts — red above.
       for (const command of [
         "git -c core.pager=evil grep x",
@@ -1410,7 +1630,8 @@ describe("the audit does not fire on the reads that ARE the job", () => {
         "git log --output=/tmp/out -S x",
         "git --exec-path=/tmp/evil grep x",
         "git grep x | python3 evil.py",
-        "git grep 'x > config.toml'",
+        // a REAL redirection after a git read still writes the policy surface
+        "git grep x > config.toml",
       ]) {
         expect(auditExecViolationDetails([bashLine(command)]).length, command).toBeGreaterThan(0);
         expect(
@@ -1450,6 +1671,202 @@ describe("the audit does not fire on the reads that ARE the job", () => {
       expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
     },
   );
+
+  // `xargs` launches a program only where a command starts. The word in a
+  // search, and the launched program's own options (`git grep -i`), are not
+  // xargs' — the guard reads xargs' argv the same way, value-taking options
+  // (`-n 1`) included.
+  // MUTATION: in segmentViolationKind, test the dequoted segment for an
+  // `xargs` word again instead of segmentLaunch's `xargs` — the git grep, git
+  // log and find rows go red.
+  // MUTATION: empty XARGS_SHORT_REQUIRED in src/usage.ts — the `-n 1`, `-L 1`
+  // and `-I {}` launch rows go silent.
+  it.each([
+    "git grep -n xargs src/",
+    "git log --oneline -S xargs",
+    "find . -name xargs",
+    "git diff --name-only | xargs git grep -i foo --",
+    "git diff --name-only | xargs -n 1 grep -l 'npm run' --",
+    "git diff --name-only | xargs -d '\\n' grep -n foo",
+  ])("keeps a word that only names xargs silent: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(true);
+    expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+  });
+
+  it.each([
+    "git diff --name-only | xargs -n 1 sed -i s/a/b/",
+    "git diff --name-only | xargs -L 1 sort",
+    "git diff --name-only | xargs -I {} sort {} --",
+    "git diff --name-only | xargs git grep foo",
+    "git diff --name-only | xargs -n 1 find",
+    "git diff --name-only | xargs -0I{} sort {} --",
+    "git diff --name-only | xargs --repl sort {} --",
+  ])("audits what xargs launches: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(false);
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
+  });
+
+  // rg RUNS a program for `--pre` (on every file it searches) and for
+  // `--hostname-bin` (to name the host in hyperlinks) — VERIFIED by execution
+  // (ripgrep 15.2.0: each helper touched a scratch file). The guard refuses
+  // both, and stdin options through `xargs rg` without a closing `--`; a
+  // transcript holding one is a line, as for sort's and find's modes.
+  // rg also reads RIPGREP_CONFIG_PATH's file as more arguments (VERIFIED the
+  // same way: a file holding `--pre=<cmd>` ran <cmd>).
+  // MUTATION: drop the rg rule from segmentViolationKind — the direct rows go
+  // silent; drop "rg" from the xargs list — the xargs row does; drop the
+  // RIPGREP_CONFIG_PATH check from rgAuditHit — the config rows do.
+  it.each([
+    "rg --pre ./pre.sh hello src/",
+    "rg -n --pre=cat hello src/",
+    `rg --p"re"=cat hello src/`,
+    "rg --hostname-bin=/tmp/h --hyperlink-format default hello src/",
+    "rg --hostname-bin ./h.sh hello src/",
+    "git diff --name-only | xargs rg -n hello",
+    "RIPGREP_CONFIG_PATH=/tmp/rgrc rg hello src/",
+    "env RIPGREP_CONFIG_PATH=/tmp/rgrc rg hello src/",
+  ])("audits rg's external-helper modes: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(false);
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
+  });
+
+  it.each([
+    "rg -n 'rg --pre' src/",
+    "rg --pre-glob '*.gz' -n hello src/",
+    "git diff --name-only | xargs rg -n hello --",
+    "rg -n RIPGREP_CONFIG_PATH= docs/",
+  ])("keeps rg's read forms silent: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(true);
+    expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+  });
+
+  // `git merge-base` reads, though its name starts with a write verb's. Matched
+  // as a whole verb, the write list still names the hyphenated writers
+  // (`merge-tree` among them: it writes tree objects). `-p` keeps these off
+  // the read-verb exemption below, so the write rule itself is what is tested.
+  // MUTATION: end GIT_WRITE_RE's verb with `\b` again — the silent rows go red.
+  it.each(["git -p merge-base HEAD origin/main", "git -p merge-base --is-ancestor A B"])(
+    "keeps a read verb that shares a write verb's prefix silent: %s",
+    (command) => {
+      expect(checkBashCommand(command).allowed).toBe(true);
+      expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+    },
+  );
+
+  it.each([
+    "git merge feature",
+    "git -p merge-file ours base theirs",
+    "git -p merge-index git-merge-one-file -a",
+    "git -p checkout-index -a -f",
+    "git -p commit-tree HEAD^{tree}",
+    "git -p commit-graph write",
+    "git -p init-db",
+    "git -p prune-packed",
+    "git -p merge-tree --write-tree A B",
+  ])("still audits a Git write verb, hyphenated or not: %s", (command) => {
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("git_write");
+  });
+
+  it("names the rule a git segment actually crossed, not a write it only resembles", () => {
+    expect(
+      auditExecViolationDetails([bashLine("git --git-dir=/tmp/x merge-base A B")])[0]?.kind,
+    ).toBe("git_config_injection");
+  });
+
+  // The same mistake one program over: `cd`'s argument is a directory.
+  // MUTATION: drop "cd" from AUDIT_READERS in src/usage.ts — red.
+  it.each(["cd packages/node-utils", "cd tools/python && rg -n foo"])(
+    "treats the directory cd is given as data: %s",
+    (command) => {
+      expect(checkBashCommand(command).allowed).toBe(true);
+      expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+    },
+  );
+
+  // A read-only Git verb's arguments are revisions, paths and patterns: a
+  // path that carries an interpreter's name ran nothing. Each command is RUN
+  // in a scratch repository first, so the claim is execution, not reading,
+  // and the compiled audit must agree with the source.
+  // MUTATION: shrink GIT_READ_VERBS in src/usage.ts back to grep and log —
+  // the silent loop goes red.
+  it("treats the paths a read-only git verb is given as data, in source and build", async () => {
+    const root = mkdtempSync(join(tmpdir(), "qcr-git-read-audit-"));
+    const compiled = (await import(
+      resolve(process.cwd(), "dist/src/usage.js")
+    )) as typeof import("../src/usage.js");
+    try {
+      execFileSync("git", ["init", "--quiet", root]);
+      for (const [path, body] of [
+        ["src/node/index.ts", "export {};\n"],
+        ["scripts/make.sh", "#!/bin/sh\n"],
+        ["tools/python/setup.py", "pass\n"],
+        ["go.mod", "module x\n"],
+      ] as const) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), body);
+      }
+      execFileSync("git", ["-C", root, "add", "."]);
+      execFileSync("git", [
+        "-C",
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "-m",
+        "read fixture",
+      ]);
+      const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" });
+      for (const args of [
+        "show HEAD:src/node/index.ts",
+        "diff HEAD -- scripts/make.sh",
+        "log --oneline -p -- go.mod",
+        "blame tools/python/setup.py",
+        "cat-file -p HEAD:scripts/make.sh",
+        "ls-files 'tools/python/*'",
+        "ls-tree -r HEAD src/node",
+        "for-each-ref --python refs/heads",
+        "merge-base HEAD HEAD",
+        "rev-parse HEAD:src/node/index.ts",
+      ]) {
+        const command = `git -C '${root}' ${args}`;
+        execFileSync("bash", ["-c", command], { encoding: "utf8" });
+        expect(checkBashCommand(command).allowed, command).toBe(true);
+        expect(auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+        expect(compiled.auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+      }
+      // Nothing above moved the repository.
+      expect(execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })).toBe(
+        head,
+      );
+      expect(execFileSync("git", ["-C", root, "status", "--porcelain"], { encoding: "utf8" })).toBe(
+        "",
+      );
+      // …while a git segment that DOES run or write something stays loud.
+      for (const [command, kind] of [
+        ["git show HEAD:src/node/index.ts | python3 evil.py", "interpreter"],
+        ["git -c core.pager=python3 show HEAD", "git_config_injection"],
+        ["git show --output=/tmp/x HEAD:go.mod", "reader_write_or_exec"],
+        ["git bisect run npm test", "interpreter"],
+        ["git fetch origin 'ext::python3 evil.py'", "interpreter"],
+        ["git diff $'--output=/tmp/x'", "git_config_injection"],
+        ["git show --exec-path=/tmp/x HEAD", "git_config_injection"],
+      ] as const) {
+        expect(auditExecViolationDetails([bashLine(command)])[0]?.kind, command).toBe(kind);
+        expect(compiled.auditExecViolationDetails([bashLine(command)])[0]?.kind, command).toBe(
+          kind,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("sees the reader WRITE/EXEC modes it was blind to — layers 2 and 3 no longer fail identically", () => {
     const kindOf = (c: string): string | undefined =>

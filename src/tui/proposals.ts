@@ -22,8 +22,12 @@
 // A second accepted kind sits alongside rubric proposals: config
 // proposals — same dirs, same surface, but changes.patch targets config.toml
 // (exactly that one file). Accept = apply + local commit (no ratification
-// bookkeeping: config is not a seed); the structural guard is that a config
-// patch may never touch `dry_run` (`configPatchViolation` — rule 1).
+// bookkeeping: config is not a seed) when the checkout tracks config.toml; a
+// config it does not track (the public repo ignores /config.toml) or the
+// install's config home is applied in place and never committed. The
+// structural guard is that a config patch may never touch `dry_run`
+// (`configPatchViolation` — rule 1), never deletes the file, and leaves a
+// config the daemon's loader takes (`postImageViolation`).
 //
 // Containment (the patch is LLM output; these are the walls):
 //   * targets — agents// prompts/ only (rubric) or config.toml alone
@@ -48,14 +52,28 @@
 //     refused, and the commit is `--only` the proposal's paths, so neither
 //     the companion's in-flight edits nor its staged work ride along.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+  type Dirent,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { TuiConfig } from "../config.js";
+import { parseConfig, validateSlackConfig, type TuiConfig } from "../config.js";
 import { dockerShArgv, shellQuote } from "./remote.js";
 import { TRAILER_RATIFIED } from "./changelog-store.js";
 import { remoteSandboxRoot } from "./layout.js";
+import { DRY_RUN_TOKEN } from "../onboard/toml.js";
+
+/** A unified-diff hunk header; group 1 is the old side's first line. The one
+ * grammar both proposal guards read. */
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? /;
 
 export interface RubricProposal {
   slug: string;
@@ -117,6 +135,13 @@ export function readRubricFile(
   } catch {
     return null;
   }
+}
+
+/** Whether `slug` is still proposed — its directory is there. An accept
+ * removes it, so a row painted before the accept answered is not. */
+export function proposalPresent(repoRoot: string, slug: string): boolean {
+  if (!validSlug(slug)) return false;
+  return existsSync(join(rubricDir(repoRoot), slug));
 }
 
 /** The only dir mutation this module performs — removing a decided proposal
@@ -287,12 +312,6 @@ export function proposalKind(files: string[]): ProposalKind | null {
   return null;
 }
 
-/** Matches `dry_run` as a whole word — assignments, inline tables, whatever
- * shape a patch smuggles it in. A comment merely mentioning dry_run also
- * trips this; that false positive is safe (the operator edits config by
- * hand), the false negative is not. */
-const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;
-
 /**
  * Rule 1's structural half of the config-proposal path: a changes.patch may
  * never touch `dry_run` — the flag is the owner's alone, and a proposal that
@@ -306,7 +325,7 @@ export function configPatchViolation(patch: string): string | null {
       inHunk = false;
       continue;
     }
-    if (/^@@ -\d+(?:,\d+)? /.test(line)) {
+    if (HUNK_HEADER_RE.test(line)) {
       inHunk = true;
       continue;
     }
@@ -350,6 +369,25 @@ export function fenceBlocks(content: string): string[] {
   return fenceRanges(content).map((r) => lines.slice(r.start - 1, r.end).join("\n"));
 }
 
+/** The refusal for a config proposal that removes the live config. */
+const CONFIG_DELETION =
+  "refused: config proposal deletes config.toml — the live config is edited in place, never removed";
+
+/**
+ * What the daemon's own loader says about a config text — `parseConfig`, then
+ * the Slack validation `loadConfig` runs after it — or null when it loads.
+ * Deprecation notes are not refusals and are not printed: this runs under the
+ * TUI's painted frame.
+ */
+export function configLoadProblem(text: string): string | null {
+  try {
+    validateSlackConfig(parseConfig(text, undefined, () => {}));
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 /**
  * The post-image half of rule 6 (and rule 1 for config): `patchFenceViolation`
  * reads the hunk headers, but git places a hunk by its context and will
@@ -359,6 +397,13 @@ export function fenceBlocks(content: string): string[] {
  * patch must leave the parsed root `dry_run` exactly as it was (a quoted or
  * escaped key, or an edit that moves the assignment into a table, changes
  * what the daemon loads without any changed line saying `dry_run`).
+ *
+ * A config post-image must also still be a config: it may not be gone (a
+ * sparse config has no root `dry_run`, so "absent before, absent after" is no
+ * proof of anything), and it must be one the daemon's loader takes
+ * (`loadProblem`) — valid TOML is not enough. A refusal the loader already
+ * gave the config before the patch is not the patch's doing and does not
+ * block it.
  * Returns the refusal message, or null when clean.
  */
 export function postImageViolation(
@@ -366,6 +411,7 @@ export function postImageViolation(
   before: Map<string, string | null>,
   after: Map<string, string | null>,
   kind: ProposalKind,
+  loadProblem: (text: string) => string | null = configLoadProblem,
 ): string | null {
   for (const rel of files) {
     const pre = before.get(rel) ?? null;
@@ -385,12 +431,18 @@ export function postImageViolation(
         return { ok: false, value: undefined };
       }
     };
-    const pre = rootDryRun(before.get("config.toml") ?? null);
-    const post = rootDryRun(after.get("config.toml") ?? null);
+    const preText = before.get("config.toml") ?? null;
+    const postText = after.get("config.toml") ?? null;
+    if (preText !== null && postText === null) return CONFIG_DELETION;
+    const pre = rootDryRun(preText);
+    const post = rootDryRun(postText);
     if (!pre.ok || !post.ok)
       return "refused: config.toml does not parse before or after the patch — cannot prove dry_run is untouched (rule 1)";
     if (JSON.stringify(pre.value) !== JSON.stringify(post.value))
       return "refused: config proposal changes the effective dry_run — rule 1: the flag is the owner's alone, never a proposal";
+    const broken = postText === null ? null : loadProblem(postText);
+    if (broken !== null && (preText === null || broken !== loadProblem(preText)))
+      return `refused: the daemon would refuse config.toml after this patch (${broken.slice(0, 200)}) — the live config stays as it is`;
   }
   return null;
 }
@@ -456,7 +508,7 @@ export function patchFenceViolation(
       continue;
     }
     if (line.startsWith("+++ ")) continue;
-    const h = /^@@ -(\d+)(?:,\d+)? /.exec(line);
+    const h = HUNK_HEADER_RE.exec(line);
     if (h) {
       oldLine = Number(h[1]);
       inHunk = true;
@@ -621,6 +673,10 @@ export async function acceptProposal(
   if (kind === "config") {
     const cfgViolation = configPatchViolation(patch);
     if (cfgViolation !== null) return { ok: false, message: cfgViolation };
+    // The live config is edited in place, never removed: a sparse one has no
+    // dry_run to prove untouched, so its deletion is refused by shape here
+    // (and again on the post-image, `postImageViolation`).
+    if (patchRemovals(patch).length > 0) return { ok: false, message: CONFIG_DELETION };
   }
   const target: ConfigTarget = kind === "config" ? configTargetOf(deps) : { kind: "checkout" };
   if (target.kind === "unappliable")
@@ -666,21 +722,38 @@ export async function acceptProposal(
     ok: false,
     message: "refused: a target changed while the patch was being judged — press A again",
   };
-  if (target.kind === "home") {
+  // A checkout config the repo does not track is the live file all the same,
+  // but it is never committed: the public repo ignores /config.toml (an
+  // adopter's filled config). Asked before anything is written — `git add`
+  // refuses an ignored path only after `git apply` has edited it.
+  let untracked = false;
+  if (kind === "config" && target.kind === "checkout") {
+    try {
+      untracked = (await deps.git.run("git", ["ls-files", "--", ...files])).trim() === "";
+    } catch (err) {
+      return {
+        ok: false,
+        message: `refused: cannot read whether the checkout tracks config.toml: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
+      };
+    }
+  }
+  if (target.kind === "home" || untracked) {
+    const where = target.kind === "home" ? target.path : join(deps.repoRoot, "config.toml");
     if (!unchanged()) return changedSince;
-    // The config home is not this repo: applied in place, nothing to commit.
+    // The config home is not this repo, and an untracked config is not in
+    // it: applied in place, nothing to commit.
     try {
       await deps.git.run("git", [...applyArgs, "-"], patch);
     } catch (err) {
       return {
         ok: false,
-        message: `apply failed — ${target.path} may need manual attention: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
+        message: `apply failed — ${where} may need manual attention: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
       };
     }
     return finishAccept(
       deps.repoRoot,
       slug,
-      `accepted '${slug}': applied to ${target.path} (the install's config home — not committed)`,
+      `accepted '${slug}': applied to ${where} (${target.kind === "home" ? "the install's config home" : "untracked in this checkout"} — not committed)`,
     );
   }
   // The shared checkout is the companion's desk (rule 11): a target, or a
@@ -808,10 +881,19 @@ async function shadowApply(
   }
 }
 
-/** Every non-directory under `dir`, as `/`-joined paths relative to it. */
+/** Every non-directory under `dir`, as `/`-joined paths relative to it. A
+ * `dir` that is gone holds nothing: git removes the directories a deletion
+ * empties, the shadow's root among them. */
 function walkFiles(dir: string, prefix = ""): string[] {
   const out: string[] = [];
-  for (const ent of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(join(dir, prefix), { withFileTypes: true });
+  } catch (err) {
+    if (prefix === "" && (err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  for (const ent of entries) {
     const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
     if (ent.isDirectory()) out.push(...walkFiles(dir, rel));
     else out.push(rel);

@@ -1,4 +1,4 @@
-// The archiver's file primitives (docs/archiving.md §6, §9.3, §9.5):
+// The archiver's file primitives:
 // every one async — file I/O and fsync through `fs.promises` (the libuv
 // threadpool), gzip on node:zlib's async streams (also the threadpool), a
 // token-bucket rate cap, and the atomic tmp + fsync + rename +
@@ -10,8 +10,8 @@
 // authwatch ever reads a half-written file.
 import { createHash, type Hash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import { copyFile, link, lstat, open, rename, unlink, utimes } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { copyFile, link, lstat, open, rename, rmdir, unlink, utimes } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { Transform, Writable, type TransformCallback } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
@@ -19,7 +19,7 @@ import { createGunzip, createGzip } from "node:zlib";
 /** The suffix every in-progress archive file carries. */
 export const PARTIAL_SUFFIX = ".partial";
 
-/** Read chunks of 1 MiB (§7.3). */
+/** Read chunks of 1 MiB. */
 export const CHUNK_BYTES = 1024 * 1024;
 
 /** fsync one file (its data and metadata) on the threadpool. */
@@ -59,8 +59,12 @@ export async function unlinkIfPresent(path: string): Promise<boolean> {
  * torn one (and at worst a stray `.partial` that recovery deletes).
  */
 export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  await writeTextAtomic(path, `${JSON.stringify(value, null, 1)}\n`);
+  await writeTextAtomic(path, jsonText(value));
 }
+
+/** The one text form of an archive JSON file (one-space indent, trailing
+ * newline); the manifest and the atomic JSON writer both use it. */
+export const jsonText = (value: unknown): string => `${JSON.stringify(value, null, 1)}\n`;
 
 /** The same for text already serialised (a caller that measures its own
  * synchronous stringify). */
@@ -109,10 +113,14 @@ const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
  * Move `from` to `to` WITHOUT replacing anything already at `to`: a hard link
  * (which fails on EEXIST), then the old name unlinked. Returns "exists" — with
  * `from` left in place — when `to` is taken. On a filesystem without hard
- * links it copies the verified source to a staging name, syncs it, renames
- * it into place if the destination is still absent, then removes the old name;
- * an existing destination is never replaced. A crash between the link and the unlink
- * leaves both names on one inode, which recovery's stray-partial sweep tidies.
+ * links it copies the verified source to a staging name it creates
+ * exclusively, syncs it, reserves `to` with an exclusive create, and renames
+ * the copy over that reservation only while it is still its own empty file;
+ * then it removes the old name. Neither a file already at the staging name
+ * nor one at `to` is ever removed or replaced. A crash between the link and
+ * the unlink leaves both names on one inode, which recovery's stray-partial
+ * sweep tidies; a crash between the reservation and its rename leaves an
+ * empty file at `to`, which no later placement replaces.
  */
 export async function renameNoReplace(from: string, to: string): Promise<"placed" | "exists"> {
   try {
@@ -121,35 +129,79 @@ export async function renameNoReplace(from: string, to: string): Promise<"placed
     const code = (err as NodeJS.ErrnoException).code ?? "";
     if (code === "EEXIST") return "exists";
     if (!NO_LINK.has(code)) throw err;
-    const source = await lstat(from);
-    const staging = placeStagingOf(to);
-    try {
-      await unlinkIfPresent(staging);
-      await copyFile(from, staging, constants.COPYFILE_EXCL);
-      await utimes(staging, source.atime, source.mtime);
-      await fsyncFile(staging);
-      if (
-        await lstat(to).then(
-          () => true,
-          (e: NodeJS.ErrnoException) => {
-            if (e.code === "ENOENT") return false;
-            throw e;
-          },
-        )
-      ) {
-        await unlinkIfPresent(staging);
-        return "exists";
-      }
-      await rename(staging, to);
-    } catch (e) {
-      await unlinkIfPresent(staging).catch(() => undefined);
-      throw e;
-    }
-    await unlink(from);
-    return "placed";
+    return placeByCopy(from, to);
   }
   await unlink(from);
   return "placed";
+}
+
+/** The link-less half of `renameNoReplace`. */
+async function placeByCopy(from: string, to: string): Promise<"placed" | "exists"> {
+  const source = await lstat(from);
+  const staging = placeStagingOf(to);
+  try {
+    await copyFile(from, staging, constants.COPYFILE_EXCL);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST")
+      throw new Error(
+        `${staging} already exists — a placement never removes a file it did not create`,
+        { cause: e },
+      );
+    await unlinkIfPresent(staging).catch(() => undefined);
+    throw e;
+  }
+  // `to` is published only over the empty file this call created there.
+  let reserved: FileIdentity | null = null;
+  const stillReserved = async (): Promise<boolean> => {
+    const now = await identityOrGone(to);
+    return now !== null && now.size === 0 && sameIdentity(reserved, now);
+  };
+  try {
+    await utimes(staging, source.atime, source.mtime);
+    await fsyncFile(staging);
+    reserved = await createEmpty(to);
+    if (reserved === null || !(await stillReserved())) {
+      await unlink(staging);
+      return "exists";
+    }
+    await rename(staging, to);
+    reserved = null;
+  } catch (e) {
+    await unlinkIfPresent(staging).catch(() => undefined);
+    if (reserved && (await stillReserved().catch(() => false)))
+      await unlinkIfPresent(to).catch(() => undefined);
+    throw e;
+  }
+  await unlink(from);
+  return "placed";
+}
+
+/** Create `path` as an empty file, exclusively: its identity, or null when
+ * something is already there. */
+async function createEmpty(path: string): Promise<FileIdentity | null> {
+  let fh;
+  try {
+    fh = await open(path, "wx");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return null;
+    throw err;
+  }
+  try {
+    const st = await fh.stat();
+    return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** `identityOf`, with a missing path as null. */
+async function identityOrGone(path: string): Promise<FileIdentity | null> {
+  try {
+    return await identityOf(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
 }
 
 /** A file's identity: a change in any of these between the hash and the
@@ -168,6 +220,18 @@ export async function identityOf(path: string): Promise<FileIdentity | null> {
   return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
 }
 
+/** Is nothing at `path` at all — no file, directory or link? A nonregular
+ * entry there is present, never absent. */
+export async function pathAbsent(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw err;
+  }
+}
+
 export const sameIdentity = (a: FileIdentity | null, b: FileIdentity | null): boolean =>
   a !== null &&
   b !== null &&
@@ -183,11 +247,43 @@ export const sameRecordedIdentity = (
   id: FileIdentity | null,
 ): boolean =>
   rec !== undefined &&
-  id !== null &&
-  rec.dev === id.dev &&
-  rec.ino === id.ino &&
-  rec.bytes === id.size &&
-  rec.mtime_ms === id.mtimeMs;
+  rec.dev !== null &&
+  rec.ino !== null &&
+  sameIdentity({ dev: rec.dev, ino: rec.ino, size: rec.bytes, mtimeMs: rec.mtime_ms }, id);
+
+/** Is the file at `now` still the one `expected` named, with exactly the bytes
+ * that were read from it? The one stability test after a completed read. */
+export const unchangedAfterRead = (
+  expected: FileIdentity,
+  now: FileIdentity | null,
+  bytesRead: number,
+): boolean => sameIdentity(expected, now) && bytesRead === expected.size;
+
+/** The item for a session file named in a session's meta: the one whose
+ * root-relative path is the file's, else the first with the same base name.
+ * The one matching rule of the legacy-transcript migration. */
+export function findBySessionFile<T>(
+  items: Iterable<T>,
+  pathOf: (item: T) => string,
+  root: string,
+  sessionFile: string,
+): T | undefined {
+  const list = [...items];
+  const rel = relative(root, sessionFile);
+  const name = basename(sessionFile);
+  return list.find((i) => pathOf(i) === rel) ?? list.find((i) => basename(pathOf(i)) === name);
+}
+
+/** Non-recursive rmdir: an emptied dir goes (true); a dir with anything left,
+ * changed or already gone stays (false). */
+export async function removeEmptyDir(dir: string): Promise<boolean> {
+  try {
+    await rmdir(dir);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** A pass-through that hashes and counts what flows by. */
 export class HashTap extends Transform {

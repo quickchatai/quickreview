@@ -45,13 +45,19 @@ import {
 } from "@quickchatai/pi-quickreview/extensions/pi-tool.js";
 import { sandboxRoot } from "../src/config.js";
 import { homeProfileLookup, stateHome } from "../src/install.js";
-import { scanCasesForEnv, scanProviders } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import {
+  routeOnLogin,
+  scanCasesForEnv,
+  scanProviders,
+} from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { piCaseRunner } from "../src/setup/caserunner.js";
 import type { CaseRunner, SetupEngine } from "../src/setup/engine.js";
 import type { FindingsStore } from "../src/setup/findings.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
 import { loadScanConfig } from "../src/setup/scanbuild.js";
 import { assembleScan, scanRuns } from "@quickchatai/pi-quickreview/src/scan/scanassemble.js";
+import { SCAN_CHAIN_STRATEGIES } from "@quickchatai/pi-quickreview/src/scan/stage2.js";
+import { CHAIN_PASS } from "@quickchatai/pi-quickreview/src/passes.js";
 import {
   FINDINGS_LIMIT,
   FINDINGS_LIMIT_MAX,
@@ -278,7 +284,8 @@ export function scanToolDefinitions(
     description:
       "Answer the pending match question WHOLE: its key, and the pairs {old, new} (fingerprints) that are the same finding. A pair keeps " +
       "the old finding's state (dismissed stays dismissed, promoted stays promoted) under the new wording and position. Every unpaired " +
-      "old finding becomes fixed (an unpaired dismissed finding stays dismissed); every unpaired fresh one stays new. An empty `pairs` means none are the same. Refused whole on a stale key.",
+      "old finding becomes fixed (an unpaired dismissed finding stays dismissed); every unpaired fresh one stays new. `pairs` is required: " +
+      "an empty list ([]) says none are the same; left out, nothing is settled. Refused whole on a stale key.",
     promptSnippet: "Settle which re-scan findings are the same as old ones",
     parameters: {
       type: "object",
@@ -293,14 +300,19 @@ export function scanToolDefinitions(
           },
         },
       },
-      required: ["key"],
+      required: ["key", "pairs"],
     },
     execute: async (_id, params) => {
-      const r = await answerMatch(
-        findings,
-        { key: params?.key, pairs: params?.pairs ?? [] },
-        afterMatch,
-      );
+      // Every unpaired old finding becomes fixed: "none are the same" is
+      // said as an empty list, never read from a missing one.
+      const pairs: unknown = params?.pairs;
+      if (!Array.isArray(pairs))
+        return refused("Match", {
+          errors: [
+            "`pairs` is required: the {old, new} pairs that are the same finding, or [] when none are",
+          ],
+        });
+      const r = await answerMatch(findings, { key: params?.key, pairs }, afterMatch);
       if (!r.ok) return refused("Match", r);
       const { tickets, lines, ...result } = r;
       return text(lines.join("\n"), { ...result, tickets_closed: tickets?.closed.length ?? 0 });
@@ -326,7 +338,8 @@ export function scanToolDefinitions(
     label: "Propose scan stage 2",
     description:
       "Propose stage 2 — the scan's deep, targeted plan — as rows: each a set of files, ONE deep lens, a tier (optional) and a one-line " +
-      "reason, most valuable first. A row may span units (cross-cutting problems live between them). Name code only: each code file's " +
+      `reason, most valuable first; a ${CHAIN_PASS} row also names its strategy (${SCAN_CHAIN_STRATEGIES.join(" or ")}). ` +
+      "A row may span units (cross-cutting problems live between them). Name code only: each code file's " +
       "tests are paired in automatically. Give budget_usd to fit the plan to a budget (rows that do not fit are left out). Every row is " +
       "priced from the coverage ledger; the proposal is stored (the TUI shows it) and runs nothing. Refused as a whole if any row is bad. " +
       'A DEEP proposal ([scan] depth = "deep", or deep: true; deep: false makes it standard) adds the floor after your rows — every ' +
@@ -345,6 +358,11 @@ export function scanToolDefinitions(
               files: { type: "array", items: { type: "string" } },
               tier: { type: "string" },
               reason: { type: "string" },
+              strategy: {
+                type: "string",
+                enum: [...SCAN_CHAIN_STRATEGIES],
+                description: `${CHAIN_PASS}'s row only, and required there: the direction its chain is traced in. No other lens takes one.`,
+              },
             },
             required: ["lens", "files", "reason"],
           },
@@ -479,9 +497,10 @@ export type SdkLeaves = (o: {
 
 /** The scan leaf runner: the driver's SDK runner (`sdkLeaves`, built on first
  * use). A process that has none — the companion's own pi, which must never host
- * SDK sessions — refuses every case instead. The config is read per case, as
- * `settingsOf` reads the live config; an unreadable config runs the process
- * runner (`piCaseRunner`), the runner's behaviour before the key existed. */
+ * SDK sessions — runs every case on the process runner (`piCaseRunner`, one
+ * child pi leaf per case), as the companion's survey and replay do. The
+ * config is read per case, as `settingsOf` reads the live config; an
+ * unreadable config runs the process runner too. */
 export function scanLeafRunner(
   proc: CaseRunner,
   root: string,
@@ -494,14 +513,7 @@ export function scanLeafRunner(
       const loaded = loadScanConfig(root, env);
       // `[pi] lens_runtime` is not read here: a scan leaf is a leaf and never
       // gets a lens tool, so the key (engine by default) changes nothing.
-      if (!loaded.ok) return proc.run(spec, signal, onCost);
-      if (sdkLeaves === undefined)
-        return {
-          ok: false,
-          reason:
-            "[engine] runtime = sdk is not available on the scan route in this process: scan leaves run on the SDK only in the `qcr scan` driver",
-          cost_usd: 0,
-        };
+      if (!loaded.ok || sdkLeaves === undefined) return proc.run(spec, signal, onCost);
       try {
         sdk ??= Promise.resolve(sdkLeaves());
         return (await sdk).run(spec, signal, onCost);
@@ -532,8 +544,8 @@ export function buildScan(
    * other runner over it. */
   lease: ScanLease | null = null,
   /** The SDK leaf runner, in a process that may host one (scancli's detached
-   * driver). Omitted — the companion's pi — a scan on `[engine] runtime = sdk`
-   * refuses its cases. */
+   * driver). Omitted — the companion's pi — each case runs as a child pi leaf
+   * (`piCaseRunner`). */
   sdkLeaves?: SdkLeaves,
   /** The model a child-pi case with no model of its own is handed, asked per
    * case: the route its host resolved (scancli's driver), or the model the
@@ -541,7 +553,7 @@ export function buildScan(
    * child runs on pi's own choice for its login. In the scan container it
    * also names the logins a case must outlive: its provider's, and those of
    * the tiers and lenses the config pins to a model of their own. */
-  route?: () => { spec: string; provider: string } | undefined,
+  route?: () => { spec: string; provider: string; credential?: { origin: string } } | undefined,
 ): {
   scan: ScanRunner;
   findings: FindingsStore;
@@ -584,6 +596,9 @@ export function buildScan(
         stop,
         undefined,
         providers,
+        // A route on an environment key needs no login file: the release
+        // wrapper's headless scan has none to copy, and its cases still run.
+        () => routeOnLogin(route?.()),
       ),
     closeFixedTickets: async () => (triage ? triage.closeFixed() : { closed: [], problems: [] }),
     lease,
@@ -597,6 +612,7 @@ export function buildScan(
       tracker: shared.tracker,
       clock: () => new Date(),
       units: () => engine.savedCut()?.units.map((u) => u.name) ?? null,
+      cutSavedAt: () => engine.savedCut()?.saved_at ?? null,
       runs: () => scanRuns(scan),
     });
   }

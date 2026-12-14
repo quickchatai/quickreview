@@ -28,14 +28,21 @@ import {
   codexProcessTimeoutMs,
   emptyCodexResult,
   REFRESH_BLACKHOLE,
+  reviewCaseCodex,
   summarizeCodexRun,
+  unprefetchedCodexCase,
   withOcrView,
 } from "../src/bench/codex.js";
 import { caseCostUsd } from "../src/bench/cost.js";
 import { reviewForJudge } from "../src/bench/defects.js";
 import { runArmOf } from "../src/bench/ocr.js";
 import { renderCodexReport } from "../src/bench/codexreport.js";
-import { DATASET_PINS, type BenchCase, type CaseSet } from "../src/bench/aacr.js";
+import {
+  DATASET_PINS,
+  type BenchCase,
+  type CaseSet,
+  type PrefetchMeta,
+} from "../src/bench/aacr.js";
 
 const execp = promisify(execFile);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -412,6 +419,83 @@ describe("the result file: the harness's payload + the OCR-shaped view", () => {
     expect(md).toContain(`- \`${CASE.instance_id}\`: merge-base(aaaaaaa, head) = x, prefetched y`);
   });
 
+  it("with the PR-text switch on, the report names the cases that were reviewed without it", () => {
+    const set = { name: "s", dataset: { commit: "c".repeat(40) } } as unknown as CaseSet;
+    const WITH: BenchCase = { ...CASE, instance_id: "o__r@7654321" };
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex", pr_text: true }));
+    for (const [c, prText] of [
+      [CASE, false],
+      [WITH, true],
+    ] as const) {
+      mkdirSync(join(t, "cases", c.instance_id), { recursive: true });
+      writeFileSync(
+        join(t, "cases", c.instance_id, "case-summary.json"),
+        JSON.stringify({
+          instance_id: c.instance_id,
+          arm: "codex",
+          status: "ok",
+          duration_seconds: 60,
+          comments: 0,
+          tokens: null,
+          merge_base_ok: true,
+          warnings: [],
+          pr_text: prText,
+        }),
+      );
+    }
+    const md = renderCodexReport(set, t, [CASE, WITH]);
+    expect(md).toContain(
+      `- Reviewed WITHOUT the PR title/description (none prefetched): \`${CASE.instance_id}\`\n`,
+    );
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex", pr_text: false }));
+    expect(renderCodexReport(set, t, [CASE, WITH])).not.toContain("Reviewed WITHOUT");
+  });
+
+  // MUTATION: render aacrScoreTable(roundMetrics(…)) instead of aacrScoreTableFor (renderCodexReport) — this fails
+  it("a report over some cases never shows the score of an eval over others", () => {
+    const set = { name: "s", dataset: { commit: "c".repeat(40) } } as unknown as CaseSet;
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex" }));
+    const all = join(t, "results", "all");
+    mkdirSync(all, { recursive: true });
+    const scored = (ids: string[]) =>
+      writeFileSync(
+        join(all, "metrics_ocr_round_1.json"),
+        JSON.stringify({
+          summary: {
+            evaluated_instances: ids.length,
+            generated_notes: 4,
+            matched_semantic_notes: 1,
+            expected_notes: 2,
+            semantic_match_rate: 0.25,
+            semantic_recall_rate: 0.5,
+            semantic_f1: 0.33,
+            line_match_rate: 0.25,
+            line_recall_rate: 0.5,
+          },
+          eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+        }),
+      );
+    // The eval scored one other case: as many as this report has.
+    scored(["o__r@7654321"]);
+    const other = renderCodexReport(set, t, [CASE]);
+    expect(other).not.toContain("| 1 | 1/1 |");
+    expect(other).toContain("| — | — | — | — | — | — | — | — | — |");
+    expect(other).toContain(
+      "_Scores not shown: the saved evaluation scored 1 case(s), not the 1 selected here.",
+    );
+    // An eval over exactly this report's case is shown.
+    scored([CASE.instance_id]);
+    const own = renderCodexReport(set, t, [CASE]);
+    expect(own).toContain("| 1 | 1/1 |");
+    expect(own).not.toContain("not shown");
+    // …and is not the score of a report over more cases than it scored.
+    const more = renderCodexReport(set, t, [CASE, { ...CASE, instance_id: "o__r@7654321" }]);
+    expect(more).not.toContain("| 1 | 1/2 |");
+    expect(more).toContain(
+      "_Scores not shown: the saved evaluation scored 1 case(s), not the 2 selected here.",
+    );
+  });
+
   it("a result that records no token usage has unknown tokens, never zero", () => {
     const { token_usage: _drop, ...noUsage } = harness;
     const s = summarizeCodexRun({ exitCode: 0, timedOut: false, result: noUsage });
@@ -551,6 +635,96 @@ exit 0
   });
 });
 
+describe("codex-review --only with a changed configuration", () => {
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases (armrun.ts) — this fails
+  it("a subset rerun leaves no other case's old-configuration result for a full-set score under the new label", async () => {
+    const { codexCommand } = await import("../src/bench/codexcli.js");
+    const bin = join(t, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "codex"), "#!/bin/sh\necho 'codex-cli 9.9.9'\n");
+    chmodSync(join(bin, "codex"), 0o755);
+    const picked: BenchCase = { ...CASE, instance_id: "o__r@1111111" };
+    const oldOther: BenchCase = { ...CASE, instance_id: "o__r@2222222" };
+    const newOther: BenchCase = { ...CASE, instance_id: "o__r@3333333" };
+    const out = join(t, "run");
+    const fp = (model: string) => ({
+      qcr_commit: "c1",
+      codex_version: "9.9.9",
+      model,
+      effort: "medium",
+      timeout_min: 30,
+    });
+    mkdirSync(join(out, "results", "all"), { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ reviewer: "codex", model: "old" }));
+    for (const [c, model] of [
+      [picked, "old"],
+      [oldOther, "old"],
+      [newOther, "new"],
+    ] as const) {
+      mkdirSync(join(out, "cases", c.instance_id), { recursive: true });
+      writeFileSync(
+        join(out, "cases", c.instance_id, "case-summary.json"),
+        JSON.stringify({
+          instance_id: c.instance_id,
+          arm: "codex",
+          status: "ok",
+          fingerprint: fp(model),
+          comments: 1,
+        }),
+      );
+      writeFileSync(join(out, "results", "all", `${c.instance_id}.json`), "{}");
+    }
+    const flags: Record<string, string> = {
+      "--out": out,
+      "--model": "new",
+      "--effort": "medium",
+      "--timeout-min": "30",
+    };
+    const env = { PATH: process.env.PATH, QCR_BENCH_COMMIT: process.env.QCR_BENCH_COMMIT };
+    process.env.PATH = `${bin}:${process.env.PATH}`;
+    process.env.QCR_BENCH_COMMIT = "c1";
+    const lines: string[] = [];
+    try {
+      await codexCommand("codex-review", {
+        root: t,
+        store: join(t, "store"),
+        authSrc: join(t, "no-login"), // no auth.json: the run stops before any review
+        agentDir: join(t, "agent"),
+        get: (k) => flags[k],
+        has: () => false,
+        loadSet: () => ({
+          name: "t",
+          dataset: { source: "s", commit: "c", file: "f", sha256: "x" },
+          rule: "r",
+          references: 3,
+          cases: [picked, oldOther, newOther],
+          backups: [],
+        }),
+        only: [picked.instance_id],
+        readMeta: () => {
+          throw new Error("unreached");
+        },
+        log: (l) => lines.push(l),
+      });
+    } finally {
+      process.env.PATH = env.PATH;
+      if (env.QCR_BENCH_COMMIT === undefined) delete process.env.QCR_BENCH_COMMIT;
+      else process.env.QCR_BENCH_COMMIT = env.QCR_BENCH_COMMIT;
+    }
+    const run = JSON.parse(readFileSync(join(out, "run.json"), "utf8")) as Record<string, unknown>;
+    expect(run["model"]).toBe("new");
+    // the case outside --only that the old configuration reviewed is no result of this run…
+    expect(existsSync(join(out, "cases", oldOther.instance_id, "case-summary.json"))).toBe(false);
+    expect(existsSync(join(out, "results", "all", `${oldOther.instance_id}.json`))).toBe(false);
+    expect(lines.join("\n")).toContain(
+      `codex: ${oldOther.instance_id} (not in this run) was reviewed by`,
+    );
+    // …one the new configuration reviewed stays.
+    expect(existsSync(join(out, "results", "all", `${newOther.instance_id}.json`))).toBe(true);
+    expect(existsSync(join(out, "cases", newOther.instance_id, "case-summary.json"))).toBe(true);
+  });
+});
+
 describe("codex-review --resume with a changed configuration", () => {
   it("a stop before every stale case re-ran leaves those cases incomplete, never scoreable under the new label", async () => {
     const { codexCommand } = await import("../src/bench/codexcli.js");
@@ -637,5 +811,67 @@ describe("codex-review --resume with a changed configuration", () => {
     expect(existsSync(join(out, "results", "all", `${stale.instance_id}.json`))).toBe(false);
     // …and no report can print the old results' scores beside the new label.
     expect(existsSync(join(out, "results", "all", "metrics_ocr_round_1.json"))).toBe(false);
+  });
+});
+
+describe("a Codex retry starts from a clean case record", () => {
+  const FP = {
+    qcr_commit: "c1",
+    codex_version: "9.9.9",
+    model: "gpt-6-sol",
+    effort: "medium",
+    timeout_min: 30,
+  };
+  // An earlier attempt's driver record, config copy, session rollouts and log.
+  const plantEarlierAttempt = (caseDir: string): void => {
+    mkdirSync(join(caseDir, "codex-sessions"), { recursive: true });
+    writeFileSync(join(caseDir, "codex-sessions", "rollout-earlier.jsonl"), "{}\n");
+    writeFileSync(join(caseDir, "codex-driver.json"), "{}\n");
+    writeFileSync(join(caseDir, "codex-config.toml"), "model = 'earlier'\n");
+    writeFileSync(join(caseDir, "codex-driver.log"), "earlier attempt\n");
+  };
+  const leftovers = (caseDir: string): string[] =>
+    ["codex-sessions", "codex-driver.json", "codex-config.toml", "codex-driver.log"].filter((f) =>
+      existsSync(join(caseDir, f)),
+    );
+
+  // MUTATION: drop clearCodexAttempt(caseDir) from reviewCaseCodex - the
+  // earlier attempt's files stay beside this attempt's summary and this fails.
+  it("an attempt that fails before the driver runs leaves none of an earlier attempt's files", async () => {
+    const out = join(t, "run");
+    const caseDir = join(out, "cases", CASE.instance_id);
+    plantEarlierAttempt(caseDir);
+    // The harness's own result check, stubbed: it accepts the empty result.
+    const driver = join(t, "driver.mjs");
+    writeFileSync(driver, "process.exit(0);\n");
+    const summary = await reviewCaseCodex(CASE, {} as PrefetchMeta, {
+      root: t,
+      store: join(t, "store"),
+      outDir: out,
+      benchAuthFile: join(t, "no-login.json"), // absent: the attempt fails at once
+      codexAuthFile: join(t, "codex-auth.json"),
+      python: process.execPath,
+      driver,
+      dataset: join(t, "dataset.jsonl"),
+      model: "gpt-6-sol",
+      effort: "medium",
+      timeoutMin: 30,
+      fingerprint: FP,
+      authMode: "login",
+    });
+    expect(summary.status).toBe("failed");
+    expect(summary.error).toMatch(/no-login\.json/);
+    expect(leftovers(caseDir)).toEqual([]);
+    expect(existsSync(join(caseDir, "case-summary.json"))).toBe(true);
+  });
+
+  // MUTATION: drop clearCodexAttempt(caseDir) from unprefetchedCodexCase - this fails.
+  it("a case recorded unprefetched leaves none of an earlier attempt's files", () => {
+    const out = join(t, "run");
+    const caseDir = join(out, "cases", CASE.instance_id);
+    plantEarlierAttempt(caseDir);
+    unprefetchedCodexCase(out, CASE, FP, "gpt-6-sol", "not prefetched");
+    expect(leftovers(caseDir)).toEqual([]);
+    expect(existsSync(join(caseDir, "case-summary.json"))).toBe(true);
   });
 });

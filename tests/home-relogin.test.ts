@@ -10,8 +10,9 @@
 //   - the sign-in is done when a stored login was replaced, for whichever
 //     provider, and ends when the person goes back to the chat;
 //   - pi's own refusal in the chat marks the login expired too;
-//   - auto-review's label ends its pause once the refresher has looked at a
-//     working login after the daemon's last auth failure.
+//   - auto-review's label ends its pause once the refresher has found the
+//     login replaced or refreshed after the daemon's last auth failure, and
+//     working; a look at the same login as before ends nothing.
 // The providers are made up: no rule here knows a real one.
 import { describe, expect, it } from "vitest";
 import { createHome } from "../extensions/home.js";
@@ -48,6 +49,8 @@ interface World {
   menu: "opened" | "prefilled" | null;
   /** The clock, which a test moves. */
   now: number;
+  /** What happens while the hold waits for the refresher to pause. */
+  whileHolding?: () => void;
   /** Everything asked of the outside world, in order. */
   log: string[];
 }
@@ -118,6 +121,7 @@ function adaptersOver(w: World): HomeAdapters {
       health: async () => w.health,
       hold: async (): Promise<LoginHold> => {
         w.log.push("hold");
+        w.whileHolding?.();
         if (typeof w.hold === "object") return { ok: false, why: w.hold.why };
         return {
           ok: true,
@@ -291,6 +295,27 @@ describe("signing in again", () => {
     expect(h.text()).not.toMatch(/no stored login changed/);
   });
 
+  // The hold waits for the refresher to pause, and a refresh it had in flight
+  // lands first: that rewrites a stored login too, but it is not the person's.
+  // MUTATION: read the stamps before the hold in Relogin.start — this fails.
+  it("a refresh that lands while the refresher pauses is not taken for the new login", async () => {
+    const w = world({
+      whileHolding: () => {
+        w.stamps = stamps({ north: "oauth:150", south: "oauth:200" });
+      },
+    });
+    const h = await home(w);
+    await h.pi.key("alt+l");
+    await drain();
+    await h.poll();
+    // the menu is still open: the pause holds
+    expect(w.log).toEqual(["hold", "login"]);
+    w.stamps = stamps({ north: "oauth:900", south: "oauth:200" });
+    await h.poll();
+    expect(w.log).toEqual(["hold", "login", "release"]);
+    expect(h.text()).toMatch(/Signed in to North again\./);
+  });
+
   it("stops before pi is asked when the refresher will not pause", async () => {
     const w = world({ hold: { why: "auto-review's login refresher did not pause within 60 s" } });
     const h = await home(w);
@@ -421,34 +446,65 @@ describe("auto-review's pause ends with the re-login", () => {
 
   // MUTATION: let pi_auth_expired win over a later working login in loginPause, or
   // drop the loginRecovered check from brokenCause's provider branch — this fails.
-  it("a working login the refresher read after the last auth failure resumes it", () => {
+  it("a login replaced after the last auth failure, and working, resumes it", () => {
     // the snapshot carries the auth failure twice: its flag and the provider
     // record derived from it (src/state.ts), with the same last_at
     const failed = {
       pi_auth_expired: { last_at: ago(300), hits: 2 },
       provider: { healthy: false, detail: "pi auth expired (2 hits)", last_at: ago(300) },
     };
+    const relogged = { checked_at: ago(10), login_changed_at: ago(10) };
     expect(label(failed)).toBe("paused-login");
-    expect(label({ ...failed, login_refresh: refresher({ checked_at: ago(10) }) })).toBe("on-live");
+    expect(label({ ...failed, login_refresh: refresher(relogged) })).toBe("on-live");
+    // the refresher's own refresh after the failure: the provider honoured the grant
+    expect(
+      label({
+        ...failed,
+        login_refresh: refresher({ checked_at: ago(10), last_refresh: ago(10) }),
+      }),
+    ).toBe("on-live");
     // a login with no expiry is written `never`, and that one works too
     // MUTATION: require a finite expires_at in worksSince — this fails.
     expect(
-      label({
-        ...failed,
-        login_refresh: refresher({ checked_at: ago(10), expires_at: "never" }),
-      }),
+      label({ ...failed, login_refresh: refresher({ ...relogged, expires_at: "never" }) }),
     ).toBe("on-live");
     // a record from before the failure, a paused one, or a failing one does not
-    expect(label({ ...failed, login_refresh: refresher({ checked_at: ago(600) }) })).toBe(
+    expect(
+      label({
+        ...failed,
+        login_refresh: refresher({ checked_at: ago(600), login_changed_at: ago(600) }),
+      }),
+    ).toBe("paused-login");
+    expect(label({ ...failed, login_refresh: refresher({ ...relogged, paused: true }) })).toBe(
       "paused-login",
     );
     expect(
-      label({ ...failed, login_refresh: refresher({ checked_at: ago(10), paused: true }) }),
+      label({
+        ...failed,
+        login_refresh: refresher({ ...relogged, last_error: "openai-codex: 500" }),
+      }),
     ).toBe("paused-login");
+  });
+
+  // The refresher looks every ten minutes whether or not anything changed: a
+  // look at the login the provider refused is no news that it takes it now.
+  // MUTATION: drop the `changed` requirement from worksSince — this fails.
+  it("a look at the same login after the failure does not resume it", () => {
+    const failed = {
+      pi_auth_expired: { last_at: ago(300), hits: 2 },
+      provider: { healthy: false, detail: "pi auth expired (2 hits)", last_at: ago(300) },
+    };
+    expect(label({ ...failed, login_refresh: refresher({ checked_at: ago(10) }) })).toBe(
+      "paused-login",
+    );
     expect(
       label({
         ...failed,
-        login_refresh: refresher({ checked_at: ago(10), last_error: "openai-codex: 500" }),
+        login_refresh: refresher({
+          checked_at: ago(10),
+          login_changed_at: ago(900),
+          last_refresh: ago(1200),
+        }),
       }),
     ).toBe("paused-login");
   });
@@ -456,7 +512,9 @@ describe("auto-review's pause ends with the re-login", () => {
   // MUTATION: skip every unhealthy provider once the login recovered — this fails.
   it("a provider failure of its own still reads Broken after the re-login", () => {
     const failed = { pi_auth_expired: { last_at: ago(300), hits: 2 } };
-    const working = { login_refresh: refresher({ checked_at: ago(10) }) };
+    const working = {
+      login_refresh: refresher({ checked_at: ago(10), login_changed_at: ago(10) }),
+    };
     expect(
       label({
         ...failed,

@@ -3,9 +3,10 @@
 //
 // VALIDATION IS THE DAEMON'S OWN. `checkProfile` resolves a profile through
 // every loader the daemon runs at boot (packages/pi-plugin/src/profiles.ts — the addenda pack,
-// the ecosystem, the per-lens tuning, the heuristics, the `[scan]` table —
-// and the addenda the tuning compiles into), so "valid here" means "boots
-// there". The same check serves a DIRECT edit (the operator's editor; the
+// the ecosystem, the per-lens tuning, the heuristics, the `[scan]`,
+// `[posting]`, `[security]` and `[state_machines]` tables, the threat model,
+// the family overlays over the live config — and the addenda the tuning
+// compiles into), so "valid here" means "boots there". The same check serves a DIRECT edit (the operator's editor; the
 // companion's `setup_profile_validate`, `qcr setup validate`) and every write
 // this file makes.
 //
@@ -32,16 +33,20 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
+  type Dirent,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writeAtomic } from "../channelfs.js";
 import { parse as parseToml } from "smol-toml";
-import type { ScanConfig } from "../config.js";
+import { parseConfig, type Config, type ScanConfig } from "../config.js";
 import {
   assertPathSegment,
   configHome,
@@ -56,15 +61,20 @@ import type { PostingPolicy } from "@quickchatai/pi-quickreview/src/postingpolic
 import {
   LENS_TUNING_KEYS,
   lensTuningAddenda,
+  STYLE_LENS,
   type LensTuning,
 } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
+  applyProfileOverlays,
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
   loadProfileLensTuning,
   loadProfilePosting,
   loadProfileScan,
+  loadProfileSecurity,
+  loadProfileStateMachines,
+  loadProfileThreatModel,
   resolveProfileChain,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 
@@ -131,6 +141,9 @@ export interface ProfileSummary {
   addenda: string[];
   /** Per lens, the resolved keys (a guide by its file name). */
   lenses: Record<string, Record<string, string | boolean>>;
+  /** The text of the guide `pass-style` resolves to, or null when none does:
+   * two layers may each name a guide by the same file name. */
+  style_guide: string | null;
   /** Lenses the heuristics extension adds predicates to. */
   heuristics: string[];
   scan: Partial<ScanConfig>;
@@ -151,9 +164,45 @@ export function plainTuning(t: LensTuning): Record<string, string | boolean> {
   return out;
 }
 
-/** Resolve `name` through every loader the daemon boots with. Any throw is
- * the answer — the daemon would refuse to start on the same profile. */
-export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
+/** The config the boot applies a profile's family overlays to: the live
+ * config.toml as the daemon parses it, or the shipped defaults while there is
+ * none yet. Its `[security]`, `[state_machines]` and `[models]` are what the
+ * profile's family tables meet at boot. A live config that does not load is
+ * the answer itself: the daemon boots on no profile. */
+export function bootConfig(
+  env: InstallEnv,
+): { ok: true; cfg: Config } | { ok: false; error: string } {
+  let path: string;
+  try {
+    path = locateConfig({ env }).path;
+  } catch (err) {
+    return { ok: false, error: `the live config cannot be located: ${String(err)}` };
+  }
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, cfg: parseConfig("") };
+    return { ok: false, error: `${path} cannot be read: ${String(err)}` };
+  }
+  try {
+    return { ok: true, cfg: parseConfig(text) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${path} does not load (${err instanceof Error ? err.message : String(err)}) — the daemon boots on no profile until it does`,
+    };
+  }
+}
+
+/** Resolve `name` through every loader the daemon boots with, and the family
+ * overlays over `base` (the live config, `bootConfig`). Any throw is the
+ * answer — the daemon would refuse to start on the same profile. */
+export function checkProfile(
+  home: ProfileHome,
+  name: string,
+  base: ReturnType<typeof bootConfig> = bootConfig(home.env),
+): ProfileCheck {
   const lookup = homeProfileLookup(home.env);
   try {
     assertPathSegment("profile", name);
@@ -172,6 +221,19 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
     const heuristics = loadProfileHeuristics(home.root, name, lookup);
     const scan = loadProfileScan(home.root, name, lookup);
     const posting = loadProfilePosting(home.root, name, lookup);
+    loadProfileSecurity(home.root, name, lookup);
+    loadProfileStateMachines(home.root, name, lookup);
+    loadProfileThreatModel(home.root, name, lookup);
+    // The family overlays the boot applies to the resolved config refuse what
+    // no single loader sees (two one-family reviews at once — one of them
+    // set in config.toml — or a risk pass the config's tiers pin): applied
+    // here over the live config, as the boot applies them.
+    if (!base.ok) return { ok: false, errors: [base.error] };
+    applyProfileOverlays(
+      home.root,
+      { ...base.cfg, review: { ...base.cfg.review, profile: name } },
+      lookup,
+    );
     lensTuningAddenda(lenses); // compiles at build; a throw here is a boot failure too
     return {
       ok: true,
@@ -183,8 +245,14 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
         lenses: Object.fromEntries(
           Object.entries(lenses).map(([lens, t]) => [lens, plainTuning(t)]),
         ),
+        style_guide: lenses[STYLE_LENS]?.guide?.text ?? null,
         heuristics: [
-          ...new Set([...Object.keys(heuristics.paths), ...Object.keys(heuristics.addedLines)]),
+          ...new Set([
+            ...Object.keys(heuristics.paths),
+            ...Object.keys(heuristics.addedLines),
+            ...Object.keys(heuristics.removedLines ?? {}),
+            ...Object.keys(heuristics.configLines ?? {}),
+          ]),
         ].sort(),
         scan,
         posting,
@@ -290,13 +358,14 @@ const sameTables = (a: Record<string, RawLensTable>, b: Record<string, RawLensTa
   return norm(a) === norm(b);
 };
 
-/** A new profile.toml: extends a base, says why it exists. */
-export function newProfileText(base: string): string {
+/** A new profile.toml: says why it exists, and extends `base` — or nothing,
+ * for a profile that already loads as a base of its own. */
+export function newProfileText(base: string | null): string {
   return (
     "# The repo profile setup writes. The [lenses.<pass>] tables are\n" +
     "# kept in step with the setup interview by `setup_profile_apply`; edit\n" +
     "# anything by hand too, then check it with `qcr setup validate`.\n" +
-    `extends = ${JSON.stringify(base)}\n`
+    (base === null ? "" : `extends = ${JSON.stringify(base)}\n`)
   );
 }
 
@@ -402,16 +471,18 @@ export type ProfileFiles = Record<string, string>;
  */
 export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles): ProfileCheck {
   const realHome = configHome(home.env);
+  // The live config, read where it lives: the scratch home holds profiles/ alone.
+  const base = bootConfig(home.env);
   const scratch = mkdtempSync(join(tmpdir(), "qcr-profile-check-"));
   try {
     const src = join(realHome, PROFILES_DIR);
     // A plain copy (a dangling link or a loop elsewhere under profiles/ must
     // not break staging), from the resolved root so profiles/ itself is never
-    // a link. A copied symlink still points into the LIVE tree (cpSync even
-    // rewrites a relative target to an absolute one), so every link on the
-    // path of a candidate write is cut first — see `unlinkWritePath`.
-    if (existsSync(src))
-      cpSync(realpathSync(src), join(scratch, PROFILES_DIR), { recursive: true });
+    // a link. A copied link that led inside profiles/ leads to the same place
+    // in the copy (`copyTree`); one that leads out of it still points into
+    // the LIVE tree, so every link on the path of a candidate write is cut
+    // first — see `unlinkWritePath`.
+    if (existsSync(src)) copyTree(realpathSync(src), join(scratch, PROFILES_DIR), [src]);
     const root = join(scratch, PROFILES_DIR);
     const dir = join(root, assertPathSegment("profile", name));
     for (const [rel, text] of Object.entries(files)) {
@@ -422,6 +493,7 @@ export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles
     const r = checkProfile(
       { root: home.root, env: { ...home.env, QCR_CONFIG_HOME: scratch } },
       name,
+      base,
     );
     if (r.ok) {
       for (const layer of r.summary.chain) layer.dir = layer.dir.split(scratch).join(realHome);
@@ -431,6 +503,52 @@ export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * Copy the tree `from` to `to`, links as links (a dangling one or a loop is
+ * never followed), then point every copied link that led inside `from` (or
+ * an `alias` spelling of it) at the same place inside `to`. cpSync turns a
+ * relative link target into an absolute path in the source tree, so without
+ * this a profile's own link — a guide kept in a subdirectory — would resolve
+ * into the live tree and fail the guide's stay-inside-the-profile rule there.
+ * A link leading outside `from` keeps its target.
+ */
+export function copyTree(from: string, to: string, aliases: readonly string[] = []): void {
+  cpSync(from, to, { recursive: true });
+  const roots = [...new Set([from, ...aliases])];
+  const inside = (root: string, path: string): string | null => {
+    const rel = relative(root, path);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+      ? rel
+      : null;
+  };
+  const walk = (dir: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const at = join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(at);
+        continue;
+      }
+      if (!e.isSymbolicLink()) continue;
+      // Where the link led from its place in the source tree.
+      const led = resolve(dirname(join(from, relative(to, at))), readlinkSync(at));
+      for (const root of roots) {
+        const rel = inside(root, led);
+        if (rel === null) continue;
+        rmSync(at, { force: true });
+        symlinkSync(join(to, rel), at);
+        break;
+      }
+    }
+  };
+  walk(to);
 }
 
 /**
@@ -459,7 +577,7 @@ export function unlinkWritePath(root: string, rel: string): void {
       target = null;
     }
     rmSync(at, { force: true });
-    if (i < parts.length - 1 && target !== null) cpSync(target, at, { recursive: true });
+    if (i < parts.length - 1 && target !== null) copyTree(target, at);
   }
 }
 

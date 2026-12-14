@@ -39,6 +39,7 @@
 // from the LEDGER (`feedbackCommentsForDay`), never from memory — it therefore
 // survives a memory outage untouched.
 import { opsDay } from "./eod.js";
+import { FEEDBACK_PREFIX_RE, isFeedbackBody } from "./feedbackprefix.js";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import {
   FEEDBACK_DAY_ADDENDUM_ID,
@@ -46,17 +47,12 @@ import {
   type PassAddendum,
 } from "@quickchatai/pi-quickreview/src/include.js";
 import { FEEDBACK_FULL_TEXT_LABEL, cleanQuotedText, fenceAsData } from "./memory/datafence.js";
-import { formatEventTags, parseEventTags } from "./memory/eventtags.js";
+import { FEEDBACK_WHERE_LABEL, formatEventTags, parseEventTags } from "./memory/eventtags.js";
 import { EVENTS_AREA } from "./memory/layout.js";
 import type { MemoryEntry, MemoryStore } from "./memory/store.js";
 import type { FeedbackSignalRow, StateStore } from "./state.js";
 
-/** A comment opts into the loop by STARTING with the tag (case-insensitive). */
-export const FEEDBACK_PREFIX_RE = /^\s*\[feedback\]/i;
-
-export function isFeedbackBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && FEEDBACK_PREFIX_RE.test(body);
-}
+export { FEEDBACK_PREFIX_RE, isFeedbackBody };
 
 /** Everything the loop ingests. Kinds match the webhook's interpretation
  * names one-to-one so the daemon forwards without translation. */
@@ -109,6 +105,11 @@ export type ReviewEventInterpretation =
     }
   | { kind: "ignored"; reason: string; pr?: number };
 
+/** A GitHub App/bot account, or the reviewer's own login. */
+export function isBotUser(user: any, botLogin: string): boolean {
+  return user?.type === "Bot" || user?.login === botLogin;
+}
+
 export function interpretReviewEvent(
   action: string | null,
   payload: any,
@@ -126,12 +127,12 @@ export function interpretReviewEvent(
     // Another automation dismissing it is mechanics, not a person's verdict —
     // the same line the comment-deletion and trigger-withdrawal signals draw.
     const sender = payload?.sender;
-    if (sender?.type === "Bot" || sender?.login === deps.botLogin)
+    if (isBotUser(sender, deps.botLogin))
       return { kind: "ignored", reason: "review set aside by a bot", pr };
     return { kind: "review_set_aside", pr, review_id: review.id, by: payload?.sender?.login ?? "" };
   }
   if (action === "submitted") {
-    if (review.user?.type === "Bot" || review.user?.login === deps.botLogin)
+    if (isBotUser(review.user, deps.botLogin))
       return { kind: "ignored", reason: "bot-authored review", pr };
     if (isFeedbackBody(review.body))
       return {
@@ -165,11 +166,15 @@ export function sanitizeFeedbackText(body: string, max = 280): string {
 }
 
 /** One phrasing for "where the feedback sat", shared by the memory entry and
- * the day addendum. */
+ * the day addendum. A reply names the comment it answered and nothing about
+ * that comment's author: a [feedback] reply is taken under any comment, a
+ * teammate's too, and the parent's id alone does not say whose it is. An
+ * older build wrote `reply to bot comment <id>` whatever the parent was; the
+ * readers take both (`FEEDBACK_WHERE_LABEL`). */
 function whereLabel(scope: string | null, inReplyTo: number | null): string {
   if (scope === "issue_comment") return "top-level";
   if (scope === "review") return "review body";
-  return inReplyTo !== null ? `reply to bot comment ${inReplyTo}` : "inline thread";
+  return inReplyTo !== null ? `reply to comment ${inReplyTo}` : "inline thread";
 }
 
 // ---- the memory entry -------------------------------------------------------
@@ -470,10 +475,9 @@ export function legacyFeedbackEntry(
       continue;
     if (spelling !== null && !beforeQuote(e.text).includes(spelling)) continue;
     if (row.kind === "feedback_comment") {
-      const ownScope =
-        /\((top-level|review body|inline thread|reply to bot comment \d+), comment \d+\): "/.exec(
-          beforeQuote(e.text),
-        )?.[1];
+      const ownScope = new RegExp(`\\((${FEEDBACK_WHERE_LABEL}), comment \\d+\\): "`).exec(
+        beforeQuote(e.text),
+      )?.[1];
       const scope =
         ownScope === "top-level"
           ? "issue_comment"
@@ -537,17 +541,29 @@ export interface LedgeredSignal {
   day: string;
 }
 
+/** A skipped row's note when the operator switched memory off. */
+export const MEMORY_OFF_BY_CONFIG_NOTE = "memory switched off ([openviking] enabled = false)";
+
+/** A skipped row's note when this HOST switched memory off for its boot
+ * (src/runhost.ts `memoryOffOnHost`: outside the image, no Docker for the
+ * sidecar) while the operator's config still has it on. `reason` is the
+ * host's own (`MEMORY_OFF_NO_DOCKER`). */
+export function hostMemoryOffNote(reason: string): string {
+  return `${reason}: [openviking] enabled = true, but the memory engine runs as the Docker sidecar outside the release image and no Docker answered when the daemon started`;
+}
+
 /**
  * The LEDGER half of an ingest, on its own: dedupe, record, event. Needs
  * nothing but the state store, so the daemon can ledger a signal that
  * arrives before the engine (and its memory store) is built. The new row
  * starts `pending` in memory (the pump writes it), or `skipped` when memory
- * is switched off.
+ * is switched off — noted `memoryOffNote` (why it is off), by default the
+ * operator's `[openviking] enabled = false`.
  */
 export function ledgerFeedbackSignal(
   store: StateStore,
   e: FeedbackEvent,
-  opts: { timezone: string; now?: Date; memoryEnabled?: boolean },
+  opts: { timezone: string; now?: Date; memoryEnabled?: boolean; memoryOffNote?: string },
 ): LedgeredSignal {
   const now = opts.now ?? new Date();
   const day = opsDay(opts.timezone, now);
@@ -592,7 +608,7 @@ export function ledgerFeedbackSignal(
     body: e.kind === "feedback_comment" ? e.body : null,
     day,
     memory_state: memoryOff ? "skipped" : "pending",
-    memory_note: memoryOff ? "memory switched off ([openviking] enabled = false)" : null,
+    memory_note: memoryOff ? (opts.memoryOffNote ?? MEMORY_OFF_BY_CONFIG_NOTE) : null,
   });
   if (!row) return { result: "duplicate", row: null, day };
   store.logEvent("feedback_signal", e.pr, { kind: e.kind, day, signal: row.id });
@@ -1038,10 +1054,8 @@ export class FeedbackMemoryPump {
     if (!(age > this.backlogAfterMs)) return backlog.pending;
     if (this.lastBacklogWakeAt !== null && t - this.lastBacklogWakeAt < this.rewakeMs)
       return backlog.pending;
-    this.lastBacklogWakeAt = t;
-    this.recordWoken(new Date(t).toISOString());
     const detail = `${backlog.pending} feedback signal(s) owed to memory; oldest #${oldest.id} waited ${fmtAge(age)}`;
-    this.raise(
+    const woke = this.raise(
       detail,
       [
         `MEMORY WRITE BACKLOG — ${backlog.pending} [feedback] signal(s) are ledgered but not in reviewer memory${backlog.failed > 0 ? ` (and ${backlog.failed} given up on)` : ""}.`,
@@ -1052,6 +1066,13 @@ export class FeedbackMemoryPump {
         "Nothing is lost: every signal is in the feedback_signals ledger. `qcr status` shows the memory block.",
       ].join("\n"),
     );
+    // The cooldown runs from a wake that landed. One the sink refused (its
+    // anomaly insert failed, so nothing reached the inbox policy) starts
+    // none: the next tick tries again.
+    if (woke) {
+      this.lastBacklogWakeAt = t;
+      this.recordWoken(new Date(t).toISOString());
+    }
     return backlog.pending;
   }
 
@@ -1063,11 +1084,14 @@ export class FeedbackMemoryPump {
     }
   }
 
-  private raise(detail: string, message: string): void {
+  /** Raise the wake; false when the sink threw (nothing was raised). */
+  private raise(detail: string, message: string): boolean {
     try {
       this.deps.wake(MEMORY_WRITE_BACKLOG_KIND, detail, message);
+      return true;
     } catch (err) {
       this.log("feedback pump: wake sink threw", err);
+      return false;
     }
   }
 }
@@ -1097,6 +1121,14 @@ export interface FeedbackEngineDeps {
   /** False when memory is switched off (`[openviking] enabled = false`): rows
    * are ledgered `skipped` and nothing is written. Default true. */
   memoryEnabled?: boolean;
+  /** Why memory is off, for a skipped row's note, when it is not the
+   * operator's `enabled = false` (`hostMemoryOffNote`). */
+  memoryOffNote?: string;
+  /** False when memory is configured on but cannot be opened this boot (a
+   * failed boot migration): rows are still ledgered `pending` — owed, never
+   * `skipped` — and this engine writes none of them; a later clean boot's
+   * backfill pump does. Default true. */
+  memoryWritable?: boolean;
   /** Told when a row is given up on (the pump's wake). */
   onGaveUp?: (row: FeedbackSignalRow, error: string) => void;
   log?: (msg: string, extra?: unknown) => void;
@@ -1131,10 +1163,11 @@ export class FeedbackEngine {
       timezone: this.deps.timezone,
       now,
       memoryEnabled: this.deps.memoryEnabled !== false,
+      ...(this.deps.memoryOffNote !== undefined ? { memoryOffNote: this.deps.memoryOffNote } : {}),
     });
     if (result !== "recorded" || !row) return result;
 
-    if (row.memory_state === "pending") {
+    if (row.memory_state === "pending" && this.deps.memoryWritable !== false) {
       await writeFeedbackMemory(
         {
           store: this.deps.store,

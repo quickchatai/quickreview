@@ -27,15 +27,18 @@ import {
   readFileSync,
 } from "node:fs";
 import type { WriteStream } from "node:fs";
+import { calculateCost } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { splitModelSpec, type ThinkingLevel } from "../reviewconfig.js";
 import { TurnBudget, type BudgetReason } from "./budget.js";
+import { usageCost } from "../pricing.js";
 import { trackSession } from "./livesessions.js";
 import type { HostSessionSpec, PiHost } from "./pisdk.js";
 import {
   RuntimeUnsupportedError,
   type CompactOutcome,
   type Delivery,
+  type LateTurnOptions,
   type Runtime,
   type RuntimeSession,
   type SessionEvent,
@@ -101,7 +104,14 @@ class SdkSession implements RuntimeSession {
   private spentUsd = 0;
   private last: TurnResult | null = null;
   private budget: TurnBudget | null = null;
+  /** Spend charged while no turn was in flight (a warm-up that finished before
+   * the first prompt): the next turn's budget counts it from its start. */
+  private charged: SessionEvent[] = [];
   private stopped = false;
+  /** A turn's body is executing (an abort now reaches pi). */
+  private running = false;
+  /** An abort arrived while queued turns had not started: the next one must not run. */
+  private abortQueued = false;
   private streamError: string | null = null;
   /** The error text of the turn's last assistant message when the provider
    * ended it as an error (pi resolves the prompt for that, it does not throw). */
@@ -149,44 +159,124 @@ class SdkSession implements RuntimeSession {
     return this.turn(text.trim(), options);
   }
 
-  async followUp(text: string, options?: TurnOptions): Promise<Delivery> {
+  async followUp(text: string, options?: LateTurnOptions): Promise<Delivery> {
     if (!this.prompted && !this.resumed) throw new Error("followUp before the first prompt");
     this.prompted = true;
     const run = this.turn(text, options);
     if (this.pending > 1) {
-      // A turn is in flight: this one runs behind it. Its result lands in stats().
+      // A turn is in flight: this one runs behind it, and `result` settles with it
+      // (a later turn replaces it as stats().last).
       run.catch(() => {});
-      return { status: "queued" };
+      return { status: "queued", result: run };
     }
     return { status: "handled", result: await run };
   }
 
-  async steer(text: string, options?: TurnOptions): Promise<Delivery> {
+  async steer(text: string, options?: LateTurnOptions): Promise<Delivery> {
     // Nothing running: there is no turn to steer, so the message starts one.
     if (this.pending === 0 || this.disposed) return this.followUp(text, options);
     await this.session.steer(text);
     return { status: "queued" };
   }
 
-  async compact(): Promise<CompactOutcome> {
+  async compact(limits?: TurnOptions): Promise<CompactOutcome> {
     if (this.disposed) return { status: "failed", reason: "session disposed" };
-    // Behind the turn in flight and everything queued after it: pi refuses a
-    // prompt while it compacts, and a compaction under a running turn is not
-    // what a caller means.
-    await this.tail.catch(() => {});
+    // Behind the turn in flight and everything queued after it, and in the
+    // chain itself: pi refuses a prompt while it compacts, so a later turn must
+    // queue behind the summary, not start over it.
+    this.pending++;
+    const run = this.tail.then(() => this.compactNow(limits));
+    const settled = (): void => {
+      this.pending--;
+    };
+    this.tail = run.then(settled, settled);
+    return run;
+  }
+
+  private async compactNow(limits?: TurnOptions): Promise<CompactOutcome> {
     if (this.disposed) return { status: "failed", reason: "session disposed" };
+    // The summary is a paid request: inside the caller's budget, never past it.
+    const timeoutMs = limits?.timeoutMs;
+    if (timeoutMs !== undefined && timeoutMs <= 0)
+      return { status: "skipped", reason: "no wall clock is left for a summary" };
+    if (limits?.capUsd !== undefined) {
+      const left = Math.max(0, limits.capUsd);
+      const most = this.summaryCeilingUsd();
+      if (most === null)
+        return {
+          status: "skipped",
+          reason: "the summary's cost cannot be bounded (no priced model or context size)",
+        };
+      if (left <= 0 || most > left)
+        return {
+          status: "skipped",
+          reason: `the summary may cost up to $${most.toFixed(2)}, and $${left.toFixed(2)} left of the cap cannot cover it`,
+        };
+    }
+    let timedOut = false;
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            this.session.abortCompaction();
+          }, timeoutMs);
+    timer?.unref?.();
     try {
       const result = await this.session.compact();
+      // The summary's spend, metered as a turn's is: under a cap
+      // (budget.ts `TurnBudget`, which meters nothing without one).
+      if (limits?.capUsd !== undefined) this.spentUsd += usageCost(result.usage?.cost);
       return { status: "compacted", tokensBefore: result.tokensBefore };
     } catch (e) {
-      return { status: "failed", reason: e instanceof Error ? e.message : String(e) };
+      return {
+        status: "failed",
+        reason: timedOut
+          ? "the wall clock ran out during the summary"
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  /** The most a summary can cost, before it is asked: the context it reads
+   * (pi's estimate; the model's window when pi has none) and the model's whole
+   * output limit (pi asks the summary with no lower one), at the model's
+   * catalog price, tiers included (pi-ai's own pricing). Null when there is no
+   * model or no size to price. */
+  private summaryCeilingUsd(): number | null {
+    const model = this.session.model;
+    if (!model) return null;
+    const input = this.session.getContextUsage()?.tokens ?? model.contextWindow;
+    const output = model.maxTokens;
+    if (!Number.isFinite(input) || !(input >= 0) || !Number.isFinite(output) || !(output > 0))
+      return null;
+    const cost = calculateCost(model, {
+      input,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: input + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    return Number.isFinite(cost.total) ? cost.total : null;
   }
 
   async abort(): Promise<void> {
     if (this.pending === 0) return;
     this.stopped = true;
+    // Queued but not started: pi has nothing to abort yet, and the turn's start
+    // would clear `stopped`, so the cancel is remembered for it.
+    if (!this.running) this.abortQueued = true;
     await this.session.abort().catch(() => {});
+  }
+
+  charge(event: SessionEvent): void {
+    if (this.budget) this.budget.observe(event);
+    else this.charged.push(event);
   }
 
   subscribe(listener: (event: SessionEvent) => void, options?: SubscribeOptions): () => void {
@@ -207,10 +297,7 @@ class SdkSession implements RuntimeSession {
     this.disposed = true;
     this.untrack();
     // Queued follow-ups fail fast (disposed); the running turn is aborted.
-    if (this.pending > 0) {
-      this.stopped = true;
-      await this.session.abort().catch(() => {});
-    }
+    await this.abort();
     await this.tail.catch(() => {});
     this.unsubscribe();
     try {
@@ -221,18 +308,30 @@ class SdkSession implements RuntimeSession {
     await new Promise<void>((resolve) => this.events.end(resolve));
   }
 
-  /** Queue one turn behind whatever is in flight. */
-  private turn(text: string, options: TurnOptions | undefined): Promise<TurnResult> {
+  /** Queue one turn behind whatever is in flight. Options given as a function
+   * are read when the turn starts, once everything ahead of it has settled. */
+  private turn(text: string, late: LateTurnOptions | undefined): Promise<TurnResult> {
     if (this.disposed) return Promise.reject(new Error("session disposed"));
     const spec = this.spec;
     this.pending++;
     const run = this.tail.then(async (): Promise<TurnResult> => {
       if (this.disposed) return { code: null, timedOut: false, streamError: "disposed" };
-      const r = await this.runTurn(
-        text,
-        options?.timeoutMs ?? spec.limits.timeoutMs,
-        options?.capUsd ?? spec.limits.capUsd,
-      );
+      if (this.abortQueued) {
+        this.abortQueued = false;
+        return { code: null, timedOut: false, streamError: "aborted before the turn started" };
+      }
+      const options = typeof late === "function" ? late() : late;
+      this.running = true;
+      let r: TurnResult;
+      try {
+        r = await this.runTurn(
+          text,
+          options?.timeoutMs ?? spec.limits.timeoutMs,
+          options?.capUsd ?? spec.limits.capUsd,
+        );
+      } finally {
+        this.running = false;
+      }
       this.turns++;
       this.spentUsd += r.spentUsd ?? 0;
       this.last = r;
@@ -260,6 +359,7 @@ class SdkSession implements RuntimeSession {
       { timeoutMs, capUsd, graceMs: GRACE_MS, backstop: this.backstop },
     );
     this.budget = budget;
+    for (const event of this.charged.splice(0)) budget.observe(event);
     this.writeHeader();
     let failure: string | null = null;
     try {

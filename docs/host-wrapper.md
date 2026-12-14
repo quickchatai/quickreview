@@ -76,8 +76,13 @@ and the two containers meet in a named volume.
    own pi home volume `qcr-companion-pihome`, so it never adopts or recreates a
    clone-route companion on the same machine. It has no ssh agent, no `~/.ssh`
    and no `docker.sock` (the companion boundary), and no memory (the sidecar is opt-in on a
-   laptop). Its tmux server listens on `/run/qcr-tmux/companion.sock`, inside
-   the `qcr-tui-companion-tmux` volume.
+   laptop). Its tmux server listens on `/run/qcr-tmux/<session>.sock` (the
+   shipped session is `companion`), inside the `qcr-tui-companion-tmux` volume.
+   The planner is handed the install's own `config.toml`, read-only — the one
+   file the TUI container reads, never the config home — so it plans the
+   `[companion]` the TUI will drive: the same session socket and pinned model.
+   An install whose `[companion] enabled = false` gets one `off` line instead
+   of a plan, and the wrapper starts no companion.
 2. **The TUI container.** It mounts that volume and drives the companion with
    `tmux -S <socket>` where the clone route runs `docker exec`
    (`src/tui/tmuxsocket.ts`; a `sh -c` script goes through `tmux run-shell`, so
@@ -133,7 +138,11 @@ read the run on the state volume; since the image cannot see docker, the wrapper
 lists the review containers that are up in `QCR_LIVE_REVIEWS` (for `start`,
 `status`, `stop` and `live`), and a run is alive while its container is listed
 (a run claimed less than 30 s ago is taken to be starting). A run whose container
-is gone without a result is `failed`.
+is gone without a result is `failed`. The list is taken once, when the call
+starts, so a call that keeps polling (`status --wait`, `live --follow`) cannot
+see a container go: it holds a run as going only while the run's driver keeps
+writing its heartbeat on the state volume, and gives up after a minute without
+one (`status --wait` exits 3), for a fresh call with a fresh list to ask again.
 
 `qcr review stop [RUN_ID]` has the image mark the run stopped and free its
 target, then `docker stop -t <grace>` and `docker kill`: the driver gets the grace
@@ -244,17 +253,25 @@ Which model a review then runs on is the route's: `qcr model` says it, and
 - `qcr scan …` runs in the call's own container, which is the scan sandbox
   (`QCR_IN_SCAN_SANDBOX=1`); `scan start` and `scan stage2 start` get
   `--foreground`, because a driver detached in a throwaway container would end
-  with it. The clone route's docker launch (`src/scanbox.ts`) is unchanged.
+  with it. Every repository is `/repo` in there, over the one `qcr-state`
+  volume, so the wrapper names the host checkout it mounted
+  (`QCR_HOST_CHECKOUT`), and a scan keeps its state in that checkout's own
+  folder on the volume, where `qcr open scan` reads it too
+  (`src/scanenv.ts`). The clone route's docker launch (`src/scanbox.ts`) is
+  unchanged.
 - Everything else goes to the image's `cli` mode, exactly as typed. The wrapper
   always names the mode, so `qcr daemon` or `qcr mint` cannot select an image mode.
-- `qcr update [version]` pulls the image (default `latest`), asks it for its
-  version, has it write its own wrapper into a temporary directory and
-  replaces `~/.local/bin/qcr` with that file.
+- `qcr update [version]` pulls the image of that version (by default the
+  newest release: GitHub's latest release of the repository the image comes
+  from, read with `curl`, since the release pushes no `latest` tag), has it
+  write its own wrapper into a temporary directory and replaces
+  `~/.local/bin/qcr` with that file. When the newest release cannot be read,
+  it says so and asks for the version.
 
 ## The update notice
 
-After a call on a terminal, at most once a day, the wrapper compares the
-registry manifest of the pinned tag with `:latest` and prints one line when they
-differ. It never runs in CI (`CI` or `GITHUB_ACTIONS` set), when stderr is not a
-terminal, or with `QCR_NO_UPDATE_NOTICE` set, and it never changes the call's
+After a call on a terminal, at most once a day, the wrapper reads the newest
+release the same way and prints one line when it is newer than the pinned
+version. It never runs in CI (`CI` or `GITHUB_ACTIONS` set), when stderr is not
+a terminal, or with `QCR_NO_UPDATE_NOTICE` set, and it never changes the call's
 exit status.

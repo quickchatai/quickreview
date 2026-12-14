@@ -1,11 +1,11 @@
 // Production assembly of quickreviewd: createDaemon() with the real pi session
 // manager, the round-template renderer, the agents build step, the EOD timer,
-// the overseer command executor, and the weekly overseer rotation. `npm run
+// and the command executor. `npm run
 // daemon` runs this; createDaemon() alone (src/daemon.ts) stays the
 // stub-wired, test-friendly core.
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   fsSecretReader,
   ingressHostnameFile,
@@ -14,7 +14,10 @@ import {
   openVikingBaseUrl,
   sandboxRoot,
   slackTokenPath,
+  refusingProfile,
+  requireReviewedRepo,
   validateSlackConfig,
+  withProfileOverlays,
   type Config,
   type SecretReader,
 } from "./config.js";
@@ -38,17 +41,23 @@ import { renderNoPacketSection } from "./learner/packet.js";
 import type { CurationReceipt } from "./learner/receipt.js";
 import { LessonLedger } from "./lessonledger.js";
 import { RoundLessonSelector, type RoundLessonHook } from "./lessonselect.js";
-import { lessonDeliveryStatus } from "./lessonshadow.js";
+import { lessonDeliveryStatus, lessonSelectorRuns } from "./lessonshadow.js";
 import { RoundMemoryActivity } from "./memory/roundactivity.js";
 import type { LessonDeliveryStatus } from "./memory/shadowstatus.js";
 import { lessonFindClient, openVikingLessonEngine } from "./openviking/lessonfind.js";
 import { createDaemon, type Daemon } from "./daemon.js";
 import { reviewsInFlight } from "./dispatch.js";
 import { eventLoopPolicy } from "./eventloop.js";
-import { digestWritten, eodDigestContext, latestDigestHeadline } from "./digest.js";
+import { digestWritten, eodDigestContext, latestDigestHeadline, writeDigest } from "./digest.js";
 import { startHeartbeat, type HeartbeatTimer } from "./anomalies.js";
 import { CompanionInbox, type InboxWriter } from "./companioninbox.js";
-import { opsDay, promptReader, startEodTimer, type EodTimer } from "./eod.js";
+import {
+  opsDay,
+  promptReader,
+  renderDigestDeliverySection,
+  startEodTimer,
+  type EodTimer,
+} from "./eod.js";
 import { MutationGate, type MutationIntent } from "@quickchatai/pi-quickreview/src/gate.js";
 import { GitHubAdapter } from "./github.js";
 import { priorSidecarPath } from "@quickchatai/pi-quickreview/src/priorfindings.js";
@@ -64,6 +73,7 @@ import {
   FeedbackMemoryPump,
   dayScopedRebuild,
   feedbackDayAddendum,
+  hostMemoryOffNote,
   ledgerFeedbackSignal,
   type FeedbackEvent,
 } from "./feedback.js";
@@ -77,7 +87,6 @@ import {
 import { ecosystemFor } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { lensTuningAddenda, roundAgentModels } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
-  applyProfileOverlays,
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
@@ -88,28 +97,35 @@ import {
   prepareDependencySources,
   renderDependencyNote,
 } from "@quickchatai/pi-quickreview/src/depsources.js";
-import { daemonGitRun, fileImprovementPr, fileIssue, type FileOutcome } from "./improvements.js";
+import {
+  daemonGitRun,
+  fileImprovementPr,
+  fileIssue,
+  renderImprovementHandoffSection,
+  type FileOutcome,
+} from "./improvements.js";
+import { operatorDir, operatorStateDir, placeDaemonState } from "./homes.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
+import type { LocalEmbedderSupervisor, OpenVikingSupervisor } from "./openviking/index.js";
 import {
-  EMBEDDER_GATE_MAX_WAIT_MS,
-  LocalEmbedderSupervisor,
   OpenVikingClient,
-  OpenVikingSupervisor,
+  REEMBED_STATUS_FILE,
   ReembedDriver,
   keyFromFile,
   memoryServing,
+  readPublishedReembedStatus,
   openVikingContextAssembler,
   openVikingStore,
   type OvRequestRecord,
 } from "./openviking/index.js";
 import {
-  OV_REVIEWER_KEY_SECRET,
   keyChangeWatcher,
   openVikingSessionLifecycle,
   type OvSessionLifecycle,
   readOvcliKey,
   readRetiredUrisFile,
+  reviewerKeyPath,
   writeRecallHint,
   writeRetiredUris,
 } from "./memory/ovsession.js";
@@ -123,10 +139,12 @@ import {
   type MemoryStatus,
 } from "./memory/health.js";
 import { credentialProbe } from "./openviking/probe.js";
+import { startOpenVikingPair } from "./openviking/stack.js";
 import {
   provisionReportPath,
   raiseProvisionWake,
   readProvisionReport,
+  acknowledgeProvisionReport,
 } from "./openviking/provisionreport.js";
 import { countedGapSink } from "./openviking/gapsink.js";
 import { recoverPrForOperator } from "./operator-recovery.js";
@@ -145,7 +163,7 @@ import { SlackRouter } from "./slack/router.js";
 import { SlackSocketClient } from "./slack/socket.js";
 import type { SlackTransport } from "./slack/types.js";
 import { StateStore, type RoundRow } from "./state.js";
-import { deliverablePosting, withApprovalCiPrecheck } from "./posting-outbox.js";
+import { deliverablePosting, gatedPostingDelivery } from "./posting-outbox.js";
 import { readPostingReceipt } from "./posting-receipt.js";
 import type { RecheckOrder } from "./recheck.js";
 import {
@@ -219,7 +237,11 @@ export function buildParts(
   // config.toml, the preset and the defaults. A malformed `[lenses]` table
   // fails the boot loudly, like every other profile loader.
   // The profile's `[posting]` policy rides the same overlay (packages/pi-plugin/src/postingpolicy.ts).
-  const overlaid = applyProfileOverlays(root, loaded, homeProfileLookup());
+  // A refusal there refuses the config: one line at the entry, never a stack.
+  const overlaid = withProfileOverlays(root, loaded);
+  // The repository the daemon reviews: the parser lets the shipped example's
+  // empty `[github] repo` through, the daemon refuses it here, the same way.
+  requireReviewedRepo(overlaid);
   // A failed optional boot migration leaves its destination incomplete. No
   // client, raw session or supervisor may open it until the next clean boot.
   // Memory switched off for this host (no Docker outside the image) is the
@@ -236,7 +258,7 @@ export function buildParts(
   const minter = githubCredential(cfg.github);
   const gate: MutationGate = new MutationGate(
     cfg.dry_run,
-    join(root, "state", "dryrun"),
+    join(operatorStateDir(root), "dryrun"),
     (intent: MutationIntent) => adapter.executeMutation(intent),
   );
   const adapter: GitHubAdapter = new GitHubAdapter(cfg, minter, gate);
@@ -249,7 +271,7 @@ export function buildParts(
     ? openVikingSessionLifecycle(
         new OpenVikingClient({
           ...ovConnection(cfg.openviking),
-          apiKey: keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET)),
+          apiKey: keyFromFile(reviewerKeyPath(cfg)),
           // Counted with the daemon's other requests.
           onRequest: (r) => memoryRequests.sink?.(r),
         }),
@@ -349,8 +371,7 @@ export interface SlackWiringOptions {
   previousStatus?: string;
   /**
    * The origin store, when the caller already owns one. `createProductionDaemon`
-   * builds it before the daemon so the belt reads the overseer's accepted
-   * wakes. Omitted ⇒ built here (tests).
+   * builds it before the daemon so the belt and the Slack runtime share it. Omitted ⇒ built here (tests).
    */
   origins?: OriginStore;
 }
@@ -461,7 +482,7 @@ export async function startSlack(opts: SlackWiringOptions): Promise<SlackRuntime
 
   const slackReply = makeSlackReply({ cfg, store, api: transport, now, log: (line) => log(line) });
   const commands = new CommandWatcher({
-    dir: join(root, "commands", "slack"),
+    dir: join(operatorDir(root, "commands"), "slack"),
     scope: "slack",
     tier: { dir: "slack", currentOrigin: () => origins.latest() },
     deps: { ...opts.commandDeps, slackReply },
@@ -526,7 +547,7 @@ export async function startSlack(opts: SlackWiringOptions): Promise<SlackRuntime
  * The local Slack belt both daemon-side watchers install (`commands/` and
  * `commands/operator/`): with Slack live, a file is refused while the turn
  * being served was caused by a non-owner Slack message — read through
- * `latestAny()`, which only a daemon wake's `local` origin supersedes, and
+ * `latestAny()` (Slack inbound turns are retired, so no origin is stamped), and
  * `slack_reply` is executable there. Slack off ⇒ no tier gate at all and the
  * handlers as given.
  */
@@ -564,7 +585,7 @@ export function buildLocalCommandWatcher(opts: {
 }): CommandWatcher {
   const { slack } = opts;
   return new CommandWatcher({
-    dir: join(opts.root, "commands"),
+    dir: operatorDir(opts.root, "commands"),
     ...localSlackBelt(slack, opts.deps),
     store: opts.store,
     log: opts.log,
@@ -593,7 +614,7 @@ export function buildOperatorCommandWatcher(opts: {
 }): CommandWatcher {
   const { slack } = opts;
   return new CommandWatcher({
-    dir: join(opts.root, "commands", "operator"),
+    dir: join(operatorDir(opts.root, "commands"), "operator"),
     operator: processOperatorSeal(),
     ...localSlackBelt(slack, opts.deps),
     store: opts.store,
@@ -612,6 +633,22 @@ export function piAuthWatchDirs(sessions: Pick<PiSessionManager, "sessionsRoot">
   // pi's default global store — the same dir the archiver's pi-global store
   // moves day-old files out of: one definition, `piGlobalSessionsDir`.
   return [sessions.sessionsRoot(), piGlobalSessionsDir()];
+}
+
+/**
+ * Where the `eod-digest` command lands: the day's digest filed in the
+ * daemon's own digest directory, the file `digestWritten` and the dashboard
+ * read. tests/eod-seed-coherence.test.ts drives the sweep prompt's example
+ * through it.
+ */
+export function routeEodDigest(
+  digestDir: string,
+  store: Pick<StateStore, "logEvent">,
+  digest: { day: string; text: string },
+): FileOutcome {
+  const path = writeDigest(digest.day, digest.text, digestDir);
+  store.logEvent("eod_digest_filed", null, { day: digest.day, chars: digest.text.length });
+  return { ok: true, path };
 }
 
 /**
@@ -710,11 +747,21 @@ export function slackOriginStore(root: string, now?: () => Date): OriginStore {
 
 export function createProductionDaemon(parts: ProductionParts = buildParts()): Daemon {
   const { cfg, root, gate, adapter, sessions } = parts;
+  // The daemon's state, where every reader of it opens it (src/homes.ts
+  // operatorStateDir): put there first, before anything opens it. A
+  // package-manager install keeps it in its daemon home and reaches it from
+  // `<root>/state` too, where its sessions write; an install that cannot, or
+  // whose state home still holds an earlier build's, is refused in one line
+  // at the entry (src/configrefusal.ts).
+  const stateDir = placeDaemonState(root);
+  // The end-of-day digests, where the rule keeps them beside the state (the
+  // daemon home for a package-manager install, never inside the package).
+  const digestDir = operatorDir(root, "digest");
   const memoryBootAt = new Date();
   const log = (msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? "");
   // The last run's heartbeat, read before start() writes this boot's first
   // status.json over it: the Slack `daemon.up` downtime is measured from it.
-  const previousStatus = readPreviousStatus(join(root, "state", "status.json"));
+  const previousStatus = readPreviousStatus(join(stateDir, "status.json"));
 
   // The daemon's one memory store, built in onStart once secrets are readable.
   // Everything that needs it is late-bound through this holder: the round
@@ -741,7 +788,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // migration gate, the round pre-check and the prompt's migration-gate prose;
   // "none" (no profile, no file, no key) runs none of that machinery.
   const ecosystem = ecosystemFor(
-    loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup()),
+    refusingProfile(() => loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup())),
   );
   log(`profile ${cfg.review.profile || "(none)"}: ecosystem ${ecosystem.name}`);
 
@@ -763,7 +810,15 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   });
   // The daemon's one store, built here so the worker world (the host the daemon's
   // state machine speaks to) can exist before the daemon does.
-  const store = new StateStore(join(root, "state", "state.db"));
+  const store = new StateStore(join(stateDir, "state.db"));
+  // The model's tools run in the state directory's group: a state.db file
+  // another uid owns that the store could not make private is said at start,
+  // loudly and on the anomaly record, never served silently.
+  if (store.notPrivate.length > 0) {
+    const detail = `state.db is not private, and the daemon cannot chmod it to 600 (another uid owns it): ${store.notPrivate.join(", ")} — chown to the daemon's uid`;
+    log(`WARNING ${detail}`);
+    store.logAnomaly("state_db_not_private", null, null, detail);
+  }
   // The bot login's single refresher (src/loginrefresh/), spawned by
   // path so this process imports neither pi nor src/engine/. Only built when
   // `[login_refresh] enabled`.
@@ -823,7 +878,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   let commands: CommandWatcher | null = null;
   let operatorCommands: CommandWatcher | null = null;
   let slack: SlackRuntime | null = null;
-  // onStart's own intervals (the overseer rotation, the agents day check),
+  // onStart's own intervals (the agents day check),
   // cleared at stop like every other timer.
   const intervals: Array<ReturnType<typeof setInterval>> = [];
   // The [feedback] engine, built in onStart (it needs the memory store). A
@@ -900,9 +955,13 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // Timer-armed, never awaited; its block rides inside the heartbeat's
   // `openviking` entry.
   let reembed: ReembedDriver | null = null;
+  // Under the memory sidecar (endpoint = "remote") the driver and its journal
+  // are the sidecar's: the block it publishes in the directory the two share
+  // (REEMBED_STATUS_FILE, beside the provisioning report) rides instead.
+  let publishedReembed: string | null = null;
   // Worker liveness: the archiver, the startup orphan sweep and operator
   // recovery read the supervisor's lease files, never a tmux listing.
-  const workerLive = createWorkerLiveness({ runDir: runDirOf(join(root, "state")) });
+  const workerLive = createWorkerLiveness({ runDir: runDirOf(stateDir) });
   // The webhook-URL self-heal. Only ever constructed when [ingress]
   // shape = "tunnel-file".
   let webhookHeal: WebhookHealer | null = null;
@@ -929,52 +988,51 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // The profile's lens-heuristics extension, loaded once here so a
   // malformed heuristics.toml fails the assembly loudly (same contract as the
   // addenda pack below) and every dispatch selects with the same predicates.
-  const profileHeuristics = loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup());
+  // A refusal here, or of the threat model below, refuses the config: one
+  // line at the entry, never a stack.
+  const profileHeuristics = refusingProfile(() =>
+    loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup()),
+  );
   // The profile's threat model, read once here for the same reason: an
   // unreadable file fails the assembly loudly. The reviewed repository's own
   // (`.qcr/threat-model.md` at each round's base) wins over it.
-  const profileThreatModel = loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup());
+  const profileThreatModel = refusingProfile(() =>
+    loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup()),
+  );
 
   // The gate's loud line (app-self-config executions) goes to the
   // daemon log; the default console fallback covers any unwired gate.
   gate.setLog(log);
 
-  const approvalPrecheck = {
-    listChecks: (head: string) => adapter.listChecks(head),
-    enabled: cfg.guards.block_approve_on_red_ci,
-    noChecksIsRed: cfg.guards.no_checks_is_red,
-    log,
-  };
+  // A [feedback] signal is owed its reviewer-memory entry whenever memory is
+  // configured on — even in a boot whose memory cannot be opened (a failed
+  // boot migration folds `enabled` off for this boot only): its row waits
+  // `pending` for a later clean boot's backfill pump, never `skipped` as the
+  // operator's off is. Nothing writes memory this boot (`memoryWritable`).
+  const feedbackMemoryOwed = cfg.openviking.enabled || parts.memoryBootFailure !== undefined;
+  // A host that switched memory off (no Docker outside the image) skips the
+  // signal like the operator's off, but its config still says enabled =
+  // true: the skipped row says the host's reason.
+  const feedbackMemoryOffNote =
+    parts.memoryOff !== undefined ? hostMemoryOffNote(parts.memoryOff) : undefined;
+
   const daemon = createDaemon({
     cfg,
     root,
     store,
     adapter,
+    feedbackMemoryOwed,
+    feedbackMemoryOffNote,
     ...(parts.runHost ? { runHost: parts.runHost } : {}),
-    postingDelivery: {
-      // Every daemon delivery of an APPROVE carries the CI pre-check: CI
-      // that cannot be read holds the delivery (`pr-unreadable`, no POST,
-      // retried), so an approval is never posted over unknown CI. CI that
-      // the pre-check reads red is carried forward: the APPROVE goes to the
-      // gate with that state (`approvalCiWithheld`), and guard 4 withholds it
-      // without a second read there that fails open. The receipt says so
-      // (`delivered_by: daemon_retry`) and the verdict apply reads it as
-      // `approval_withheld`, so a red-CI approval never loops on a refusal.
-      createReview: (pr, payload) =>
-        withApprovalCiPrecheck(approvalPrecheck, pr, payload, (asked, ci) =>
-          adapter.createReview(pr, asked, ci ? { approvalCiWithheld: ci } : undefined),
-        ),
-      listReviewsFull: (pr) => adapter.listReviewsFull(pr),
-      // The deferred-posting retry: through the gate, whose guards bind as
-      // on any review; only guard 5 is exempt, via `postingRetry`.
-      createDeferredReview: (pr, payload, postingKey) =>
-        withApprovalCiPrecheck(approvalPrecheck, pr, payload, (asked, ci) =>
-          adapter.createReview(pr, asked, {
-            postingRetry: postingKey,
-            ...(ci ? { approvalCiWithheld: ci } : {}),
-          }),
-        ),
-    },
+    // Every daemon delivery goes through the gated adapter, an APPROVE with
+    // the CI pre-check; a red-CI approval the gate withholds is confirmed as
+    // such (`delivered_by: daemon_retry`, `approval_withheld`), so it never
+    // loops on a refusal. The deferred retry is exempt from guard 5 alone.
+    postingDelivery: gatedPostingDelivery(adapter, {
+      enabled: cfg.guards.block_approve_on_red_ci,
+      noChecksIsRed: cfg.guards.no_checks_is_red,
+      log,
+    }),
     hooks: botHost,
     writeInbox,
     renderPrompt,
@@ -1021,7 +1079,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           store: daemon.store,
           ledger: lessonLedger,
           adapter,
-          sidecarPath: (n, k) => priorSidecarPath(join(root, "state"), n, k),
+          sidecarPath: (n, k) => priorSidecarPath(stateDir, n, k),
           log,
         },
         target,
@@ -1061,7 +1119,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     dependencySources: async (worktreePath, files) =>
       renderDependencyNote(
         await prepareDependencySources(worktreePath, files, {
-          cacheDir: join(root, "state", "depcache"),
+          cacheDir: join(stateDir, "depcache"),
           log: (line) => log(`deps: ${line}`),
         }),
       ),
@@ -1087,19 +1145,24 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     // store exists. Off ⇒ this resolves undefined forever and dispatch/verdicts
     // never see an announcer.
     announce: () => slack?.announcer,
-    digestHeadline: () => latestDigestHeadline(join(root, "digest")),
+    digestHeadline: () => latestDigestHeadline(digestDir),
     // Passive pi auth-failure watch: the JSONLs pi actually writes.
     piSessionsDir: piAuthWatchDirs(sessions),
     // The memory engine's heartbeat block — a cached, synchronous
     // read of the supervisor's last health + /proc sample, plus the reembed
-    // journal (one small synchronous file read per heartbeat) and the local
-    // embedder's status.
+    // journal — this daemon's driver, or under the sidecar the block it
+    // published (one small synchronous file read per heartbeat either way) —
+    // and the local embedder's status.
     openvikingStatus: () => {
       const status = openviking?.status();
       if (!status) return status;
       return {
         ...status,
-        ...(reembed ? { reembed: reembed.status() } : {}),
+        ...(reembed
+          ? { reembed: reembed.status() }
+          : publishedReembed
+            ? { reembed: readPublishedReembedStatus(publishedReembed) }
+            : {}),
         ...(localEmbedder ? { embedder: localEmbedder.status() } : {}),
       };
     },
@@ -1189,7 +1252,8 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // row waits `pending` for the backfill pump.
         const res = ledgerFeedbackSignal(daemon.store, e, {
           timezone: cfg.ops.timezone,
-          memoryEnabled: cfg.openviking.enabled,
+          memoryEnabled: feedbackMemoryOwed,
+          memoryOffNote: feedbackMemoryOffNote,
         });
         if (res.result === "recorded") feedbackLedgeredEarly = true;
         log(
@@ -1210,61 +1274,60 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // The local English embedder starts before it — the server's /ready
       // probes it — and the server's first start waits for it
       // to serve, bounded (EMBEDDER_GATE_MAX_WAIT_MS). Neither is awaited here.
-      localEmbedder = new LocalEmbedderSupervisor({ cfg: cfg.openviking, repoRoot: root, log });
-      localEmbedder.start();
-      const embedderForGate = localEmbedder;
-      openviking = new OpenVikingSupervisor({
+      const pair = startOpenVikingPair({
         cfg: cfg.openviking,
+        repoRoot: root,
         log,
-        startGate: {
-          open: () => embedderForGate.gateOpen(),
-          maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,
-          what: "the local embedder",
-        },
-        // A running server that stopped answering is restarted; each one is a
-        // durable anomaly row (quiet: memory health carries the loud side).
-        onLivenessRestart: (detail) => {
-          try {
-            d.store.logAnomaly("openviking_liveness_restart", null, null, detail);
-          } catch (err) {
-            log("openviking: liveness restart anomaly not recorded", err);
-          }
-        },
-        // The reviewer's memory root does not exist on a fresh server until
-        // something creates it. The TUI does this for the companion's sake;
-        // the daemon does it here for its own, each time the server comes up,
-        // so the round path's first sweep lists a real (empty) tree instead
-        // of leaning on how the server spells a missing one.
-        onReady: () => {
-          // Memory health re-measures at once rather than at its next tick:
-          // a server that just came up should read healthy (or say why not)
-          // in seconds, not minutes.
-          void memoryHealth?.probeNow();
-          const store = memoryStore;
-          if (!store?.ensureWritable) return;
-          void store.ensureWritable().then(
-            (res) =>
-              log(
-                `openviking ready: memory root ${res.ok ? "ready" : "NOT ready"} — ${res.message}`,
-              ),
-            (err) => log("openviking ready: memory root check failed", err),
-          );
+        server: {
+          // A running server that stopped answering is restarted; each one is a
+          // durable anomaly row (quiet: memory health carries the loud side).
+          onLivenessRestart: (detail) => {
+            try {
+              d.store.logAnomaly("openviking_liveness_restart", null, null, detail);
+            } catch (err) {
+              log("openviking: liveness restart anomaly not recorded", err);
+            }
+          },
+          // The reviewer's memory root does not exist on a fresh server until
+          // something creates it. The TUI does this for the companion's sake;
+          // the daemon does it here for its own, each time the server comes up,
+          // so the round path's first sweep lists a real (empty) tree instead
+          // of leaning on how the server spells a missing one.
+          onReady: () => {
+            // Memory health re-measures at once rather than at its next tick:
+            // a server that just came up should read healthy (or say why not)
+            // in seconds, not minutes.
+            void memoryHealth?.probeNow();
+            const store = memoryStore;
+            if (!store?.ensureWritable) return;
+            void store.ensureWritable().then(
+              (res) =>
+                log(
+                  `openviking ready: memory root ${res.ok ? "ready" : "NOT ready"} — ${res.message}`,
+                ),
+              (err) => log("openviking ready: memory root check failed", err),
+            );
+          },
         },
       });
-      openviking.start();
+      localEmbedder = pair.embedder;
+      openviking = pair.server;
       const supervisor = openviking;
       // Under the memory sidecar (endpoint = remote) the store, its journal
       // and the re-embed migration live in the sidecar, which runs its own
-      // driver at its boot: this daemon has neither the journal nor ov.conf.
+      // driver at its boot: this daemon has neither the journal nor ov.conf,
+      // and reads the block the sidecar publishes instead.
       if (cfg.openviking.endpoint === "local") {
         reembed = new ReembedDriver({
           cfg: cfg.openviking,
           repoRoot: root,
-          keyPath: join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET),
+          keyPath: reviewerKeyPath(cfg),
           ready: () => supervisor.status().ready,
           log,
         });
         reembed.start();
+      } else if (cfg.openviking.enabled) {
+        publishedReembed = join(dirname(provisionReportPath(root)), REEMBED_STATUS_FILE);
       }
 
       // Lens agents: expand {{include:...}} + per-pass model overrides into
@@ -1299,7 +1362,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         (buildDay) => {
           const fb = feedbackDayAddendum(d.store.feedbackCommentsForDay(buildDay), buildDay);
           const lessonAdd = lessonAddendaFor(cfg.memory.delivery, lessonLedger);
-          const built = buildAgents(join(root, "agents"), join(root, "state", "agents"), {
+          const built = buildAgents(join(root, "agents"), join(stateDir, "agents"), {
             root,
             tiers: cfg.models.tiers,
             riskPasses: cfg.models.risk_passes,
@@ -1342,7 +1405,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // watcher: it re-stats the file every TTL and the client drops its
       // cache on a 401, so a rotated key is re-read rather than a dead one
       // held forever.
-      const reviewerKey = keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET));
+      const reviewerKey = keyFromFile(reviewerKeyPath(cfg));
       // The counted `openviking_gap`: every gap counted into the memory
       // block, and a quiet anomaly row at most once an hour per op:code that
       // carries the running count (src/openviking/gapsink.ts).
@@ -1380,7 +1443,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         rebuildAgents,
         memory,
         // Memory switched off: signals are ledgered `skipped`, never owed.
-        memoryEnabled: cfg.openviking.enabled,
+        // Unavailable for this boot: owed, and written by a later boot.
+        memoryEnabled: feedbackMemoryOwed,
+        memoryWritable: cfg.openviking.enabled,
+        memoryOffNote: feedbackMemoryOffNote,
         log,
       });
       // Same-day [feedback] comments ledgered in the boot gap reach the
@@ -1417,7 +1483,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // (Built before the first agents build — the kill switch decides the
       // validator's lesson addendum; this keeps that same ledger.)
       lessonLedger = lessonLedger ?? new LessonLedger(d.store);
-      if (cfg.openviking.enabled && cfg.memory.delivery !== "off") {
+      if (lessonSelectorRuns(cfg)) {
         // Its own client — no health observer, no counted gap — so a find
         // the round's budget aborts never reads as memory failing (the
         // health window would otherwise call a slow-but-working server
@@ -1523,7 +1589,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
             save: (incident) => d.store.recordMemoryIncident(incident),
           },
           where: {
-            daemon: `secrets/${OV_REVIEWER_KEY_SECRET}`,
+            daemon: reviewerKeyPath(cfg),
             sessions: "ovcli.conf in the pi HOME",
           },
           log,
@@ -1541,6 +1607,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         const prov = readProvisionReport(provisionReportPath(root));
         memoryHealth.setProvision(prov);
         raiseProvisionWake(d.store, prov);
+        acknowledgeProvisionReport(root, prov);
         memoryHealth.start();
 
         // The backfill pump. It writes owed [feedback] signals through the
@@ -1592,6 +1659,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           // The bot ACCOUNT, against captured human comments: none in person
           // mode, where the person's replies are a human's.
           botLogin: botAccountLogin(cfg.github),
+          // Whose comments in the backfill's read are a human's (person mode:
+          // the reviewer's marked words under the person's login are not).
+          identity: cfg.github,
           healthy: () => health.currentState() === "healthy",
           // No case batch starts while a review round reads memory (its seed,
           // its lesson selection); every batch sent reports its embedding
@@ -1693,7 +1763,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       const orphans = reconcileOrphanedRounds(d.store, inFlight, {
         log,
         postingOwed: orphanPostingOwed(
-          join(root, "state", "posting-receipts"),
+          join(stateDir, "posting-receipts"),
           cfg.dry_run,
           cfg.github.repo,
         ),
@@ -1778,7 +1848,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           return resumeLever(leverDeps, pr, issuer, () => d.pump());
         },
         flagOwner(message) {
-          const flags = join(root, "state", "flags");
+          const flags = join(stateDir, "flags");
           mkdirSync(flags, { recursive: true });
           // owner.log; older entries live on in the legacy owner-legacy.log,
           // which nothing writes.
@@ -1862,6 +1932,12 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // `learner` is read at call time, never captured at wiring.
         curationReceipt(receipt) {
           return routeCurationReceipt(learner, receipt);
+        },
+        // The EOD sweep's digest, filed where the dashboard, the status
+        // headline and the pin watch read it: the sweep runs in the
+        // companion, which may be on another host than this root.
+        eodDigest(digest) {
+          return routeEodDigest(digestDir, d.store, digest);
         },
         // Deploy-window drain. On = the webhook answers 200 and drops, the
         // pump starts nothing, recheck/ping-pong/EOD hold — in-flight rounds
@@ -1952,7 +2028,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
               logAnomaly: (kind, pr, reason, detail, injectMessage) =>
                 d.store.logAnomaly(kind, pr, reason, detail, injectMessage),
               timeZone: cfg.eod.timezone,
-              digestReady: (date) => digestWritten(date, join(root, "digest")),
+              digestReady: (date) => digestWritten(date, digestDir),
+              // The window is the curator's: it does not run while the sweep
+              // still waits in the companion inbox for the TUI to take it.
+              sweepPending: (date) => inbox.eodPending(date),
               windowMin: cfg.eod.pinned_watchdog_window_min,
               log,
             })
@@ -1992,18 +2071,33 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // section instead of dropping it: no learner on this daemon, or a
         // packet that failed or missed the wait.
         noCuration: (date) => renderNoPacketSection(date, learner ? "unavailable" : "off"),
+        // §4's digest reaches this daemon as an `eod-digest` command (the
+        // `eodDigest` handler files it under this root): the sweep runs in the
+        // companion, whose working directory is not this root.
+        digestDelivery: renderDigestDeliverySection,
+        // §3's improvement branch rides the `file-improvement-pr` command as a
+        // bundle: the sweep's scratch worktree is not this daemon's clone.
+        improvementHandoff: renderImprovementHandoffSection(cfg.github.base_branch),
         // Deploy-window drain: the sweep does not fire into a board being
         // drained for a deploy — it is deferred: the day is persisted in
         // state.db and fires once the drain lifts, across a restart too.
         shouldHold: () => d.store.drainState().draining,
         // One sweep at a time: while the pinned-area watch window of the
-        // last sweep is open, the next day (a deferred one above all — they
-        // queue back to back after a drain) waits behind it, so each window
-        // judges its own day's work under its own date.
+        // last sweep is open — that sweep still waiting in the companion inbox
+        // included — the next day (a deferred one above all — they queue back
+        // to back after a drain) waits behind it, so each window judges its
+        // own day's work under its own date.
         sweepInFlight: () => pinWatch?.isOpen() === true,
         deferred: {
           load: () => d.store.eodDeferredDates(),
           save: (dates) => d.store.recordEodDeferred(dates),
+          lastOwed: () => d.store.eodLastOwedDate(),
+        },
+        // A restart spanning the EOD hour: no daemon was there for it, so
+        // this boot owes the day, and it fires like a deferred one.
+        onMissed: (date) => {
+          d.store.logEvent("eod_missed_while_down", null, { date });
+          log(`EOD sweep for ${date} owed — no daemon was running at its hour; it fires now`);
         },
         onDeferredStoreFailed: (op, dates, err) =>
           log(

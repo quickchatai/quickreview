@@ -55,6 +55,12 @@ export interface CheckSummary {
    * workflow that replaced it. Such a row is a husk, not evidence, and
    * `latestRunPerName` drops it. Never set on a commit status. */
   superseded_by_run?: number;
+  /** Set by the adapter on a check-run whose own workflow run has completed
+   * (`settledSuites`): that run's id. No job of a completed run is still
+   * running, so when such a row carries a conclusion, the conclusion is its
+   * outcome whatever its `status` says (`checkOutcome`). Never set on a
+   * commit status. */
+  settled_by_run?: number;
 }
 
 /**
@@ -72,6 +78,34 @@ export interface WorkflowRunSummary {
   status: string;
   conclusion: string | null;
   created_at: string;
+}
+
+/**
+ * The workflow runs of one head, from the raw `GET /actions/runs?head_sha=`
+ * rows: a row that does not say what a run needs is dropped, and a run of
+ * another commit is never this head's evidence. The adapter and
+ * `scripts/pr-checks.sh` (through `scripts/workflow-run-suites.mjs`) both read
+ * the rows through this one parser.
+ */
+export function workflowRunsFromRows(rows: readonly unknown[], ref: string): WorkflowRunSummary[] {
+  const runs: WorkflowRunSummary[] = [];
+  for (const row of rows) {
+    const r = row as Record<string, unknown> | null;
+    if (typeof r?.["id"] !== "number" || typeof r["workflow_id"] !== "number") continue;
+    if (typeof r["created_at"] !== "string") continue;
+    const head = r["head_sha"];
+    if (typeof head === "string" && head.toLowerCase() !== ref.toLowerCase()) continue;
+    runs.push({
+      id: r["id"],
+      workflow_id: r["workflow_id"],
+      event: typeof r["event"] === "string" ? r["event"] : "",
+      check_suite_id: typeof r["check_suite_id"] === "number" ? r["check_suite_id"] : null,
+      status: typeof r["status"] === "string" ? r["status"] : "",
+      conclusion: typeof r["conclusion"] === "string" ? r["conclusion"] : null,
+      created_at: r["created_at"],
+    });
+  }
+  return runs;
 }
 
 /**
@@ -103,8 +137,9 @@ export interface WorkflowRunSummary {
  *  - The newest run is never superseded, so a run cancelled by hand with no
  *    successor still counts — a cancellation is never blanket-ignored.
  *
- * `scripts/pr-checks.sh` applies the same rule; the case table in
- * `tests/helpers/superseded-run-fixture.ts` drives both.
+ * `scripts/pr-checks.sh` calls this function through
+ * `scripts/workflow-run-suites.mjs`; the case table in
+ * `tests/helpers/superseded-run-fixture.ts` drives both readers.
  */
 export function supersededSuites(
   runs: readonly WorkflowRunSummary[],
@@ -128,6 +163,36 @@ export function supersededSuites(
     if ((r.status ?? "").toLowerCase() !== "completed") continue;
     if ((r.conclusion ?? "").toLowerCase() !== "cancelled") continue;
     out.set(r.check_suite_id, top.id);
+  }
+  return out;
+}
+
+/**
+ * The check suites of the workflow runs that have completed, mapped to the id
+ * of each run. The adapter stamps it on those suites' check-runs
+ * (`settled_by_run`), and `checkOutcome` states what the stamp decides.
+ *
+ * Why a check-run's own `status` is not enough: GitHub can leave the check-run
+ * of a finished job reporting `in_progress` for good, with its conclusion and
+ * its `completed_at` both set, beside a workflow run that reads `completed`.
+ * Nothing ever completes that row, so a head that counts it as running reads
+ * pending forever and a withheld approval is never given.
+ *
+ * The rule is conservative: only a run that reads `completed` settles its
+ * suite. A run that is queued or running, a re-run included, settles nothing,
+ * and neither does a check-run outside every workflow run in the read (another
+ * app's check, or the runs unreadable): those count by their status, as before.
+ *
+ * `scripts/pr-checks.sh` calls this function through
+ * `scripts/workflow-run-suites.mjs`; the case table in
+ * `tests/helpers/stale-status-fixture.ts` drives both readers.
+ */
+export function settledSuites(runs: readonly WorkflowRunSummary[]): Map<number, number> {
+  const out = new Map<number, number>();
+  for (const r of runs) {
+    if (r.check_suite_id === null) continue;
+    if ((r.status ?? "").toLowerCase() !== "completed") continue;
+    out.set(r.check_suite_id, r.id);
   }
   return out;
 }
@@ -237,11 +302,18 @@ export function classifyCi(allChecks: readonly CheckSummary[]): CiState {
  * reading of a check anything else (the escalation's failing-check rule)
  * may use. `failed` is every finished conclusion that is neither a success
  * nor inert: failure, cancelled, timed_out, action_required, stale, …
+ *
+ * A check-run is finished when its status says so, or when its own workflow
+ * run has completed and it carries a conclusion (`settledSuites`): then the
+ * status is stale and the conclusion is read, whichever it is. A row with no
+ * conclusion stays pending either way; there is nothing to read in its place.
  */
 export function checkOutcome(c: CheckSummary): "pending" | "success" | "inert" | "failed" {
   const status = (c.status ?? "").toLowerCase();
   const conclusion = (c.conclusion ?? "").toLowerCase();
-  if (UNFINISHED.has(status) || (status !== "completed" && conclusion === "")) return "pending";
+  const settled = c.source === "check_run" && c.settled_by_run !== undefined && conclusion !== "";
+  if (!settled && (UNFINISHED.has(status) || (status !== "completed" && conclusion === "")))
+    return "pending";
   if (conclusion === "success") return "success";
   if (INERT_CONCLUSIONS.has(conclusion)) return "inert";
   return "failed";

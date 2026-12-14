@@ -105,6 +105,14 @@ function request(over: Partial<EscalationRequest> = {}): EscalationRequest {
   };
 }
 
+/** The logins a comment body would notify: GitHub links an `@login` (or an
+ * `@org/team`) that no word character precedes. */
+function liveMentions(body: string): string[] {
+  return [...body.matchAll(/(?<![A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9-]*(?:\/[\w.-]+)?)/g)].map(
+    (m) => m[1]!,
+  );
+}
+
 /** The write half, recorded. */
 function fakeAdapter(
   over: { blocked?: string; throws?: boolean; dryRun?: boolean; requestThrows?: boolean } = {},
@@ -802,6 +810,90 @@ describe("INVARIANT 1 — the reviewer still decides; escalation rides beside th
       )
       .all();
     expect(open).toEqual([]);
+    s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // A later round that is only started (no verdict yet, perhaps never one: a
+  // head move, a cancel) has no evaluation of its own. It must not settle the
+  // earlier round's deferred evaluation: that one stays owed.
+  // MUTATION: decide `later` from roundsFor() again — round 1's owed
+  // evaluation is finished with no evaluation at all; this fails.
+  it("a deferred evaluation is not settled by a later round that has no evaluation of its own", async () => {
+    const s = new StateStore(":memory:");
+    const dir = mkdtempSync(join(tmpdir(), "qcr-esc-later-none-"));
+    const adapter: VerdictAdapter = {
+      async addLabel() {
+        return { executed: true };
+      },
+      async removeLabel() {
+        return { executed: true };
+      },
+      async listPrFiles() {
+        return [{ filename: "a.py" }];
+      },
+      async getPr() {
+        throw new Error("GET /pulls/48 -> 502");
+      },
+      async createReview() {
+        return { executed: true };
+      },
+    };
+    const hooks: SessionHooks = {
+      async dispatchRound() {},
+      async inject() {},
+      async archiveAndClose() {},
+    };
+    s.setAnomalySink(() => {});
+    s.upsertPr({
+      number: 48,
+      state: "reviewing",
+      head_sha: HEAD,
+      title: "T",
+      author: "a",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const w = new VerdictWatcher({
+      cfg: {
+        ...cfg,
+        escalation: on({
+          targets: ["teammate-one"],
+          rules: [{ name: "flagged", to: "teammate-one", why: "w", labels: ["needs-eyes"] }],
+        }),
+      },
+      store: s,
+      adapter,
+      hooks,
+      verdictDir: dir,
+      root: dir,
+      usage: {},
+      partialWrite: { windowMs: 0 },
+      ledgerCheckDelayMs: 0,
+      now: () => new Date("2026-08-31T12:00:00Z"),
+    });
+    s.startRound(48, "first", ["pass-baseline"], 30);
+    writeFileSync(
+      join(dir, "pr-48-round-1.json"),
+      JSON.stringify({
+        pr: 48,
+        round_no: 1,
+        verdict: "APPROVE",
+        head_sha: HEAD,
+        finished_at: "2026-08-31T12:00:00Z",
+      }),
+    );
+    // round 2 starts while round 1's verdict is still unread
+    s.startRound(48, "re-review", ["pass-baseline"], 30);
+    await w.sweep();
+    await w.idle();
+    const open = s.db
+      .prepare(
+        "SELECT round_no FROM round_work WHERE kind = 'escalations' AND completed_at IS NULL",
+      )
+      .all();
+    expect(open).toEqual([{ round_no: 1 }]);
     s.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -1692,6 +1784,52 @@ describe("session-judgement escalation is bounded, daemon-side", () => {
     expect(adapter.requests).toHaveLength(0);
     expect(outcomes[0]!.refused).toBe("target-not-configured");
     expect(store.recentEvents(10).map((e) => e.kind)).toContain("escalation_refused");
+  });
+
+  // The target bound is the structured `target`; the prose beside it is the
+  // model's, and GitHub notifies every `@login` a comment body names.
+  // MUTATION: drop `withoutLiveMentions` from `prose` in
+  // validateEscalationRequest, or from `decisionName` (src/escalation.ts) —
+  // the note pings a login the operator never listed, and this fails.
+  it("cannot reach anyone else through its prose either: the target is the note's one live mention", async () => {
+    const adapter = fakeAdapter();
+    const outcomes = await deliverEscalations(
+      { cfg: on({ session_judgement: true }), store, adapter },
+      {
+        pr: 9,
+        verdict: "APPROVE",
+        head_sha: HEAD,
+        changed_paths: CHANGED,
+        sessionCandidates: [
+          {
+            target: "teammate-one",
+            scope: { kind: "decision", decision: "the retry contract @outsider owns" },
+            question: "Does the retry double-charge, @outsider? cc @acme/payments",
+            why: "you and @teammate-two own billing (@outsider wrote it)",
+          },
+        ],
+      },
+    );
+    expect(outcomes[0]!.comment_executed).toBe(true);
+    const body = (adapter.reviews[0]!.payload as { body: string }).body;
+    expect(liveMentions(body)).toEqual(["teammate-one"]);
+    // The words are kept; only the notification is gone.
+    expect(body).toContain("outsider");
+    expect(body).toContain("acme/payments");
+  });
+
+  it("a model-written finding title cannot mention anyone through a rule's decision scope", () => {
+    const c = on({ rules: [{ name: "sev", to: "teammate-one", why: "w", min_severity: "P1" }] });
+    const [req] = evaluateEscalationRules(
+      c,
+      facts({
+        findings: [{ severity: "P0", title: "the retry budget @outsider set is unbounded" }],
+      }),
+    );
+    expect(req).toBeDefined();
+    expect(liveMentions(renderEscalationComment(req!, { verdict: "APPROVE" }))).toEqual([
+      "teammate-one",
+    ]);
   });
 
   it("cannot escalate at all when the operator left session judgement off", async () => {
@@ -2717,6 +2855,127 @@ describe("durable escalation delivery recovery", () => {
     }
   });
 
+  // MUTATION: drop `retryAt(error)` from the reviewer-request note in
+  // continueEscalation (src/escalation.ts) — the owed request is due again at
+  // once, inside the wait GitHub asked for, and this fails.
+  it("an owed reviewer request waits out the retry deadline GitHub gave", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    try {
+      const adapter = {
+        ...fakeAdapter(),
+        requestEscalationReview: vi
+          .fn()
+          .mockRejectedValueOnce(
+            new GitHubRequestError("POST", "/requested_reviewers", 429, "rate limited", 120_000),
+          )
+          .mockResolvedValue({ executed: true }),
+      };
+      const deps = { cfg: on({ shape: "review_request" }), store, adapter };
+      await deliverEscalations(deps, args);
+      expect(store.escalationCount(args.pr)).toBe(1);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.requestEscalationReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date("2026-09-01T12:02:01Z"));
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.requestEscalationReview).toHaveBeenCalledTimes(2);
+      expect(adapter.reviews).toHaveLength(1);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // MUTATION: drop `retryAt(...)` from the comment-lookup note, or from the
+  // unknown-POST note, in continueEscalation (src/escalation.ts) — the
+  // ambiguous comment is looked up again inside GitHub's wait, and this fails.
+  it("an ambiguous comment's lookup, and its POST, wait out the retry deadline GitHub gave", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    try {
+      let landed = "";
+      const adapter = {
+        createReview: vi.fn(async (_pr: number, payload: { body: string }) => {
+          landed = payload.body;
+          // An answer that left the POST's outcome unknown, with GitHub's wait.
+          throw new GitHubRequestError("POST", "/reviews", 503, "unavailable", 90_000);
+        }),
+        findEscalationComment: vi.fn(async (_pr: number, _head: string, marker: string) =>
+          landed.includes(marker) ? { id: 44 } : null,
+        ),
+      };
+      const deps = { cfg: on(), store, adapter };
+      await deliverEscalations(deps, args);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.findEscalationComment).not.toHaveBeenCalled();
+      // Past the POST's wait, the lookup itself is told to wait.
+      vi.setSystemTime(new Date("2026-09-01T12:01:31Z"));
+      adapter.findEscalationComment.mockRejectedValueOnce(
+        new GitHubRequestError("GET", "/reviews", 403, "secondary rate limit", 300_000),
+      );
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.findEscalationComment).toHaveBeenCalledTimes(1);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+      vi.setSystemTime(new Date("2026-09-01T12:04:00Z"));
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.findEscalationComment).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date("2026-09-01T12:06:32Z"));
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.findEscalationComment).toHaveBeenCalledTimes(2);
+      expect(adapter.createReview).toHaveBeenCalledTimes(1);
+      expect(store.escalationCount(args.pr)).toBe(1);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // MUTATION: continue every pending row in deliverEscalations whatever its
+  // phase and head (src/escalation.ts) — the older head's undelivered note
+  // (its verdict, its round, its commit) is what gets posted, and this fails.
+  it("an undelivered obligation for an older head is superseded by the current head's, never posted in its place", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    try {
+      const adapter = {
+        createReview: vi
+          .fn()
+          .mockRejectedValueOnce(
+            new GitHubRequestError("POST", "/reviews", 429, "rate limited", 600_000),
+          )
+          .mockResolvedValue({ executed: true }),
+      };
+      const deps = { cfg: on(), store, adapter };
+      await deliverEscalations(deps, { ...args, round_no: 1 });
+      const NEW_HEAD = "b".repeat(40);
+      vi.setSystemTime(new Date("2026-09-01T12:05:00Z"));
+      await deliverEscalations(deps, {
+        ...args,
+        head_sha: NEW_HEAD,
+        verdict: "REQUEST_CHANGES",
+        round_no: 2,
+      });
+      const key = scopeKey(args.ruleRequests[0]!.scope);
+      const row = store.escalationRecovery(args.pr, args.ruleRequests[0]!.target, key);
+      expect(row).toMatchObject({ phase: "prepared", head_sha: NEW_HEAD, round_no: 2 });
+      // GitHub's wait still holds for the new note.
+      expect(adapter.createReview).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(new Date("2026-09-01T12:10:01Z"));
+      await escalationModule.resumeEscalations(deps);
+      expect(adapter.createReview).toHaveBeenCalledTimes(2);
+      const posted = adapter.createReview.mock.calls[1]![1] as { commit_id: string; body: string };
+      expect(posted.commit_id).toBe(NEW_HEAD);
+      expect(posted.body).toContain("**REQUEST_CHANGES**");
+      expect(posted.body).toContain("(round 2)");
+      expect(store.escalationCount(args.pr)).toBe(1);
+      expect(store.pendingEscalationRecoveries()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the obligation owed when the posting guard could not read the PR", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
@@ -2735,6 +2994,33 @@ describe("durable escalation delivery recovery", () => {
       await escalationModule.resumeEscalations(deps);
       expect(adapter.createReview).toHaveBeenCalledTimes(2);
       expect(store.escalationCount(args.pr)).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // MUTATION: retry the blocked comment 30 s later whatever the guard's read
+  // said — the obligation is due inside GitHub's wait, and this fails.
+  it("an unreadable PR behind a rate limit is retried after GitHub's requested wait", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    try {
+      const adapter = {
+        createReview: vi
+          .fn()
+          .mockResolvedValueOnce({
+            executed: false,
+            blocked: "pr-unreadable",
+            blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 600_000, detail: "x" },
+          })
+          .mockResolvedValue({ executed: true }),
+      };
+      const deps = { cfg: on(), store, adapter };
+      await deliverEscalations(deps, args);
+      vi.setSystemTime(new Date("2026-09-01T12:05:00Z"));
+      expect(store.pendingEscalationRecoveries()).toHaveLength(0);
+      vi.setSystemTime(new Date("2026-09-01T12:10:01Z"));
+      expect(store.pendingEscalationRecoveries()).toHaveLength(1);
     } finally {
       vi.useRealTimers();
     }

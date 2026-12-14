@@ -938,6 +938,28 @@ describe("shipped recheck template", () => {
     expect(out).toContain("trivial (version-bump)");
   });
 
+  // The template limits the session to the lines marked **review this**, so a
+  // list that is not the whole delta must mark the part it does not show —
+  // never leave it ruled out by omission, and never render an unread delta
+  // as "(no files changed)".
+  // MUTATION: render the delta files without the order's gap — red.
+  it.each([
+    ["truncated", /does not show\*\* — \*\*review this\*\*/, /cut the list/],
+    ["diverged", /changed between `a{40}` and `b{40}`\*\* — \*\*review this\*\*/, /not linear/],
+    ["unread", /changed between `a{40}` and `b{40}`\*\* — \*\*review this\*\*/, /could not list/],
+  ] as const)("marks what a %s delta list does not show for review", (why, line, reason) => {
+    const order: RecheckOrder = {
+      ...recheckOrder,
+      files: why === "unread" ? [] : recheckOrder.files.slice(1),
+      delta_gap: { why, from: "a".repeat(40), to: "b".repeat(40) },
+    };
+    const out = renderRecheckPrompt(text, order);
+    expect(out).toMatch(line);
+    expect(out).toMatch(reason);
+    expect(out).toContain(`git diff --name-only ${"a".repeat(40)} ${"b".repeat(40)}`);
+    expect(out).not.toContain("(no files changed)");
+  });
+
   it("carries the standing verdict, the last-reviewed sha and the delta", () => {
     const v = recheckVars(recheckOrder);
     expect(v.standing_verdict).toBe("APPROVE");

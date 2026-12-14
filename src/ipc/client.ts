@@ -64,7 +64,7 @@ export class IpcClient {
     const socket = net.connect(opts.socketPath);
     // Frames that arrived in the same chunk as hello_ok; the connection replays them.
     let early: string[] = [];
-    const hello = await new Promise<IpcMessage>((resolve, reject) => {
+    const hello = await new Promise<IpcMessage | null>((resolve, reject) => {
       const timer = setTimeout(() => {
         socket.destroy();
         reject(new IpcError("timeout", "no hello answer"));
@@ -72,7 +72,12 @@ export class IpcClient {
       const fail = (e: unknown) => {
         clearTimeout(timer);
         socket.destroy();
-        reject(e instanceof IpcError ? e : new IpcError("closed", "could not connect"));
+        const code = (e as NodeJS.ErrnoException | undefined)?.code;
+        reject(
+          e instanceof IpcError
+            ? e
+            : new IpcError("closed", `could not connect${code ? ` (${code})` : ""}`),
+        );
       };
       socket.once("error", fail);
       socket.once("close", () => fail(new IpcError("closed", "closed before hello_ok")));
@@ -100,11 +105,11 @@ export class IpcClient {
         );
       });
     });
-    if (hello.type === "error") {
+    if (hello?.type === "error") {
       socket.destroy();
       throw new IpcError(hello.error.code, hello.error.message);
     }
-    if (hello.type !== "hello_ok") {
+    if (hello?.type !== "hello_ok") {
       socket.destroy();
       throw new IpcError("bad_request", "expected hello_ok");
     }
@@ -208,12 +213,13 @@ export class IpcClient {
 
   private handleLines(lines: string[]): void {
     for (const line of lines) {
-      let msg: IpcMessage;
+      let msg: IpcMessage | null;
       try {
         msg = decodeMessage(line);
       } catch {
         continue; // a message this build cannot read; the next may be fine
       }
+      if (msg === null) continue; // a newer minor's addition: nothing to act on
       if (msg.type === "response") {
         const w = this.waiting.get(msg.id);
         if (w === undefined) continue;

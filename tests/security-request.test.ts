@@ -56,6 +56,8 @@ import type { ExecFn } from "@quickchatai/pi-quickreview/src/execfn.js";
 import { SECURITY_FAMILY } from "@quickchatai/pi-quickreview/src/passes.js";
 import { computeSecurityFacts } from "@quickchatai/pi-quickreview/src/secfacts.js";
 import type { RoundFindingRow } from "@quickchatai/pi-quickreview/src/storerows.js";
+import { parseFindingsRecord } from "@quickchatai/pi-quickreview/src/findingsrecord.js";
+import { isPartialChain } from "@quickchatai/pi-quickreview/src/secevidence.js";
 import type { RoundOrder, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -361,6 +363,37 @@ describe("a request is new evidence, served once", () => {
     );
     expect(store.reviewRequest(42, "security")).toBeUndefined();
   });
+  // MUTATION: drop the `i.open` reopen in applyInterpretation's security_requested
+  // case (src/webhook.ts) — the command meets the stale closed row and is lost.
+  it("a command on a PR GitHub says is open is heard though the row still says closed", async () => {
+    const store = new StateStore(":memory:");
+    tracked(store, 42, "closed");
+    const ack = vi.fn();
+    const touched = vi.fn();
+    const open = commentPayload(`${MENTION} security`, "COLLABORATOR");
+    const i = interpretEvent(
+      "issue_comment",
+      "created",
+      { ...open, issue: { ...open.issue, state: "open" } },
+      interpretDeps(),
+    );
+    await applyInterpretation({ cfg, store, onSecurityAck: ack, onPrTouched: touched }, i);
+    expect(store.getPr(42)?.state).toBe("queued");
+    expect(store.reviewRequest(42, "security")).toMatchObject({ requested_by: "maya-dev" });
+    expect(ack).toHaveBeenCalledOnce();
+    // A payload that says closed (or says nothing) still changes nothing.
+    tracked(store, 43, "closed");
+    const shut = interpretEvent(
+      "issue_comment",
+      "created",
+      { ...open, issue: { number: 43, pull_request: {}, state: "closed" } },
+      interpretDeps(),
+    );
+    await applyInterpretation({ cfg, store, onSecurityAck: ack }, shut);
+    expect(store.getPr(43)?.state).toBe("closed");
+    expect(store.reviewRequest(43, "security")).toBeUndefined();
+  });
+
   // MUTATION: drop the security branch of interpretPullRequest's `unlabeled`
   // (or the `security_withdrawn` case of applyInterpretation) — this fails:
   // the old served row stands, and the label put back asks for nothing.
@@ -1438,6 +1471,55 @@ describe("earlier rounds' partial chains", () => {
     expect(partialChainLeads(store.partialChainFindings(9))).toHaveLength(2);
     store.close();
   });
+
+  // The validator may say a chain is partial only in its outcome
+  // (`security_outcome: partial-chain`), beside a kind of `exploit-chain` and
+  // a word that is not `partial-chain`: isPartialChain reads it as one, and so
+  // must the store, or the next round's `delta` row never sees the lead.
+  // MUTATION: drop the `OR security_outcome = 'partial-chain'` clause from
+  // StateStore.partialChainFindings (or stop storing the outcome) — this fails.
+  it("the store hands back a partial chain told only by its outcome", () => {
+    const store = new StateStore(":memory:");
+    const parsed = parseFindingsRecord(
+      {
+        pr: 9,
+        round: 1,
+        findings: [
+          {
+            key: "outcome-partial",
+            path: "app/export.py",
+            line: 12,
+            lens: "pass-sec-exploit-chain:forward",
+            kind: "exploit-chain",
+            disposition: "doubted",
+            word: "unverifiable",
+            security_outcome: "partial-chain",
+            title: "export reads any tenant",
+          },
+          {
+            key: "outcome-question",
+            path: "app/export.py",
+            line: 20,
+            lens: "pass-sec-exploit-chain:forward",
+            kind: "exploit-chain",
+            disposition: "doubted",
+            word: "unverifiable",
+            security_outcome: "question",
+            title: "one hop to check",
+          },
+        ],
+      },
+      9,
+      1,
+    );
+    const findings = parsed.record?.findings ?? [];
+    expect(findings).toHaveLength(2);
+    const outcomePartial = findings.find((f) => f.key === "outcome-partial")!;
+    expect(isPartialChain(outcomePartial)).toBe(true);
+    store.recordRoundFindings({ pr: 9, round_id: null, round_no: 1, head_sha: "h1" }, findings);
+    expect(store.partialChainFindings(9).map((r) => r.finding_key)).toEqual(["outcome-partial"]);
+    store.close();
+  });
 });
 
 describe("the repository reads", () => {
@@ -1470,6 +1552,25 @@ describe("the repository reads", () => {
       },
     };
   };
+
+  // A caller whose deadline has passed has stopped waiting: not even the
+  // listing is started. MUTATION: drop the `late()` guard on the listing in
+  // securityFactsAt — the listing is issued, and this fails.
+  it("an expired deadline issues no read at all, the listing included (db85c1c6b647)", async () => {
+    let calls = 0;
+    const reader: RepoGitReader = {
+      listFiles: async () => (calls++, []),
+      readFile: async () => (calls++, null),
+    };
+    const facts = await securityFactsAt(
+      files,
+      reader,
+      { head: "H", base: "B" },
+      { deadline: 5, now: () => 10 },
+    );
+    expect(calls).toBe(0);
+    expect(facts.find((f) => f.check === "route-inventory")?.status).not.toBe("clear");
+  });
 
   it("the facts over git equal the facts over a synchronous reader of the same commits", async () => {
     const sync = computeSecurityFacts(files, {

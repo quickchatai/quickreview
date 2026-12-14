@@ -13,6 +13,7 @@ import type { StateFs } from "./engine.js";
 import { FindingsStore } from "./findings.js";
 import type { PortraitScan, ScanUnitFacts } from "./portrait.js";
 import { SEVERITIES } from "./scan.js";
+import { severityRank } from "@quickchatai/pi-quickreview/src/severityrank.js";
 import { isDoubted, isOpenFinding } from "./scanreport.js";
 import { finishedRuns } from "./scanrun.js";
 import { readScanMemory } from "./triage.js";
@@ -66,8 +67,7 @@ export function scanFacts(state: StateFs): { scan: PortraitScan | null; problems
     }
   }
   const rank = (s: string): number => {
-    const i = (SEVERITIES as readonly string[]).indexOf(s.split(" ")[0]!);
-    return i < 0 ? SEVERITIES.length : i;
+    return severityRank(s.split(" ")[0]) ?? SEVERITIES.length;
   };
   const unitFacts: ScanUnitFacts[] = [...units.values()]
     .sort((a, b) => a.unit.localeCompare(b.unit))

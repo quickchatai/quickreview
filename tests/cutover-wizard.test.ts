@@ -108,7 +108,14 @@ function rig(opts: { lensPermits?: number } = {}): Rig {
     join(dir, "vm"),
     `echo "vm $1" >> "${log}"
 case "$1" in
-  *qcr-update*status*) cat "${vmState}" ;;
+  *qcr-update*status*)
+    # drain-off-lag: the next n reads still show the state from before the lift (the heartbeat lags)
+    if [ -f "${dir}/drain-off-lag" ] && [ -f "${vmState}.after" ]; then
+      read -r lag < "${dir}/drain-off-lag"
+      if [ "$lag" -gt 0 ]; then echo $((lag - 1)) > "${dir}/drain-off-lag"; cat "${vmState}"; exit 0; fi
+      mv "${vmState}.after" "${vmState}"
+    fi
+    cat "${vmState}" ;;
   *state/status.json*) c="\${1#sudo }"; bash -c "$(printf '%s' "$c" | sed "s#/opt/quickreview/state/status.json#${statusFile}#")" ;;
   *drain_hold_kept*) cat "${keptFile}" ;;
   *cli.js*status*)
@@ -141,11 +148,16 @@ case "$1 $2" in
     echo '${vmJson({ draining: true, rounds: 0 })}' > "${vmState}" ;;
   "drain off")
     echo '{}' > "${statusFile}"
-    echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}" ;;
+    if [ -f "${dir}/drain-off-lag" ]; then
+      echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}.after"
+    else
+      echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}"
+    fi ;;
   "config check") [ -f "${dir}/badconfig" ] && { echo "retired key [engine] runtime"; exit 1; }; exit 0 ;;
 esac
 case "$1" in
-  pause-pr) [ -f "${dir}/pause-fails" ] && exit 1; echo "$2" >> "${dir}/paused"
+  pause-pr) [ -f "${dir}/pause-lost" ] && { echo "$2" >> "${dir}/paused"; exit 1; }
+    [ -f "${dir}/pause-fails" ] && exit 1; echo "$2" >> "${dir}/paused"
     # late-pr: a PR the reconcile starts tracking while the pauses are being sent
     if [ -f "${dir}/late-pr" ]; then cat "${dir}/late-pr" >> "${dir}/qcr-status"; rm "${dir}/late-pr"; fi ;;
   resume-pr) touch "${dir}/paused"; grep -vx "$2" "${dir}/paused" > "${dir}/paused.tmp"; mv "${dir}/paused.tmp" "${dir}/paused" ;;
@@ -363,6 +375,30 @@ describe("scripts/cutover.sh", () => {
     expect(r.calls().some((l) => l.startsWith("deploy"))).toBe(false);
   });
 
+  it("re-checks on a resumed run that the drain is still the operator's before the release", () => {
+    const r = rig();
+    expect(r.run(["", "n"]).code).toBe(1); // stops at the plan check, drain stage done
+    // a session's bounded drain replaced the operator's meanwhile
+    writeFileSync(
+      join(r.dir, "status.json"),
+      '{\n  "draining": true,\n  "draining_by": "session"\n}\n',
+    );
+    const res = r.run(["", "y", V]);
+    expect(res.code).toBe(1);
+    expect(res.out).toContain("the drain is not the operator's (draining_by=session)");
+    expect(r.calls().some((l) => l.startsWith("deploy release"))).toBe(false);
+  });
+
+  it("warns at the same renewal boundary deploy.sh does: 14 days left is inside the window", () => {
+    const r = rig();
+    writeFileSync(
+      r.env.QCR_GHCR_EXPIRY_FILE!,
+      new Date((NOW + 14 * 86400) * 1000).toISOString() + "\n",
+    );
+    const res = r.run([""]);
+    expect(res.out).toContain("14 days or fewer left: renew with scripts/vm-ghcr-login.sh soon");
+  });
+
   it("runs nothing without the explicit go", () => {
     const r = rig();
     const noPlanGo = r.run(["", "n"]);
@@ -568,6 +604,17 @@ describe("scripts/cutover.sh", () => {
       expect(r.calls()).toContain("qcr drain off");
     });
 
+    // MUTATION: put the single `read_vm_status && [[ "$(jfield draining)" != true ]] || { bad ...` check back
+    // after `qcr drain off` in stage 9 — this fails.
+    it("waits for a status that shows the drain lifted, not reporting a lift that worked as failed", () => {
+      const r = board();
+      writeFileSync(join(r.dir, "drain-off-lag"), "1\n");
+      const res = r.run([...TO_STAGE_9, "13", "y", "y", "y"]);
+      expect(res.out).toContain("waiting for the VM's status to show the drain lifted");
+      expect(res.out).not.toContain("the drain is still on");
+      expect(res.out).toContain("drain lifted by the owner's go");
+    });
+
     it("never lifts while a PR tracked since the pauses were sent is not paused", () => {
       const r = board();
       writeFileSync(
@@ -578,6 +625,39 @@ describe("scripts/cutover.sh", () => {
       expect(res.code).toBe(1);
       expect(res.out).toContain("#20 is tracked but not paused");
       expect(r.calls()).not.toContain("qcr drain off");
+    });
+
+    it("pauses a PR in a lifecycle state it does not know by name, but never a held-PR line", () => {
+      const r = board();
+      writeFileSync(
+        join(r.dir, "qcr-status"),
+        [
+          "#12    awaiting_author   -      abcdef1234  a pr",
+          "#13    tracked           -      1111111111  b pr",
+          "#17    some_new_state    yes    5555555555  f pr",
+          "",
+        ].join("\n"),
+      );
+      const res = r.run([...TO_STAGE_9, "13", "y", "y", "y"]);
+      expect(res.code, res.out).toBe(0);
+      const pauses = levers(r)
+        .filter((l) => l.startsWith("qcr pause-pr"))
+        .map((l) => l.split(" ")[2]);
+      expect(pauses).toEqual(["12", "17"]); // the operator's #16 line is no PR row
+    });
+
+    it("still resumes a PR whose pause the daemon accepted but the run never recorded", () => {
+      const r = board();
+      writeFileSync(join(r.dir, "pause-lost"), "");
+      const lost = r.run([...TO_STAGE_9, "13", "y"]);
+      expect(lost.code).toBe(1);
+      expect(stateOf(r)).not.toMatch(/^paused:12$/m);
+      rmSync(join(r.dir, "pause-lost"));
+      const res = r.run(["", "y", "y", "y"]);
+      expect(res.code, res.out).toBe(0);
+      expect(stateOf(r)).toMatch(/^paused:12$/m);
+      expect(r.calls()).toContain("qcr resume-pr 12");
+      expect(pausedNow(r)).toEqual(["16"]);
     });
 
     it("stops with the drain held when a pause fails", () => {

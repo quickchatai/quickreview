@@ -136,6 +136,30 @@ describe("parseFindingsRecord", () => {
     },
   );
 
+  // The side an anchor counts on, as the renderer reads it (`recordSide`):
+  // the outcome capture must not read a LEFT line in the head.
+  // MUTATION: drop `side` from the parsed entry — this fails.
+  it("keeps a LEFT-side anchor, in any case, and nothing for the default right side", () => {
+    const parsed = parseFindingsRecord(
+      {
+        pr: 7,
+        round_no: 2,
+        findings: [
+          { id: "f1", lens: "pass-baseline", disposition: "posted", side: "left" },
+          { id: "f2", lens: "pass-baseline", disposition: "posted", side: "RIGHT" },
+          { id: "f3", lens: "pass-baseline", disposition: "posted" },
+        ],
+      },
+      7,
+      2,
+    );
+    expect(parsed.record?.findings.map((f) => [f.key, f.side])).toEqual([
+      ["f1", "LEFT"],
+      ["f2", undefined],
+      ["f3", undefined],
+    ]);
+  });
+
   it("is tolerant of model output: digit-strings, aliases, partial entries", () => {
     const parsed = parseFindingsRecord(
       {
@@ -346,6 +370,53 @@ describe("enforceFindingsRecord", () => {
     const injects: string[] = [];
     expect(await enforceFindingsRecord(deps(injects), target)).toBe("already_nudged");
     expect(injects).toEqual([]);
+  });
+
+  // A closed PR's worker refuses every wake; the round tail that runs this
+  // check is retried until it returns. A refused nudge must never read, on
+  // that retry, as one the session ignored (findings_record_unresolved WAKES
+  // the overseer). MUTATION: drop the closed-PR branch in enforceFindingsRecord — this fails.
+  it("a closed PR is nudged nothing, and a retry after a refused nudge raises no unresolved anomaly", async () => {
+    const pr = (state: "reviewing" | "closed") =>
+      store.upsertPr({
+        number: 7,
+        state,
+        head_sha: HEAD,
+        title: "t",
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const refusing: FindingsCheckDeps = {
+      ...deps([]),
+      inject: async (n) => {
+        if (store.getPr(n)?.state === "closed") throw new Error(`PR #${n} is closed — refusing`);
+      },
+    };
+    pr("closed");
+    expect(await enforceFindingsRecord(refusing, target)).toBe("closed");
+    expect(await enforceFindingsRecord(refusing, target)).toBe("closed");
+    expect(store.findingsNudgeSent(7, "round-2")).toBe(false);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(anomalyKinds()).toEqual(["findings_record_missing", "findings_record_missing"]);
+
+    // The close lands between the once-mark and the inject.
+    pr("reviewing");
+    const closing: FindingsCheckDeps = {
+      ...refusing,
+      inject: async (n) => {
+        pr("closed");
+        return refusing.inject(n, "");
+      },
+    };
+    const next = { ...target, roundNo: 3 };
+    await expect(enforceFindingsRecord(closing, next)).rejects.toThrow("is closed");
+    expect(await enforceFindingsRecord(refusing, next)).toBe("closed");
+    expect(anomalyKinds()).not.toContain("findings_record_unresolved");
+    // A record that lands on a closed PR is still stored.
+    writeRecord("pr-7-round-2.json", RECORD);
+    expect(await enforceFindingsRecord(refusing, target)).toBe("recorded");
   });
 
   it("unparseable / wrong-round / findings-less records are enforced like missing ones", async () => {
@@ -652,6 +723,42 @@ describe("VerdictWatcher round-end findings check", () => {
     expect(anomalyKinds()).toEqual(["findings_record_missing"]);
   });
 
+  // MUTATION: store `record.head_sha ?? headSha` again in ingestFindingsRecord
+  // — the rows and the prior reports carry LATER, the head the session had
+  // moved on to, and outcome capture compares the round against a commit it
+  // never reviewed.
+  it("a record repaired after its nudge is the settled round's, at the round's head, whatever head it names", async () => {
+    const LATER = "fedcba0987654321fedcba0987654321fedcba09";
+    verdicted(100);
+    const { watcher, injects } = setup();
+    await watcher.sweep();
+    expect(injects).toHaveLength(1);
+
+    // The session, already on a later head, reconstructs round 1's record
+    // and stamps the head it is on now.
+    writeRecord("pr-100-round-1.json", {
+      ...RECORD,
+      pr: 100,
+      round_no: 1,
+      head_sha: LATER,
+      prior: [{ ref: "0:f9", status: "open", evidence: "from the ledger" }],
+    });
+    await watcher.sweep();
+    const rows = store.findingsForRound(100, 1);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.head_sha)).toEqual([HEAD, HEAD]);
+    expect(store.priorFindingChecks(100).map((c) => c.head_sha)).toEqual([HEAD]);
+  });
+
+  it("the round tail stores a record at the settled round's head, not the head the record names", async () => {
+    const LATER = "fedcba0987654321fedcba0987654321fedcba09";
+    verdicted(100);
+    writeRecord("pr-100-round-1.json", { ...RECORD, pr: 100, round_no: 1, head_sha: LATER });
+    const { watcher } = setup();
+    await watcher.sweep();
+    expect(store.findingsForRound(100, 1).map((r) => r.head_sha)).toEqual([HEAD, HEAD]);
+  });
+
   it("a second sweep of the same round never sends a second nudge", async () => {
     verdicted(100);
     const { watcher, injects } = setup();
@@ -701,6 +808,19 @@ describe("RecheckWatcher findings record", () => {
     return name;
   }
 
+  /** The post route's record of the recheck's change request (src/postops.ts
+   * `audit`): what the watcher takes as proof that it reached GitHub. */
+  function changeRequestPosted(pr: number): void {
+    store.logEvent("ipc_post", pr, {
+      op: "post.review",
+      command_id: "c-wake",
+      lease: "none",
+      outcome: "posted",
+      event: "REQUEST_CHANGES",
+      head_sha: HEAD,
+    });
+  }
+
   function watcher(): RecheckWatcher {
     return new RecheckWatcher({
       cfg,
@@ -736,12 +856,26 @@ describe("RecheckWatcher findings record", () => {
         },
       ],
     });
+    changeRequestPosted(55);
     await watcher().handleFile(decision(55, "request_changes"));
     const rows = store.findingsForRound(55, 4);
     expect(rows).toHaveLength(1);
     // Prefixed so a recheck's rows can never collide with the round's own.
     expect(rows[0]?.finding_key).toBe(`recheck:${HEAD.slice(0, 12)}:r1`);
     expect(rows[0]?.round_id).toBeNull();
+  });
+
+  // The approval did not back down when its change request never reached
+  // GitHub, so "how often the review backs down" must not count it.
+  it("a change request that never posted records no findings", async () => {
+    store.recordReviewedHead(57, { head_sha: HEAD, verdict: "APPROVE", round_no: 4 });
+    writeRecord(`pr-57-recheck-${HEAD.slice(0, 12)}.json`, {
+      pr: 57,
+      head_sha: HEAD,
+      findings: [{ id: "r1", lens: "recheck", severity: "P1", disposition: "posted", reason: "r" }],
+    });
+    await watcher().handleFile(decision(57, "request_changes"));
+    expect(store.findingsForRound(57, 4)).toEqual([]);
   });
 
   it("an absent recheck record is logged and nothing else — no anomaly, no nudge", async () => {
@@ -755,6 +889,7 @@ describe("RecheckWatcher findings record", () => {
       stale_recheck: 0,
       migration_gate: 0,
     });
+    changeRequestPosted(56);
     await watcher().handleFile(decision(56, "request_changes"));
     expect(anomalyKinds()).toEqual([]);
     expect(store.roundFindings(56)).toEqual([]);

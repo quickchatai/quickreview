@@ -9,12 +9,21 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CiState } from "./cigate.js";
+import type { GitHubFailure } from "./githubcore.js";
 import { postingMarker } from "./postingkey.js";
 
-export type MutationKind =
-  | "add_label"
-  | "remove_label"
-  | "delete_team_review_request"
+/**
+ * The closed set of GitHub mutations, at RUNTIME and (derived below) as a
+ * type: one list, so the two cannot drift. A type alone is erased at compile
+ * time and stops only honest call sites — a hand-rolled intent (or one that
+ * crosses a JSON boundary) would pass. Every intent is checked against this
+ * list, which makes a kind that is not on it — a review dismissal, say —
+ * unreachable in fact and not merely in the type system.
+ */
+export const MUTATION_KINDS = [
+  "add_label",
+  "remove_label",
+  "delete_team_review_request",
   // Reviewer nomination, the optional escalation feature's second delivery
   // shape (the never-hand-to-a-human rule). It is an ordinary kind and nothing about it
   // is special-cased: fully
@@ -25,50 +34,30 @@ export type MutationKind =
   // `[escalation] targets`. It never defers, replaces or withholds a verdict:
   // the review is decided and posted on the merits first, and the request is
   // additive notification beside it.
-  | "request_reviewer"
-  | "create_review"
-  | "create_review_comment_reply"
-  | "create_issue_comment"
+  "request_reviewer",
+  "create_review",
+  "create_review_comment_reply",
+  "create_issue_comment",
   // Resolve only a bot-owned inline thread after the adapter verifies both
   // the PR and root author. This never dismisses or changes a review verdict.
-  | "resolve_own_review_thread"
-  | "create_issue"
-  | "create_pull"
-  | "push_branch"
+  "resolve_own_review_thread",
+  "create_issue",
+  "create_pull",
+  "push_branch",
   // Post-review cleanup: the bot superseding ITS OWN stale non-APPROVED
   // review after posting a new one. No adapter method and no caller exist
   // today, so nothing is superseded; one that is added must enforce the
   // owner+state guards in the adapter (AGENTS.md invariant 2) — dismissing an
   // approval or another identity's review stays impossible.
-  | "supersede_own_review"
+  "supersede_own_review",
   // App-self-config class (AGENTS.md invariant 6): re-point the GitHub App's OWN
   // webhook URL
   // (JWT-authed PATCH /app/hook/config). Touches only the App's own
   // configuration — never the reviewed repo. See APP_SELF_CONFIG_KINDS.
-  | "update_own_webhook_url";
-
-/**
- * The same set at RUNTIME. The union above is erased at compile time, so on
- * its own it stops honest call sites and nothing else — a hand-rolled intent
- * (or one that crosses a JSON boundary) would pass. Every intent is checked
- * against this list, which makes a kind that is not on it — a review
- * dismissal, say — unreachable in fact and not merely in the type system.
- */
-export const MUTATION_KINDS: readonly MutationKind[] = [
-  "add_label",
-  "remove_label",
-  "delete_team_review_request",
-  "request_reviewer",
-  "create_review",
-  "create_review_comment_reply",
-  "create_issue_comment",
-  "resolve_own_review_thread",
-  "create_issue",
-  "create_pull",
-  "push_branch",
-  "supersede_own_review",
   "update_own_webhook_url",
-];
+] as const;
+
+export type MutationKind = (typeof MUTATION_KINDS)[number];
 
 /**
  * The app-self-config gate class (AGENTS.md invariant 6): mutations that touch
@@ -157,6 +146,14 @@ export interface MutationIntent {
    * reads the APPROVE as asked. Admission confines it to a substantive
    * `create_review` (`approvalCiCheck`). It never enters the GitHub body. */
   readonly approvalCiWithheld?: Exclude<CiState, "green">;
+  /** The last moment (epoch ms, the gate's clock) this mutation may run: a
+   * caller's send window, such as the posting outbox's. The gate reads its
+   * clock at entry and again after the guards, whose own GitHub reads may
+   * run past it; past it, nothing executes and nothing is recorded
+   * (`DEADLINE_PASSED`). It can only refuse, never admit, and like every
+   * field outside GUARD_REWRITABLE_FIELDS a guard cannot drop or move it.
+   * Admission requires a finite number. It never enters the GitHub body. */
+  readonly deadlineMs?: number;
   /** Execute even in dry-run. Only `supersede_own_review` may set this: the
    * session-side posting leakage is accepted, so the cleanup of that leakage
    * must be real too. Noise-reducing only. */
@@ -170,7 +167,15 @@ export interface GateResult {
   /** Set when a guard refused the mutation. Nothing was executed and
    * nothing was recorded — the reason is a short tag ("pr-merged", …). */
   blocked?: string;
+  /** A refusal forced by a GitHub read that failed (`pr-unreadable`): that
+   * read's classification, GitHub's requested wait included, so the caller
+   * retries on GitHub's terms. Absent on every other refusal. */
+  blockedBy?: GitHubFailure;
 }
+
+/** The gate's own refusal of an intent whose `deadlineMs` passed before it
+ * could run: nothing was executed and nothing was recorded. */
+export const DEADLINE_PASSED = "deadline-passed";
 
 export type MutationExecutor = (intent: MutationIntent) => Promise<unknown>;
 
@@ -207,6 +212,8 @@ export type GitPerformer = () => Promise<unknown>;
  * (GUARD_REWRITABLE_FIELDS); the gate refuses any other difference. */
 export interface GuardDecision {
   block?: string;
+  /** With `block`: the failed read that forced it (`GateResult.blockedBy`). */
+  blockedBy?: GitHubFailure;
   intent?: MutationIntent;
 }
 
@@ -367,6 +374,18 @@ function approvalCiCheck(intent: MutationIntent): void {
   }
 }
 
+/** See MutationIntent.deadlineMs: a finite epoch time, or it is refused. A
+ * deadline that is not one (NaN above all) would never pass, which is no
+ * deadline at all. */
+function deadlineCheck(intent: MutationIntent): void {
+  if (intent.deadlineMs === undefined) return;
+  if (typeof intent.deadlineMs !== "number" || !Number.isFinite(intent.deadlineMs)) {
+    throw new Error(
+      `gate: deadlineMs must be a finite epoch time in ms (${intent.kind}: ${JSON.stringify(intent.deadlineMs)})`,
+    );
+  }
+}
+
 /**
  * Admission: what the gate demands of ANY intent before it may execute or be
  * recorded. It runs on the entry `snapshot` of the caller's intent — never on
@@ -415,6 +434,7 @@ function admit(intent: MutationIntent, perform: GitPerformer | undefined): void 
   reviewPurposeCheck(intent);
   postingRetryCheck(intent);
   approvalCiCheck(intent);
+  deadlineCheck(intent);
 }
 
 let seq = 0;
@@ -457,13 +477,19 @@ export class MutationGate {
     // lands on the snapshot's copy, never the caller's.
     let intent: MutationIntent = snapshot(intentIn);
     admit(intent, perform);
+    // A deadline that has already passed: no guard reads GitHub for it.
+    if (this.pastDeadline(intent)) return this.refuseLate(intent);
     // Posting-time guards run BEFORE the dry-run branch: a mutation a guard
     // refuses is neither executed nor recorded, so the dry-run evidence shows
     // the same behaviour the live path would have had.
     if (this.guard) {
       const decision = await this.guard.before(intent);
       if (decision.block) {
-        const blocked: GateResult = { executed: false, blocked: decision.block };
+        const blocked: GateResult = {
+          executed: false,
+          blocked: decision.block,
+          ...(decision.blockedBy ? { blockedBy: decision.blockedBy } : {}),
+        };
         await this.guard.after?.(intent, blocked);
         return blocked;
       }
@@ -490,6 +516,10 @@ export class MutationGate {
       admit(post, perform);
       intent = post;
     }
+    // The clock again, after the guards' own reads, right before anything
+    // executes or is recorded: a read that answered past the deadline is
+    // never followed by the mutation.
+    if (this.pastDeadline(intent)) return this.refuseLate(intent);
     // The app-self-config class (see APP_SELF_CONFIG_KINDS): executes for real
     // even in dry-run (AGENTS.md invariant 6), and every execution is loud. The
     // intent's `note` names old and new URL, so the line does too.
@@ -527,5 +557,18 @@ export class MutationGate {
     const executed: GateResult = { executed: true, response };
     await this.guard?.after?.(intent, executed);
     return executed;
+  }
+
+  /** See MutationIntent.deadlineMs: read on the gate's own clock. */
+  private pastDeadline(intent: MutationIntent): boolean {
+    return intent.deadlineMs !== undefined && this.now().getTime() >= intent.deadlineMs;
+  }
+
+  /** The deadline passed: nothing executed and nothing recorded. The guard's
+   * `after` sees it as it sees a guard's refusal. */
+  private async refuseLate(intent: MutationIntent): Promise<GateResult> {
+    const late: GateResult = { executed: false, blocked: DEADLINE_PASSED };
+    await this.guard?.after?.(intent, late);
+    return late;
   }
 }

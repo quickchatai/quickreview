@@ -4,6 +4,10 @@
 //     whose org membership is private, by repository permission;
 //   - an outside PR asking for review without an open issue or the
 //     self-review fails the check with one comment; on a draft it passes;
+//   - any closing reference to an open issue is enough, and a report of a
+//     review that found nothing new is a self-review;
+//   - GitHub not answering is never read as an answer: no "not found" for an
+//     issue it did not return, no second comment when it did not list them;
 //   - nothing ever converts a PR to a draft (the workflow's token cannot).
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -31,7 +35,11 @@ interface Case {
   association?: string;
   perm?: string;
   issue?: string;
+  /** Per issue number: its state, or `HTTP <code>` for a refused lookup. */
+  issues?: Record<string, string>;
   comment?: string;
+  /** The comment listing fails, as GitHub not answering makes it. */
+  commentsFail?: boolean;
 }
 function run(c: Case) {
   const dir = mkdtempSync(join(tmpdir(), "pr-intake-"));
@@ -41,8 +49,10 @@ function run(c: Case) {
   const log = join(dir, "gh.log");
   writeFileSync(log, "");
   // `api .../permission` prints FAKE_PERM (fails when unset, as a refused
-  // lookup does); `api .../issues/<n>` prints FAKE_ISSUE; the comment listing
-  // prints FAKE_COMMENT_ID; every other call succeeds silently.
+  // lookup does); `api .../issues/<n>` prints its entry in FAKE_ISSUES, else
+  // FAKE_ISSUE, and an `HTTP <code>` value fails the way gh fails on that
+  // status; the comment listing prints FAKE_COMMENT_ID, or fails with
+  // FAKE_COMMENTS_FAIL; every other call succeeds silently.
   writeFileSync(
     join(bin, "gh"),
     `#!/usr/bin/env node
@@ -55,10 +65,20 @@ if (a[0] === "api" && path.endsWith("/permission")) {
   console.log(process.env.FAKE_PERM); process.exit(0);
 }
 if (a[0] === "api" && /\\/issues\\/\\d+\\/comments$/.test(path)) {
+  if (process.env.FAKE_COMMENTS_FAIL) { console.error("gh: Server Error (HTTP 502)"); process.exit(1); }
   if (process.env.FAKE_COMMENT_ID) console.log(process.env.FAKE_COMMENT_ID);
   process.exit(0);
 }
-if (a[0] === "api" && /\\/issues\\/\\d+$/.test(path)) { console.log(process.env.FAKE_ISSUE || "open"); process.exit(0); }
+if (a[0] === "api" && /\\/issues\\/\\d+$/.test(path)) {
+  const n = path.slice(path.lastIndexOf("/") + 1);
+  const v = JSON.parse(process.env.FAKE_ISSUES || "{}")[n] || process.env.FAKE_ISSUE || "open";
+  const http = /^HTTP (\\d+)$/.exec(v);
+  if (http) {
+    console.error(http[1] === "404" ? "gh: Not Found (HTTP 404)" : "gh: Server Error (HTTP " + http[1] + ")");
+    process.exit(1);
+  }
+  console.log(v); process.exit(0);
+}
 process.exit(0);
 `,
   );
@@ -76,7 +96,9 @@ process.exit(0);
       BODY: c.body ?? "",
       ...(c.perm ? { FAKE_PERM: c.perm } : {}),
       ...(c.issue ? { FAKE_ISSUE: c.issue } : {}),
+      ...(c.issues ? { FAKE_ISSUES: JSON.stringify(c.issues) } : {}),
       ...(c.comment ? { FAKE_COMMENT_ID: c.comment } : {}),
+      ...(c.commentsFail ? { FAKE_COMMENTS_FAIL: "1" } : {}),
     },
     encoding: "utf8",
   });
@@ -177,6 +199,65 @@ describe("pr-intake.yml", () => {
     const patch = edited.calls.find((c) => c.includes("PATCH"))!;
     expect(patch).toContain("repos/o/r/issues/comments/99");
     expect(said(edited.calls)[0]).toContain("Everything the intake asks for is here.");
+  });
+
+  // MUTATION: take only the first closing reference (`| head -n1`) — the
+  // closed #3 decides and this fails.
+  it("any closing reference to an open issue is enough, wherever it stands", () => {
+    const body = `Closes #3\nFixes #7\n\n${SELF_REVIEW}`;
+    const r = run({ body, issues: { "3": "closed", "7": "open" } });
+    expect(r.status, r.out).toBe(0);
+    expect(said(r.calls)).toEqual([]);
+    const none = run({ body, issues: { "3": "closed", "7": "a pull request" } });
+    expect(none.status).toBe(1);
+    expect(said(none.calls)[0]).toContain("an open issue: #3 is closed, #7 is a pull request");
+  });
+
+  // MUTATION: put `|| echo "not found"` back on the issue lookup — a 502
+  // tells the contributor #7 was not found and this fails.
+  it("an issue GitHub cannot find is not found; one it did not answer for fails the check and tells the contributor nothing", () => {
+    const gone = run({ body: COMPLETE, issue: "HTTP 404" });
+    expect(gone.status).toBe(1);
+    expect(said(gone.calls)[0]).toContain("an open issue: #7 is not found");
+
+    for (const draft of [false, true]) {
+      const r = run({ body: COMPLETE, issue: "HTTP 502", draft });
+      expect(r.status, String(draft)).toBe(1);
+      expect(said(r.calls), String(draft)).toEqual([]);
+      expect(r.out).toContain("::error::GitHub did not answer for #7");
+    }
+    // an open issue among the references decides without the one that failed
+    const other = run({
+      body: `Closes #3\nCloses #7\n\n${SELF_REVIEW}`,
+      issues: { "3": "HTTP 502", "7": "open" },
+    });
+    expect(other.status, other.out).toBe(0);
+  });
+
+  // MUTATION: put `| head -n1 || true` back on the comment listing — the
+  // failed listing reads as "no comment yet" and this fails.
+  it("a comment listing GitHub did not answer posts no second comment", () => {
+    for (const draft of [false, true]) {
+      const r = run({ body: "no template", draft, commentsFail: true });
+      expect(r.status, String(draft)).toBe(1);
+      expect(said(r.calls), String(draft)).toEqual([]);
+      expect(r.out).toContain("::error::could not list this PR's comments");
+    }
+  });
+
+  // The two shortcuts of `qcr review --out` (packages/pi-plugin/src/reviewapi.ts):
+  // an unchanged head, and a head that moved by a merge of the base only.
+  // MUTATION: drop `|Nothing new: .+` from the report pattern — this fails.
+  it("a report of a review that found nothing new is a self-review", () => {
+    for (const line of [
+      "Nothing new: feat is unchanged since the review at abc1234 (2026-11-30). Spent $0.00.",
+      "Nothing new: feat moved from abc1234 to def5678, but none of its own changes did. Spent $0.00.\n\nStill open from earlier reviews (1)\n  src/a.ts:3  [P2] a title",
+    ]) {
+      const body = `Closes #7\n\n## QuickReview self-review\n\n# Review of feat against main (o/r)\n\n${line}\n\n### What I did with each finding\n`;
+      const r = run({ body });
+      expect(r.status, line).toBe(0);
+      expect(said(r.calls), line).toEqual([]);
+    }
   });
 
   it("cleans up", () => {

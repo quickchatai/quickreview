@@ -1,5 +1,5 @@
-// A sandbox root with one closed PR carrying one file of every artifact class
-// (docs/archiving.md §7.2), three transcripts, the legacy archive record and
+// A sandbox root with one closed PR carrying one file of every artifact class,
+// three transcripts, the legacy archive record and
 // a ledger, and an Archiver in mode `on` over it with every outside fact injected.
 import { createHash } from "node:crypto";
 import {
@@ -81,7 +81,7 @@ export const line = (text: string): string => `${JSON.stringify({ type: "message
 
 /**
  * PR `pr` closed `closedDaysAgo` days ago, with three transcripts (one
- * nested), one file of every §7.2 class, a session-command payload
+ * nested), one file of every artifact class, a session-command payload
  * byte-identical to its round prompt (same_as), a binary pass output
  * (base64), the live ledger and the legacy archive record.
  */

@@ -41,7 +41,7 @@
 // does not come back through a write from the companion: it is read out of the
 // `#adjudication` memory entries `adjudicate` already mandates. One record, one
 // direction.
-import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { CapturedComment } from "../capture.js";
 import { readJsonFile, writeJsonFile } from "./jsonfile.js";
@@ -190,17 +190,19 @@ export function isPerfectPath(facts: PrFacts): boolean {
   return facts.comments.every((c) => !c.tagged) && facts.signals.length === 0;
 }
 
-/** Longest run of consecutive blocking verdicts. */
+/** Longest run of adjacent rounds that each blocked (`rounds` sorted by
+ * round number). A round with no verdict ends the run like any other
+ * verdict, and so does a round number missing from the local record: its
+ * verdict is unknown, so the blocks either side are not "in a row". */
 function longestBlockRun(rounds: RoundFact[]): number {
   let best = 0;
   let run = 0;
+  let prev: number | undefined;
   for (const r of rounds) {
-    if (verdictOf(r) === BLOCK) {
-      run += 1;
-      best = Math.max(best, run);
-    } else if (verdictOf(r) !== "") {
-      run = 0;
-    }
+    const adjacent = prev !== undefined && r.round_no === prev + 1;
+    run = verdictOf(r) === BLOCK ? (adjacent ? run + 1 : 1) : 0;
+    best = Math.max(best, run);
+    prev = r.round_no;
   }
   return best;
 }
@@ -392,7 +394,9 @@ export type CandidateRead =
  * The store. Same shape as `EvidenceStore`: a plain file, written atomically
  * (temp + rename) so a reader never sees half a list. The sweeper reads it
  * when it has no list in hand — after a TUI restart, with no in-memory state
- * at all — and merges onto its own last list otherwise.
+ * at all — and when the file changed since the sweeper last saved or read it
+ * (another TUI on the same evidence dir saved its list); otherwise it merges
+ * onto its own last list.
  */
 export class CandidateStore {
   constructor(readonly dir: string) {}
@@ -433,6 +437,18 @@ export class CandidateStore {
 
   save(list: CandidateList): void {
     writeJsonFile(this.path, list);
+  }
+
+  /** The file's identity — inode, size, mtime — or undefined when it cannot
+   * be stat'ed. Every save renames a new file into place, so any writer's
+   * save changes it. */
+  fileKey(): string | undefined {
+    try {
+      const st = statSync(this.path, { bigint: true });
+      return `${st.ino}:${st.size}:${st.mtimeNs}`;
+    } catch {
+      return undefined;
+    }
   }
 }
 
@@ -625,8 +641,7 @@ export function roundFactsFromEvidence(evidenceDir: string, pr: number): RoundFa
   const dir = join(evidenceDir, `pr-${pr}`);
   if (!existsSync(dir)) return [];
   const out: RoundFact[] = [];
-  for (const entry of readdirSync(dir)) {
-    if (!/^round-\d+$/.test(entry)) continue;
+  for (const entry of completedRoundDirs(dir)) {
     try {
       const m = JSON.parse(readFileSync(join(dir, entry, MANIFEST_NAME), "utf8")) as RoundManifest;
       const round = m.round as WhyRound | undefined;
@@ -705,14 +720,16 @@ export class CandidateSweeper {
    * fs work on the paint process. In-memory on purpose: a TUI restart simply
    * re-reads once. */
   private readonly roundsCache = new Map<number, { signature: string; rounds: RoundFact[] }>();
-  /** The last list this sweeper produced, and its content fingerprint
-   * (timestamps excluded) — when nothing material changed, the save is
+  /** The last list this sweeper produced or read from disk, and its content
+   * fingerprint (timestamps excluded) — when nothing material changed, the save is
    * skipped and the previous list returned, so the durable file is not
    * rewritten every 3 seconds. `last_seen`/`updated_at` therefore advance
    * only when something else about the list does; both are documented as
    * never being expiry inputs, so that is a cost of zero. */
   private lastList: CandidateList | undefined;
   private lastFingerprint: string | undefined;
+  /** `store.fileKey()` as of this sweeper's last save or read of the file. */
+  private lastFileKey: string | undefined;
   /** The reason last reported for an unreadable baseline, so a 3-second poll
    * says it once rather than 1,200 times an hour. Cleared the moment a read
    * succeeds, so a recurrence after a recovery is loud again. */
@@ -752,9 +769,12 @@ export class CandidateSweeper {
   }
 
   /**
-   * The baseline this sweep merges onto: the in-memory list when we have one,
-   * otherwise the durable file. `undefined` means the file exists and could
-   * not be read — the sweep must then do nothing at all.
+   * The baseline this sweep merges onto: the in-memory list when we have one
+   * and the file has not changed since our last save or read, otherwise the
+   * durable file. A file that changed was saved by another TUI sharing the
+   * evidence dir; merging onto our older copy instead would write over its
+   * rows. `undefined` means the file exists and could not be read — the sweep
+   * must then do nothing at all.
    *
    * Folding "unreadable" into "no candidates" would seed `mergeCandidates`
    * from an empty `previous`, dropping every candidate whose PR has since left
@@ -762,7 +782,9 @@ export class CandidateSweeper {
    * the feature exists to keep.
    */
   private baseline(): Candidate[] | undefined {
-    if (this.lastList !== undefined) return this.lastList.candidates;
+    const fileKey = this.store.fileKey();
+    if (this.lastList !== undefined && (fileKey === undefined || fileKey === this.lastFileKey))
+      return this.lastList.candidates;
     const read = this.store.read();
     if (read.state === "unreadable") {
       if (this.unreadableReported !== read.reason) {
@@ -775,7 +797,14 @@ export class CandidateSweeper {
       return undefined;
     }
     this.unreadableReported = undefined;
-    return read.state === "list" ? read.list.candidates : [];
+    if (read.state === "absent") return this.lastList?.candidates ?? [];
+    // The list on disk becomes the last list: a sweep that changes nothing
+    // material leaves it unwritten, so two TUIs do not rewrite each other's
+    // saves on every poll.
+    this.lastList = read.list;
+    this.lastFingerprint = listFingerprint(read.list);
+    this.lastFileKey = fileKey;
+    return read.list.candidates;
   }
 
   private build(
@@ -795,20 +824,17 @@ export class CandidateSweeper {
     for (const pr of [...snapshot.prs].sort((a, b) => a.number - b.number)) {
       const sig = prSignature(pr);
       const cached = this.roundsCache.get(pr.number);
-      // Fresh cache = same signature AND a local record at least as long as
-      // the daemon reports. The second half matters: the evidence copier
+      // Fresh cache = same signature AND no manifest on disk beyond the
+      // rounds already read. The second half matters: the evidence copier
       // drains a backlog ROUNDS_PER_SWEEP at a time across ticks with no
       // signature move, so a signature-only key would freeze the shortfall.
-      // (A cheap `existsSync` miss for a never-copied PR, a manifest re-read
-      // only while genuinely short.) Both sides count the same thing: the
-      // snapshot's `rounds` excludes `expired` rounds, so the local side must
-      // too — or an expired manifest stands in for a reported round the
-      // copier has not landed yet, and the shortfall freezes. New manifests
-      // also invalidate the cache when all newly copied rounds expired.
+      // It counts manifests (a directory listing), not the daemon's report:
+      // the report already counts a round still running, which has no
+      // manifest yet, so comparing against it would re-read every copied
+      // manifest on every poll until that round lands.
       const fresh =
         cached !== undefined &&
         cached.signature === sig &&
-        reportedRounds(cached.rounds) >= (pr.rounds ?? 0) &&
         localManifestCount(this.deps.evidenceDir, pr.number) <= cached.rounds.length;
       const rounds = fresh
         ? cached.rounds
@@ -861,6 +887,7 @@ export class CandidateSweeper {
     this.store.save(list);
     this.lastList = list;
     this.lastFingerprint = fingerprint;
+    this.lastFileKey = this.store.fileKey();
     return list;
   }
 }

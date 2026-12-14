@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 import { OPENVIKING_DEFAULTS, SLACK_DEFAULTS, parseConfig } from "../src/config.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -177,7 +178,8 @@ describe("ansible decoupling", () => {
       "Cloudflare package signing key",
       "Cloudflared apt repository",
       "Install cloudflared",
-      "Register cloudflared as a systemd service",
+      "Tunnel token (root-only environment file",
+      "Cloudflared systemd unit",
       "Cloudflared service running",
       "Check for a pre-existing cloudflared service",
     ];
@@ -192,6 +194,80 @@ describe("ansible decoupling", () => {
     // The tunnel token is only read where it is used, so a tunnel-less run
     // never needs the tunnel_token secret to exist.
     expect(playbook).not.toMatch(/^\s+vars:\n\s+cloudflared_tunnel_token/m);
+  });
+
+  it("a fresh install refuses any cloudflared unit already on the host, running or stopped", () => {
+    // A stopped foreign unit would otherwise be overwritten by the playbook's
+    // own unit and started by "Cloudflared service running".
+    // MUTATION: key the refusal on ActiveState == 'active' again — this fails.
+    const at = playbook.indexOf('- name: "Fail: a foreign cloudflared');
+    expect(at).toBeGreaterThan(0);
+    const next = playbook.indexOf("- name:", at + 1);
+    const block = playbook.slice(at, next === -1 ? undefined : next);
+    expect(block).toContain("not sandbox_dir.stat.exists");
+    expect(block).toMatch(/LoadState \| default\('not-found'\)\) != 'not-found'/);
+    expect(block).not.toContain("ActiveState");
+    // …and it comes before the install and the start.
+    expect(at).toBeLessThan(playbook.indexOf("- name: Cloudflared systemd unit"));
+    expect(at).toBeLessThan(playbook.indexOf("- name: Cloudflared service running"));
+  });
+
+  type Task = Record<string, unknown> & { name: string; when?: string };
+  const tasks = (parseYaml(playbook) as { tasks?: Task[] }[]).flatMap((p) => p.tasks ?? []);
+  const named = (prefix: string): Task => {
+    const t = tasks.find((x) => x.name.startsWith(prefix));
+    expect(t, prefix).toBeDefined();
+    return t!;
+  };
+
+  // MUTATION: put back `cmd: cloudflared service install {{ lookup('file',
+  // secrets_src + '/tunnel_token') | trim }}` — the token rides the
+  // installer's argv (and the unit's ExecStart) and this fails.
+  it("the tunnel token reaches cloudflared through a root-only environment file, never a command line", () => {
+    // Every task that reads the token is the env-file copy.
+    const readers = tasks.filter((t) => JSON.stringify(t).includes("tunnel_token"));
+    expect(readers.map((t) => t.name)).toEqual([
+      "Tunnel token (root-only environment file the cloudflared unit reads)",
+    ]);
+    const token = readers[0]!;
+    expect(token.no_log).toBe(true);
+    expect(token["ansible.builtin.copy"]).toEqual({
+      content: "TUNNEL_TOKEN={{ lookup('file', secrets_src + '/tunnel_token') | trim }}\n",
+      dest: "/etc/default/cloudflared",
+      mode: "0600",
+      owner: "root",
+      group: "root",
+    });
+    // No task runs cloudflared at all; the unit runs it with no token argument.
+    for (const t of tasks) {
+      for (const mod of ["ansible.builtin.command", "ansible.builtin.shell"]) {
+        expect(JSON.stringify(t[mod] ?? ""), t.name).not.toContain("cloudflared");
+      }
+    }
+    const unit = named("Cloudflared systemd unit")["ansible.builtin.copy"] as Record<
+      string,
+      string
+    >;
+    expect(unit.dest).toBe("/etc/systemd/system/cloudflared.service");
+    expect(unit.content).toContain("\nEnvironmentFile=/etc/default/cloudflared\n");
+    expect(unit.content).toContain("\nExecStart=cloudflared --no-autoupdate tunnel run\n");
+    expect(unit.content).not.toContain("--token");
+  });
+
+  // MUTATION: set "Cloudflared service running"'s state back to `started` —
+  // a replaced token is written but the running tunnel keeps the old one and
+  // this fails.
+  it("a new tunnel token or unit is written on re-run and restarts the tunnel", () => {
+    expect(playbook).not.toMatch(/creates: \/etc\/systemd\/system\/cloudflared\.service/);
+    expect(named("Tunnel token (root-only").register).toBe("cf_token");
+    expect(named("Cloudflared systemd unit").register).toBe("cf_unit");
+    const service = named("Cloudflared service running")["ansible.builtin.systemd"];
+    expect(service).toEqual({
+      name: "cloudflared",
+      state: "{{ 'restarted' if (cf_token is changed or cf_unit is changed) else 'started' }}",
+      enabled: true,
+      daemon_reload: true,
+    });
   });
 
   it("ships the Slack tokens into the container's secrets, copied-if-present", () => {
@@ -217,6 +293,19 @@ describe("ansible decoupling", () => {
     const example = readFileSync(resolve(root, "deploy/ansible/inventory.example.ini"), "utf8");
     expect(example).toContain("Copy to inventory.ini");
     expect(example).toContain("ansible_user");
+  });
+
+  // `deploy.sh release` and `verify` run plain `ssh <host>`, which reads the
+  // ssh config and never the inventory, so the example's IAP proxy is an ssh
+  // config entry for the inventory's host.
+  // MUTATION: put back `# ansible_ssh_common_args=-o ProxyCommand=…` — this fails.
+  it("the example's IAP proxy lives in ssh config, where release and verify read it too", () => {
+    const example = readFileSync(resolve(root, "deploy/ansible/inventory.example.ini"), "utf8");
+    expect(example).not.toMatch(/ansible_ssh_(common|extra)_args/);
+    const host = /^\[quickreview\]\n([^\s#]+)/m.exec(example)?.[1];
+    expect(host).toBeDefined();
+    expect(example).toMatch(new RegExp(`^#\\s+Host ${host!.replace(/\./g, "\\.")}$`, "m"));
+    expect(example).toMatch(/^#\s+ProxyCommand gcloud compute start-iap-tunnel /m);
   });
 });
 

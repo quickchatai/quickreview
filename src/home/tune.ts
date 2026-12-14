@@ -125,6 +125,9 @@ interface Tuning {
 /** The tune: one at a time, from the person's choice to the profile's last file. */
 export class HomeTune {
   private tuning: Tuning | null = null;
+  /** The repository a tune is being started for: set before the first
+   * await, so a second request in that gap starts nothing. */
+  private starting: string | null = null;
   private cancel: (() => void) | null = null;
   private disposed = false;
 
@@ -150,7 +153,22 @@ export class HomeTune {
     if (repo === null) return "no repository is chosen, so there is nothing to tune to";
     if (this.tuning)
       return `Setup of ${this.tuning.repo} is under way with your agent in the chat (${this.tuning.checkout}); it ends when your agent writes the profile's last file`;
+    if (this.starting !== null)
+      return `Setup of ${this.starting} is starting with your agent in the chat; one tune runs at a time`;
     if (!tellAgent) return "Setup is a conversation with the chat's agent, and there is none here";
+    this.starting = repo;
+    try {
+      return await this.begin(port, repo, tellAgent);
+    } finally {
+      this.starting = null;
+    }
+  }
+
+  private async begin(
+    port: TunePort,
+    repo: string,
+    tellAgent: (text: string) => void,
+  ): Promise<string> {
     let started: Outcome<TuneStart>;
     try {
       started = await port.start(repo);
@@ -199,6 +217,10 @@ export class HomeTune {
       yes = undefined;
     }
     if (yes !== WRITE_YES) return `the person said no: ${REPO_PROFILE_DIR}/${f} was not written`;
+    // The yes may come after the tune ended (the watch saw a profile written
+    // another way and said so): writing the draft then would go over it.
+    if (this.tuning !== t)
+      return `the tune ended while the person was asked: ${REPO_PROFILE_DIR}/${f} was not written`;
     let r: Outcome<{ path: string }>;
     try {
       r = await port.write(t.checkout, f, text);

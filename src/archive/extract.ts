@@ -1,19 +1,21 @@
-// `qcr archive extract <pr> --to <dir>` (docs/archiving.md §11,
-// §15): one PR's archive decompressed into a scratch directory, every byte
-// verified against the sha256 its manifest records. Read-only over the
-// archive, and never into a live tree.
+// `qcr archive extract <pr> --to <dir>`: one PR's archive decompressed into
+// a scratch directory, every byte verified against the sha256 its manifest
+// records. Read-only over the archive, and never into a live tree.
 //
 // Layout under `<to>/`:
 //
 //   transcripts/<name>.jsonl     each archived transcript gzip, decompressed
-//                                (a `.v<k>` or `session-at-close-…` name kept)
+//                                (a `session-at-close-…` name kept; a versioned
+//                                `<name>.jsonl.v<k>.gz` as `<name>.v<k>.jsonl`)
 //   files/<live path>            each state file too large for a bundle, and every
 //                                worker round log and lens JSONL (state/live/,
 //                                state/lens/; `qcr open <to>` reads them)
 //   state-<pass>/<live path>     each bundle's records, at the live path they
 //                                were archived from (`same_as` resolved)
-//   manifest.json, ledger.md,    copied as they are — plain, and carrying no
-//   meta.json                    hash of their own
+//   manifest.json                the manifest as read at the start: the one
+//                                the files above were extracted by
+//   ledger.md, meta.json         copied as they are — plain, and carrying no
+//                                hash of their own
 //
 // Refused before anything is written: a `--to` inside the sandbox root (its
 // live trees `state/`, the pi sessions root, `inject/` and `archive/`, and its
@@ -44,10 +46,12 @@ import { fileDigest, gunzipToFile, renameNoReplace, unlinkIfPresent } from "./fs
 import {
   MANIFEST_FILE,
   ManifestUnreadable,
-  readManifestIfPresent,
+  readManifestSnapshot,
   type Manifest,
 } from "./manifest.js";
+import { operatorDir, operatorStateDir } from "../homes.js";
 import { injectDirOf } from "./prfiles.js";
+import type { StepFn } from "./gzfile.js";
 import { holdsArchiveFiles } from "./restore.js";
 
 /** The suffix of a file being extracted (never left behind on a failure). */
@@ -63,6 +67,9 @@ export interface ExtractOptions {
   to: string;
   bytesPerS: number;
   signal?: AbortSignal;
+  /** Tests: `extracted` once the archive files are out, before the plain
+   * record is written. */
+  step?: StepFn;
 }
 
 export interface ExtractedFile {
@@ -122,11 +129,13 @@ export async function liveTreeRefusal(
 ): Promise<string | null> {
   const target = await realish(to);
   // The most specific tree first, so the refusal names it; the root last.
+  // Each where the daemon keeps it (src/homes.ts): a package-manager install
+  // keeps them in its daemon home, the drop-box and archive inside its state.
   const trees: Array<[string, string]> = [
     ["the pi sessions root", sessionsRoot],
-    ["state/", join(root, "state")],
     ["the wake drop-box root", dirname(injectDirOf(root, 0))],
-    ["archive/", join(root, "archive")],
+    ["archive/", operatorDir(root, "archive")],
+    ["state/", operatorStateDir(root)],
     ["the sandbox root", root],
   ];
   for (const [label, path] of trees) {
@@ -138,6 +147,13 @@ export async function liveTreeRefusal(
   }
   return null;
 }
+
+/** Where an archive gzip extracts to, relative to `--to`: its name without
+ * `.gz`, a versioned JSONL's `.v<k>` moved before the extension
+ * (`a.jsonl.v2.gz` → `a.v2.jsonl`), so every revision of a transcript is a
+ * `*.jsonl` that `qcr open` reads. */
+export const extractedName = (archive: string): string =>
+  archive.replace(/\.jsonl\.(v\d+)\.gz$/, ".$1.jsonl").replace(/\.gz$/, "");
 
 /** A name from the archive, safe to place under `to`: relative, no `..`. */
 function safeUnder(to: string, rel: string): string | null {
@@ -223,22 +239,23 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
   const { root, pr, bytesPerS, signal } = opts;
   const refusal = await liveTreeRefusal(opts.to, root, opts.sessionsRoot);
   if (refusal) return { ok: false, reason: refusal };
-  const dir = join(root, "archive", `pr-${pr}`);
-  let manifest: Manifest | null;
+  const dir = join(operatorDir(root, "archive"), `pr-${pr}`);
+  let snapshot: { manifest: Manifest; bytes: Buffer } | null;
   try {
-    manifest = await readManifestIfPresent(dir);
+    snapshot = await readManifestSnapshot(dir);
   } catch (err) {
     if (err instanceof ManifestUnreadable) return { ok: false, reason: err.message };
     throw err;
   }
-  if (manifest === null) {
+  if (snapshot === null) {
     return {
       ok: false,
       reason: (await holdsArchiveFiles(dir))
-        ? `${join(dir, "manifest.json")} is missing beside archived files — what they hold cannot be verified`
+        ? `${join(dir, MANIFEST_FILE)} is missing beside archived files — what they hold cannot be verified`
         : `pr-${pr} has no archive manifest — nothing of it was archived`,
     };
   }
+  const { manifest } = snapshot;
   const to = resolve(opts.to);
   await mkdir(to, { recursive: true });
   const files: ExtractedFile[] = [];
@@ -251,7 +268,7 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
       gzips.set(e.archive, { bytes: e.bytes, sha256: e.sha256, mtime_ms: e.mtime_ms });
   for (const [archive, expect] of gzips) {
     signal?.throwIfAborted();
-    const rel = archive.replace(/\.gz$/, "");
+    const rel = extractedName(archive);
     const target = safeUnder(to, rel);
     if (!target || !archive.endsWith(".gz") || !safeUnder(dir, archive)) {
       errors.push({ path: archive, error: "an unsafe archive name — skipped" });
@@ -320,13 +337,28 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
     }
   }
 
-  // The plain record, as it is.
+  await opts.step?.("extracted", { pr });
+
+  // The plain record: the manifest these files were extracted by (the archiver
+  // may have appended to the live one since), then the rest as they are.
   const copied: string[] = [];
-  for (const name of [MANIFEST_FILE, "ledger.md", "meta.json"]) {
+  const manifestTarget = join(to, MANIFEST_FILE);
+  const manifestError = await throughPartial(to, manifestTarget, signal, async (partial) => {
+    await writeFile(partial, snapshot.bytes, { flag: "wx" });
+    const got = await fileDigest(partial, { bytesPerS, ...(signal ? { signal } : {}) });
+    await place(partial, manifestTarget, got, null, bytesPerS, signal);
+    copied.push(MANIFEST_FILE);
+  });
+  if (manifestError !== null) errors.push({ path: MANIFEST_FILE, error: manifestError });
+  for (const name of ["ledger.md", "meta.json"]) {
     const src = join(dir, name);
     try {
       if (!(await lstat(src)).isFile()) continue;
-    } catch {
+    } catch (err) {
+      // Absent is a record the archive never had; any other failure is an
+      // incomplete extraction the operator must see.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      errors.push({ path: name, error: (err as Error).message });
       continue;
     }
     const target = join(to, name);

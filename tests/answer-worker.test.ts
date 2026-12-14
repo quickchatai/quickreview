@@ -176,10 +176,12 @@ async function answer(
     id?: string;
     spec?: Partial<WorkerSpec>;
     extra?: Partial<WorkerDeps>;
+    /** What pi's compaction summariser is answered with. */
+    summary?: Step[];
   } = {},
 ): Promise<{ code: number } & Asked> {
   const mayPost = o.mayPost === true;
-  model(main);
+  model(main, o.summary);
   const id = o.id ?? `answer-${++ctr}`;
   const spec = world.spec(id, operatorMessagePayload(text, mayPost), {
     mode: "answer",
@@ -235,6 +237,17 @@ describe("an idle message resumes the PR's session and is answered", () => {
     });
     expect(daemon.kinds()).not.toContain("failed");
     expect(daemon.of("usage").length).toBeGreaterThan(0);
+  });
+
+  // MUTATION: send `reply: (watch.replyText ?? "")` in the answer's done again —
+  // the closing report below carries an empty reply, and this fails.
+  it("a last message with no text sends no reply: the daemon is not handed an empty answer", async () => {
+    await birthed();
+    const { code } = await answer("Is the null check on line 12 enough?", [say("")]);
+    expect(code).toBe(EXIT.ok);
+    const done = daemon.of("done")[0]!.body;
+    expect(done).toMatchObject({ mode: "answer", may_post: false });
+    expect(done).not.toHaveProperty("reply");
   });
 
   it("offers no lens tool, no verdict or write tool, and no bash without the mark", async () => {
@@ -314,6 +327,90 @@ describe("an idle message resumes the PR's session and is answered", () => {
     expect(code).toBe(EXIT.failed);
     expect(String(daemon.of("failed")[0]!.body["reason"])).toMatch(/wall-clock/);
     expect(daemon.kinds()).not.toContain("done");
+  });
+});
+
+describe("the compaction is a paid request inside the answer's budget", () => {
+  /** A summariser that counts the requests it is asked. */
+  const counted = (): { steps: Step[]; asked: () => number } => {
+    let n = 0;
+    const step: Step = () => {
+      n++;
+      return fauxAssistantMessage("summary of the conversation so far");
+    };
+    return { steps: [step, step], asked: () => n };
+  };
+
+  // MUTATION: call live.compact() with no budget check and no limits in
+  // botworker — the summary request starts after the wall clock ran out, and this fails.
+  it("an answer whose wall clock is spent skips the summary: it is never asked of the model", async () => {
+    await birthed();
+    let late = false;
+    const summary = counted();
+    const { code } = await answer(
+      "hello",
+      [
+        () => {
+          // The answer takes the command's whole wall clock.
+          late = true;
+          return fauxAssistantMessage("hi");
+        },
+      ],
+      {
+        summary: summary.steps,
+        spec: { wall_clock_ms: 60_000 },
+        extra: { now: () => Date.now() + (late ? 120_000 : 0) },
+      },
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(summary.asked()).toBe(0);
+    expect(daemon.of("compacted")[0]!.body).toMatchObject({
+      status: "skipped",
+      reason: expect.stringMatching(/wall clock/),
+    });
+    expect(daemon.of("done")[0]!.body["compacted"]).toBe("skipped");
+  });
+
+  /** A world whose model's catalog prices output at `output` dollars per million. */
+  const priced = (output: number): void => {
+    faux = fauxProvider({
+      models: [
+        {
+          id: "faux-1",
+          maxTokens: 16_384,
+          contextWindow: 200_000,
+          cost: { input: 0, output, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    });
+  };
+
+  // MUTATION: drop `capUsd` from the limits botworker hands live.compact()
+  // — a summary that may cost more than the cap leaves is asked anyway, and this fails.
+  it("an answer whose dollar cap cannot cover the summary's most skips it; one that can compacts", async () => {
+    // 16 384 output tokens at $100 a million: up to $1.64.
+    priced(100);
+    await birthed();
+    const tight = counted();
+    const a = await answer("hello", [say("hi")], {
+      summary: tight.steps,
+      spec: { cap_usd: 1 },
+    });
+    expect(a.code).toBe(EXIT.ok);
+    expect(tight.asked()).toBe(0);
+    expect(daemon.of("compacted")[0]!.body).toMatchObject({
+      status: "skipped",
+      reason: expect.stringMatching(/up to \$1\.64.*\$1\.00 left/),
+    });
+    daemon.events.length = 0;
+    const roomy = counted();
+    const b = await answer("again", [say("hi again")], {
+      summary: roomy.steps,
+      spec: { cap_usd: 5 },
+    });
+    expect(b.code).toBe(EXIT.ok);
+    expect(roomy.asked()).toBe(1);
+    expect(daemon.of("compacted")[0]!.body).toMatchObject({ status: "compacted" });
   });
 });
 

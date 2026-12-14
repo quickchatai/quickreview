@@ -49,17 +49,38 @@ jobs:
         run: |
           set -euo pipefail
           MARK="<!-- qcr-pr-intake -->"
+          # The intake's own comment, if it left one; fails when GitHub did not
+          # list the comments, which is not the same as "none".
           comment_id() {
-            gh api "repos/$REPO/issues/$PR/comments" --paginate \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARK\"))) | .id" | head -n1 || true
+            local ids
+            ids=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARK\"))) | .id") || return 1
+            printf '%s\n' "${ids%%$'\n'*}"
           }
           say() {
             local id
-            id=$(comment_id)
+            id=$(comment_id) || {
+              echo "::error::could not list this PR's comments to find the intake's own; re-run this check"
+              exit 1
+            }
             if [ -n "$id" ]; then
               gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$MARK"$'\n'"$1" >/dev/null
             elif [ "${2:-}" != only-if-said ]; then
               gh pr comment "$PR" --repo "$REPO" --body "$MARK"$'\n'"$1" >/dev/null
+            fi
+          }
+          # What #$1 is: open, closed, "a pull request" or "not found". Fails
+          # when GitHub did not answer, which says nothing about the issue.
+          issue_kind() {
+            local out err
+            err=$(mktemp)
+            if out=$(gh api "repos/$REPO/issues/$1" --jq 'if .pull_request then "a pull request" else .state end' 2>"$err"); then
+              printf '%s\n' "$out"
+            elif grep -qE 'HTTP (404|410)' "$err"; then
+              echo "not found"
+            else
+              cat "$err" >&2
+              return 1
             fi
           }
 
@@ -70,18 +91,42 @@ jobs:
           body=$(printf '%s' "$BODY" | tr -d '\r')
           missing=()
 
-          issue=$(printf '%s\n' "$body" | grep -ioE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | head -n1 | grep -oE '[0-9]+$' || true)
-          if [ -z "$issue" ]; then
+          # Every closing reference counts: one open issue among them is enough.
+          refs=$(printf '%s\n' "$body" | grep -ioE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) #[0-9]+' | grep -oE '[0-9]+$' | awk '!seen[$0]++' || true)
+          if [ -z "$refs" ]; then
             missing+=("- an open issue, linked as \`Closes #<issue>\`")
           else
-            kind=$(gh api "repos/$REPO/issues/$issue" --jq 'if .pull_request then "a pull request" else .state end' 2>/dev/null || echo "not found")
-            [ "$kind" = open ] || missing+=("- an open issue: #$issue is $kind")
+            open=no
+            seen=()
+            unknown=()
+            for issue in $refs; do
+              if ! kind=$(issue_kind "$issue"); then
+                unknown+=("#$issue")
+                continue
+              fi
+              if [ "$kind" = open ]; then
+                open=yes
+                break
+              fi
+              seen+=("#$issue is $kind")
+            done
+            if [ "$open" = no ] && [ ${#unknown[@]} -gt 0 ]; then
+              echo "::error::GitHub did not answer for ${unknown[*]}, so whether this PR links an open issue is unknown; re-run this check"
+              exit 1
+            fi
+            if [ "$open" = no ]; then
+              printf -v linked '%s, ' "${seen[@]}"
+              missing+=("- an open issue: ${linked%, }")
+            fi
           fi
 
-          # The report qcr review --out writes always says "N finding(s)." or
-          # "No findings." (renderMarkdown, packages/pi-plugin/src/reviewdest.ts).
+          # The report qcr review --out writes says "N finding(s)." or "No
+          # findings." (renderMarkdown, packages/pi-plugin/src/reviewdest.ts),
+          # or, when nothing of the branch's own changed since its last review
+          # (an unchanged head, a merge of the base only), "Nothing new: ..."
+          # (shortcutMarkdown, packages/pi-plugin/src/reviewapi.ts).
           review=$(printf '%s\n' "$body" | sed -n '/^## QuickReview self-review/,/^### What I did with each finding/p')
-          printf '%s\n' "$review" | grep -qE '^([0-9]+ findings?|No findings)\.$' ||
+          printf '%s\n' "$review" | grep -qE '^(([0-9]+ findings?|No findings)\.|Nothing new: .+)$' ||
             missing+=("- the QuickReview self-review: the whole \`qcr-review.md\` pasted under \"QuickReview self-review\"")
 
           if [ ${#missing[@]} -eq 0 ]; then

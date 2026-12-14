@@ -18,8 +18,11 @@
 //     `#wontfix-pattern`, `#repo-gotcha`, and the `#rejected-proposal`
 //     records the sweep must keep honouring).
 //   * OPEN `#bug` / `#feedback` threads — the operational-defect and
-//     review-quality threads still in play. A thread carrying a closing tag
-//     (`#resolved`, `#fixed`, …) has served its purpose and stays behind.
+//     review-quality threads still in play. A thread whose HEADER carries a
+//     closing tag (`#resolved`, `#fixed`, …) has served its purpose and stays
+//     behind. `#bug` and the closing tags are read off the header alone (the
+//     leading `#tag` run): an entry quotes human prose verbatim, and a tag in
+//     that prose is text, not a verdict on the thread.
 //
 //   * RAW DAILY WORKING NOTES do not cross. They are recognised by absence:
 //     an entry carrying none of the curated tags above is a session's
@@ -57,8 +60,14 @@ import {
   type MemoryStore,
   type MemoryWriteResult,
 } from "./store.js";
-import { IMPORT_TAG } from "./eventtags.js";
-import { EVENTS_AREA, EXPERIENCES_AREA, PREFERENCES_AREA } from "./layout.js";
+import { IMPORT_TAG, parseHashTags } from "./eventtags.js";
+import {
+  EVENTS_AREA,
+  EXPERIENCES_AREA,
+  FROM_TAG,
+  PREFERENCES_AREA,
+  withoutHeaderTag,
+} from "./layout.js";
 import { memoryTextKey } from "./textidentity.js";
 
 export { IMPORT_TAG };
@@ -144,8 +153,14 @@ export function classify(e: MemoryEntry): Classification {
   if (text === "") return { keep: false, reason: "empty" };
   if (/^HANDOFF\b/.test(text)) return { keep: false, reason: "session-handoff" };
 
-  const thread = isTagged(e, "bug") ? "bug" : isTagged(e, "feedback") ? "feedback" : null;
-  if (thread !== null && hasTag(e, CLOSED_TAGS)) return { keep: false, reason: "closed-thread" };
+  // `#bug` and the closing tags count only in the header, as the TUI's
+  // auto-filer reads a defect flag (`src/tui/memory.ts` `isDefect`): a `#bug`
+  // quoted in feedback prose must not become a `#bug` import header the
+  // auto-filer files, and a `#fixed` in the prose must not drop an open thread.
+  const header = new Set(parseHashTags(text));
+  const thread = header.has("bug") ? "bug" : isTagged(e, "feedback") ? "feedback" : null;
+  if (thread !== null && [...CLOSED_TAGS].some((t) => header.has(t)))
+    return { keep: false, reason: "closed-thread" };
 
   if (e.pinned) return { keep: true, category: "pinned" };
   if (hasTag(e, STANDING_TAGS)) return { keep: true, category: "standing" };
@@ -177,10 +192,12 @@ function stripImportHeader(text: string): string {
 
 /** The key a destination entry stands for: the stamped one when it came from
  * an import, otherwise the key its own words would produce (so an entry that
- * reached the store by another route is still not duplicated). */
+ * reached the store by another route is still not duplicated). The header's
+ * `from=` tag is placement metadata a pin adds, not the entry's words, so it
+ * is left out of the key (`#pinned` already is, by `memoryTextKey`). */
 export function keyOfDestEntry(e: MemoryEntry): string {
   const stamped = new RegExp(`${IMPORT_KEY_PREFIX}(\\S+)`).exec(HEADER_RE.exec(e.text)?.[0] ?? "");
-  return stamped?.[1] ?? importKey(e.text);
+  return stamped?.[1] ?? importKey(withoutHeaderTag(e.text, FROM_TAG));
 }
 
 /**
@@ -316,9 +333,10 @@ async function readDestFully(dest: MemoryStore, written = 0): Promise<DestEntry[
 /**
  * Run the import. Never throws on a refused or failed write — every outcome
  * lands in the report and in the log. The only way this rejects is a source
- * or destination whose `read()` throws, i.e. no transport at all, or a
- * destination that reports it could not read part of itself (dedup against a
- * partial listing would duplicate what it missed).
+ * or destination whose `read()` throws (no transport at all, or a source
+ * file that is there but cannot be read), or a destination that reports it
+ * could not read part of itself (dedup against a partial listing would
+ * duplicate what it missed).
  */
 export async function importMemory(opts: ImportOptions): Promise<ImportReport> {
   const batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
@@ -489,10 +507,13 @@ async function runArchive(archive: () => Promise<ArchiveResult>): Promise<Archiv
 function indexByKey(entries: DestEntry[]): Map<string, DestEntry> {
   const byKey = new Map<string, DestEntry>();
   for (const e of entries) {
-    const key = keyOfDestEntry(e);
-    // Keep the FIRST occurrence: pin rewrites move an entry to the head, and
-    // an older duplicate is the one a repair should address.
-    if (!byKey.has(key)) byKey.set(key, e);
+    // Under its stamped key and the key its own words produce now, so an
+    // entry stamped by an earlier identity rule is still recognised.
+    for (const key of [keyOfDestEntry(e), importKey(e.text)]) {
+      // Keep the FIRST occurrence: pin rewrites move an entry to the head,
+      // and an older duplicate is the one a repair should address.
+      if (!byKey.has(key)) byKey.set(key, e);
+    }
   }
   return byKey;
 }
@@ -550,6 +571,7 @@ export function formatImportLog(report: ImportReport): string {
 
 /** The two filesystem calls archiving needs, injectable for tests. */
 export interface ArchiveFs {
+  /** `mode` is the whole `st_mode`, file-type bits included. */
   stat(path: string): Promise<{ mode: number }>;
   chmod(path: string, mode: number): Promise<void>;
 }
@@ -564,6 +586,10 @@ const nodeArchiveFs: ArchiveFs = {
 
 const octal = (mode: number): string => `0${(mode & 0o777).toString(8)}`;
 
+/** `st_mode`'s file-type field, and its value for a regular file. */
+const S_IFMT = 0o170000;
+const S_IFREG = 0o100000;
+
 /**
  * Leave the legacy memory file exactly where it is, read-only: every write
  * bit cleared, the read bits exactly as they were (0600 → 0400, 0644 →
@@ -576,12 +602,19 @@ const octal = (mode: number): string => `0${(mode & 0o777).toString(8)}`;
 export async function archiveReadOnly(path: string, fs: ArchiveFs = nodeArchiveFs): Promise<ArchiveResult> {
   try {
     const before = await fs.stat(path);
-    if ((before.mode & 0o222) === 0) {
-      return { ok: true, path, was: octal(before.mode), now: octal(before.mode), message: `${path} already read-only (${octal(before.mode)})` };
+    // Only a regular file is the memory file: a directory (or anything else)
+    // named by mistake is refused, never chmodded.
+    if ((before.mode & S_IFMT) !== S_IFREG) {
+      return { ok: false, path, message: `${path} NOT archived: not a regular file` };
     }
     // Owner read is kept (added if missing): the archive is the historical
     // record, and 0200 → 0000 would lock its own owner out of reading it.
     const after = (before.mode & ~0o222 & 0o777) | 0o400;
+    // Already read-only AND owner-readable: nothing to change. A file with no
+    // write bits but no owner read either (0000, 0044) still gets owner read.
+    if ((before.mode & 0o777) === after) {
+      return { ok: true, path, was: octal(before.mode), now: octal(before.mode), message: `${path} already read-only (${octal(before.mode)})` };
+    }
     await fs.chmod(path, after);
     return { ok: true, path, was: octal(before.mode), now: octal(after), message: `${path} left in place, ${octal(before.mode)} → ${octal(after)} (read-only)` };
   } catch (err) {
@@ -655,7 +688,7 @@ export function recordingMemoryStore(seed: MemoryEntry[] = []): RecordingMemoryS
       }
       if (op.op === "edit") {
         const tags = tagsOf(op.text);
-        entries[at] = { ...entry, text: op.text.trim(), tags, pinned: tags.includes("pinned"), hash: hash(op.text.trim()) };
+        entries[at] = { ...entry, text: op.text.trim(), tags, links: linksOf(op.text), pinned: tags.includes("pinned"), hash: hash(op.text.trim()) };
       }
       return Promise.resolve({ ok: true, message: `ok: ${op.op}` });
     },

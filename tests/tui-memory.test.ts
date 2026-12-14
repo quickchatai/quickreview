@@ -15,11 +15,12 @@
 //      explicit health error, never a bare empty list — an empty tab is
 //      indistinguishable from a healthy tab with nothing in it.
 import { beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HttpFetch } from "../src/openviking/client.js";
 import { sha256Prefixed } from "../src/openviking/store.js";
+import { MEMORY_KEYS_DOC } from "../src/memory/health.js";
 import { refOf } from "../src/memory/store.js";
 import {
   MEMORY_USERS,
@@ -473,6 +474,29 @@ describe("TuiMemoryStore — unreachable is not empty", () => {
     const health = store.health();
     expect(health.error).toContain("OPENVIKING_REVIEWER_KEY");
     expect(health.error).toContain("openviking-keys.env");
+    // The runbook is the published page: an npm install ships no docs/.
+    // MUTATION: name the repo-relative docs path again — red.
+    expect(health.error).toContain(MEMORY_KEYS_DOC);
+  });
+
+  // The link must land on a page and a heading this tree has: the path after
+  // the branch is a file here, and the anchor is the slug of one of its
+  // headings. MUTATION: rename the "Keys and confinement" heading — red.
+  it("the keys runbook link names a page and a heading that exist", () => {
+    const m =
+      /^https:\/\/github\.com\/quickchatai\/quickreview\/blob\/main\/(docs\/[\w./-]+\.md)#([a-z0-9-]+)$/.exec(
+        MEMORY_KEYS_DOC,
+      );
+    expect(m, MEMORY_KEYS_DOC).not.toBeNull();
+    const page = readFileSync(join(import.meta.dirname, "..", m![1]!), "utf8");
+    const slugs = [...page.matchAll(/^#+ (.+)$/gm)].map((h) =>
+      h[1]!
+        .trim()
+        .toLowerCase()
+        .replace(/[^\w\s-]/g, "")
+        .replace(/\s/g, "-"),
+    );
+    expect(slugs).toContain(m![2]);
   });
 
   it("a missing key STAYS an error on every refresh — the client's once-only gap never turns into a healthy empty store", async () => {
@@ -496,6 +520,68 @@ describe("TuiMemoryStore — unreachable is not empty", () => {
     expect(health.ok).toBe(false);
     expect(health.error).toBeUndefined(); // not the hard state — reviewer answered
     expect(health.warning).toContain("companion memory unreachable");
+  });
+
+  // A namespace is down when its root does not answer. One area's failed
+  // listing (an HTTP error, or a connection lost on that one request) narrows
+  // the read: the entries its siblings gave stand, and the auto-filer still
+  // sees them. MUTATION: count every `ls` or transport gap as fatal again — red.
+  it("an area whose listing fails narrows the namespace's read — it is not down", async () => {
+    const prefs = `${rootOf("reviewer")}/preferences`;
+    server.files.set(`${prefs}/20260820T080000-aaaa1111.md`, "#manual a preference");
+    for (const failure of ["http", "transport"] as const) {
+      const fetchFn: HttpFetch = (url, init) => {
+        const u = new URL(url);
+        if (u.pathname !== "/api/v1/fs/ls" || u.searchParams.get("uri") !== prefs)
+          return server.fetch(url, init);
+        if (failure === "transport") throw new Error("socket hang up");
+        return err(500, "INTERNAL", "listing failed");
+      };
+      const store = tuiMemoryStore({
+        baseUrl: "http://127.0.0.1:1933",
+        fetchFn,
+        // The companion has no key: its tree is down, so a reviewer tree
+        // judged down too would blank the whole tab.
+        key: (name) => (name === "OPENVIKING_REVIEWER_KEY" ? KEYS.reviewer : null),
+        keysFile: "/home/user/.config/quickreview-bot/openviking-keys.env",
+        now: () => NOW,
+      });
+      const entries = await store.read();
+      expect(
+        entries.map((e) => e.id),
+        failure,
+      ).toEqual(["reviewer:experiences/20260820T090142-bbbb2222.md"]);
+      const health = store.health();
+      expect(health.error, failure).toBeUndefined();
+      expect(health.warning, failure).toContain("1 reviewer memory folder could not be listed");
+      expect(health.warning, failure).toContain("companion memory unreachable");
+      const reviewer = health.namespaces.find((h) => h.user === "reviewer")!;
+      expect(reviewer).toMatchObject({ ok: true, unlisted: 1 });
+    }
+  });
+
+  it("a root that does not answer its listing is still a namespace down", async () => {
+    const root = rootOf("reviewer");
+    const fetchFn: HttpFetch = (url, init) => {
+      const u = new URL(url);
+      if (u.pathname === "/api/v1/fs/ls" && u.searchParams.get("uri") === root)
+        return err(500, "INTERNAL", "listing failed");
+      return server.fetch(url, init);
+    };
+    const store = tuiMemoryStore({
+      baseUrl: "http://127.0.0.1:1933",
+      fetchFn,
+      key: (name) =>
+        ({ OPENVIKING_REVIEWER_KEY: KEYS.reviewer, OPENVIKING_COMPANION_KEY: KEYS.companion })[
+          name
+        ] ?? null,
+      keysFile: "/home/user/.config/quickreview-bot/openviking-keys.env",
+      now: () => NOW,
+    });
+    await store.read();
+    const health = store.health();
+    expect(health.namespaces.find((h) => h.user === "reviewer")?.ok).toBe(false);
+    expect(health.warning).toContain("reviewer memory unreachable");
   });
 
   it("recovers: health flips back once the store answers again", async () => {

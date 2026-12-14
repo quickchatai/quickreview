@@ -94,6 +94,18 @@ export function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, "");
 }
 
+/** Everything that could re-enter a terminal, removed: the display grammar
+ * first, then any broader CSI form (colon parameters included), OSC strings,
+ * two-byte escapes and every surviving C0 control (tab and newline are
+ * layout and kept). For text that leaves the TUI as plain data. */
+export function stripAllEscapes(s: string): string {
+  return stripAnsi(s)
+    .replace(/\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-9;:?<>]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-Z\\-_]/g, "")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+}
+
 /** Terminal cell width of one code point: 0 (combining marks, ZWJ,
  * variation selectors), 1, or 2 (East Asian Wide/Fullwidth — CJK, and the
  * emoji terminals draw double). The Unicode tables live in `cellwidth.ts`. */
@@ -105,6 +117,32 @@ export function displayWidth(s: string): number {
   let w = 0;
   for (const ch of stripAnsi(s)) w += charWidth(ch.codePointAt(0) ?? 0);
   return w;
+}
+
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** `s` without its last character as the operator sees it — one grapheme
+ * cluster, not one code point: Backspace after a thumbs-up with a skin tone,
+ * a flag, a ZWJ family or a letter with a combining mark takes all of it,
+ * never leaving a lone modifier, half a flag or a bare mark behind. */
+export function dropLastGrapheme(s: string): string {
+  let last = 0;
+  for (const g of GRAPHEMES.segment(s)) last = g.index;
+  return s.slice(0, last);
+}
+
+/** `text` cut from the left to fit `width` cells, keeping its END — where a
+ * line being typed has its cursor. */
+export function tailCells(text: string, width: number): string {
+  let out = "";
+  let w = 0;
+  for (const ch of Array.from(text).reverse()) {
+    const cw = charWidth(ch.codePointAt(0) ?? 0);
+    if (w + cw > width) break;
+    out = ch + out;
+    w += cw;
+  }
+  return out;
 }
 
 /** Truncate to `width` cells with a `…` when cut. ANSI-aware: escape
@@ -249,9 +287,13 @@ export class Frame {
     // pointer. ALT_SCREEN_ON also turns autowrap off, so such a row is
     // clipped rather than wrapped. The `\r\n` stays for readers of the bytes
     // (the tests split on it); the CUP after it makes it harmless.
+    // The erase comes BEFORE the row, from column 1 and in default colours:
+    // with autowrap off a terminal may leave the cursor ON the last column
+    // after drawing it, and an erase-to-end after the row would start there
+    // and wipe the right border just drawn.
     let out = "";
     this.lines.forEach((line, r) => {
-      out += `${ESC}${r + 1};1H${line}${ESC}0m${ESC}K\r\n`;
+      out += `${ESC}${r + 1};1H${ESC}0m${ESC}2K${line}${ESC}0m\r\n`;
     });
     return out.slice(0, -2); // no trailing newline: the last row must not scroll
   }
@@ -333,12 +375,26 @@ export function composeColumn(
 export function sliceDisplay(line: string, from: number, to: number): string {
   let out = "";
   let col = 0;
+  // A zero-width character (a combining mark, ZWJ, a variation selector) has
+  // no cell of its own: it goes with the cell before it, in or out. The last
+  // selected cell's mark sits AT `to`, so it is looked at before the stop.
+  let lastKept = false;
   for (const ch of stripAnsi(line)) {
     const w = charWidth(ch.codePointAt(0) ?? 0);
+    if (w === 0) {
+      if (lastKept) out += ch;
+      continue;
+    }
     if (col >= to) break;
-    if (col + w > from)
-      out +=
-        col < from || col + w > to ? " ".repeat(Math.min(to, col + w) - Math.max(from, col)) : ch;
+    lastKept = false;
+    if (col + w > from) {
+      if (col < from || col + w > to)
+        out += " ".repeat(Math.min(to, col + w) - Math.max(from, col));
+      else {
+        out += ch;
+        lastKept = true;
+      }
+    }
     col += w;
   }
   return out;
@@ -358,6 +414,8 @@ export function spliceDisplay(line: string, at: number, overlay: string): string
   let i = 0;
   let placed = false;
   let restored = false;
+  /** The last cell walked was under the overlay. */
+  let lastCovered = false;
   /** Cells of a wide character left visible on the far side of the span. */
   let tailSliver = 0;
   const place = (): void => {
@@ -384,6 +442,15 @@ export function spliceDisplay(line: string, at: number, overlay: string): string
     }
     const ch = String.fromCodePoint(line.codePointAt(i)!);
     const w = displayWidth(ch);
+    // A zero-width character belongs to the cell before it: covered with it
+    // (the overlay brings its own), visible with it otherwise — never
+    // re-attached to whatever the overlay ends with.
+    if (w === 0) {
+      if (!lastCovered) out += ch;
+      i += ch.length;
+      continue;
+    }
+    lastCovered = col < end && col + w > at;
     // A double-width character can straddle either edge of the span: half of
     // it covered, half still visible. Emitting the whole glyph would make the
     // row one cell wider than it was — and a row wider than the frame wraps,

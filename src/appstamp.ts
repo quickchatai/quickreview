@@ -26,8 +26,24 @@ export const BAKED_PATHS = [
   "seeds",
   "profiles",
   "docker/companion",
+  "docker/vm/tmux.conf",
+  "docker/pi-settings-lib.cjs",
   "config.example.toml",
 ] as const;
+
+/** The scan image's `.dockerignore` rules, derived from BAKED_PATHS so the
+ * allowlist has one source: deny everything, admit each baked path, then
+ * re-exclude what the stamp never descends. The root `.dockerignore` carries
+ * exactly these lines (tests/scan-sandbox.test.ts compares them). */
+export function scanDockerignoreRules(): string[] {
+  return [
+    "*",
+    ...BAKED_PATHS.map((p) => `!${p}`),
+    "packages/pi-plugin/assets",
+    "**/node_modules",
+    "**/.git",
+  ];
+}
 
 /** Directory names never descended: none of them is copied into the image.
  * `assets` is the review core package's packed copy of the seed data, made

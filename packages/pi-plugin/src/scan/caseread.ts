@@ -3,8 +3,17 @@
 // cost, the files it opened), the env it may inherit and where its transcript
 // is kept. The pi child (caserunner.ts `piCaseRunner`) and the in-process SDK
 // session both read through these, so a case answers identically on either.
-import { readdirSync, rmSync, statSync } from "node:fs";
-import { join, posix } from "node:path";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GITHUB_TOKEN_ENVS } from "../envstrip.js";
 
@@ -250,6 +259,25 @@ export function leafEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/** The outcome a case that exited cleanly with no model failure has: the
+ * subagent's final text, or an honest "no answer". `readout` is what
+ * `caseReadout` kept; the one place both runners (pi child, SDK session)
+ * translate it. */
+export function answerOutcome(
+  readout: { readonly final: string; readonly reads: string[] },
+  cost_usd: number | null,
+):
+  | { ok: true; output: string; cost_usd: number | null; reads: string[] }
+  | {
+      ok: false;
+      reason: string;
+      cost_usd: number | null;
+    } {
+  if (readout.final.trim() === "")
+    return { ok: false, reason: "the subagent gave no answer", cost_usd };
+  return { ok: true, output: readout.final, cost_usd, reads: readout.reads };
+}
+
 /** The stderr a failed case's reason is taken from: its last characters. */
 export const STDERR_TAIL_CHARS = 4000;
 
@@ -262,19 +290,28 @@ export function stderrExcerpt(stderr: string): string {
 /** Transcript directories kept: the newest by modification time. */
 export const TRANSCRIPT_RUNS_KEPT = 20;
 
+/** Case ids whose plain spelling is unambiguous: a first segment (the run),
+ * then segments of letters, digits, `-` and `#` only. In those, `.` only ever
+ * joins segments and `_` only ever stands for `#`, so no two ids share a file. */
+const PLAIN_ID = /^[A-Za-z0-9][A-Za-z0-9.-]*(\/[A-Za-z0-9#-]+)*$/;
+
 /** Where a case's transcript lands under `dir`, relative to it: the case id's
  * first segment (the run) is the directory, the rest of it the file name —
  * `r3/row-2#1/validate` → `r3/row-2_1.validate.jsonl`. Every segment is
  * reduced to `[A-Za-z0-9._-]` and none may be `.` or `..`, so an id never
- * names a path outside `dir`. Pure. */
+ * names a path outside `dir`. An id the reduction would conflate with another
+ * (`a#1` and `a_1`, `r/a/b` and `r/a.b`, one with a character it replaces)
+ * keeps a short hash of the whole id after a `~`, so two cases never share a
+ * file. Pure. */
 export function transcriptFile(id: string): string {
   const seg = (s: string): string => {
     const t = s.replace(/[^A-Za-z0-9._-]/g, "_");
     return t === "" || /^\.+$/.test(t) ? t.replace(/\./g, "_") || "_" : t;
   };
   const parts = id.split("/").map(seg);
-  if (parts.length === 1) return `${parts[0]}.jsonl`;
-  return `${parts[0]}/${parts.slice(1).join(".")}.jsonl`;
+  const base = parts.length === 1 ? `${parts[0]}` : `${parts[0]}/${parts.slice(1).join(".")}`;
+  if (PLAIN_ID.test(id)) return `${base}.jsonl`;
+  return `${base}~${createHash("sha256").update(id).digest("hex").slice(0, 10)}.jsonl`;
 }
 
 /** Remove all but the newest `keep` run directories under `dir` (by
@@ -291,4 +328,55 @@ export function pruneTranscripts(dir: string, keep: number, except: string): voi
   } catch {
     // Evidence only: nothing to undo.
   }
+}
+
+/** A transcript's path under `dir`, relative and absolute, with its run
+ * directory made (and the old runs pruned when it is new); null when it cannot
+ * be made. A transcript is evidence, never a reason to fail a case. */
+export function openTranscript(dir: string, id: string): { rel: string; at: string } | null {
+  try {
+    const rel = transcriptFile(id);
+    const at = join(dir, rel);
+    const runDir = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : null;
+    const fresh = runDir !== null && !existsSync(join(dir, runDir));
+    mkdirSync(dirname(at), { recursive: true });
+    if (fresh) pruneTranscripts(dir, TRANSCRIPT_RUNS_KEPT, runDir);
+    writeFileSync(at, "", { mode: 0o600 });
+    return { rel, at };
+  } catch {
+    return null;
+  }
+}
+
+/** What a case's agent name may look like: the one grammar every host admits
+ * (and refuses before it builds a path from the name). */
+export function isAgentName(name: string): boolean {
+  return /^[a-z][a-z0-9-]*$/.test(name);
+}
+
+/** The agent a case names, admitted the same way by every host: a plain agent
+ * name, a readable file under `agentsDir` (each of `candidates`, in order, the
+ * name itself when none are given), parsed, and named as the file it was read
+ * from. `text` is the file as read; `built` the name that was found. */
+export function admitAgent(
+  agentsDir: string,
+  agentName: string,
+  candidates: readonly string[] = [agentName],
+): { ok: true; agent: AgentFile; text: string; built: string } | { ok: false; reason: string } {
+  if (!isAgentName(agentName))
+    return { ok: false, reason: `not an agent name: ${JSON.stringify(agentName)}` };
+  for (const built of new Set(candidates)) {
+    let text: string;
+    let agent: AgentFile | null;
+    try {
+      text = readFileSync(join(agentsDir, `${built}.md`), "utf8");
+      agent = parseAgentFile(text);
+    } catch {
+      continue;
+    }
+    if (agent === null || agent.name !== built)
+      return { ok: false, reason: `${built}.md is not an agent file` };
+    return { ok: true, agent, text, built };
+  }
+  return { ok: false, reason: `no agent ${agentName} in ${agentsDir}` };
 }

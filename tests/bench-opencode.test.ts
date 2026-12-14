@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DATASET_PINS,
   type BenchCase,
@@ -19,8 +19,9 @@ import {
 import { authFingerprint, DISABLED_REFRESH } from "../src/bench/auth.js";
 import { reviewForJudge } from "../src/bench/defects.js";
 import { run } from "../src/bench/exec.js";
-import { runArmOf, scoredOcrComments } from "../src/bench/ocr.js";
+import { bridgeStatsWhenIdle, runArmOf, scoredOcrComments } from "../src/bench/ocr.js";
 import {
+  BRIDGE_IDLE_DEADLINE_MS,
   BRIDGE_PROVIDER,
   chooseFindings,
   extractFindingsFromText,
@@ -235,11 +236,31 @@ describe("the OpenCode arm runs in the shape of the harness's codex runner", () 
     expect(env["PI_CODING_AGENT_DIR"]).toBeUndefined();
     expect(text).not.toMatch(/pi-agent|auth\.json|OPENAI_API_KEY|access/i);
   });
+
+  it("env: the shell's HTTP(S) goes to a dead proxy; only the loopback (and natively the ChatGPT backend) is exempt", () => {
+    const base = { path: "/usr/bin", home: "/h", tmpDir: "/t", configPath: "/c.json" };
+    const bridge = opencodeEnv(base);
+    for (const k of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+    ])
+      expect(bridge[k], k).toBe("http://127.0.0.1:9");
+    expect(bridge["NO_PROXY"]).toBe("127.0.0.1,localhost");
+    expect(bridge["no_proxy"]).toBe("127.0.0.1,localhost");
+    const native = opencodeEnv({ ...base, provider: "native" });
+    expect(native["HTTPS_PROXY"]).toBe("http://127.0.0.1:9");
+    expect(native["NO_PROXY"]).toBe("127.0.0.1,localhost,chatgpt.com,auth.openai.com");
+    expect(native["NO_PROXY"]).not.toContain("github");
+  });
 });
 
 describe("what OpenCode wrote → what the scorer and the defect judge read", () => {
   it("parses the event stream: the subtask's result, tokens, tools", () => {
-    const e = parseOpencodeEvents(EVENTS + "\nnot json\n");
+    const e = parseOpencodeEvents(EVENTS + "\nnot json\n", true);
     expect(e.resultText).toContain('"file":"a.py"');
     expect(e.tokens).toEqual({ input: 50, output: 7, reasoning: 3, cacheRead: 50 });
     expect(e.steps).toBe(1);
@@ -249,6 +270,17 @@ describe("what OpenCode wrote → what the scorer and the defect judge read", ()
       parseOpencodeEvents('{"type":"error","error":{"name":"APIError","data":{"message":"boom"}}}')
         .errors,
     ).toEqual(["boom"]);
+  });
+
+  it("a task the reviewing session spawned itself (the bridge, subtask:false) is never its answer", () => {
+    // The same stream on the bridge: the `task` is an Explore agent the
+    // reviewer chose to run; the review is the session's own last text.
+    const e = parseOpencodeEvents(EVENTS);
+    expect(e.resultText).toBe("Summary: one finding.");
+    expect(e.tools).toEqual({ task: 1 });
+    // A session that ends on a tool call has no answer, whatever a task returned.
+    expect(parseOpencodeEvents(EVENTS.split("\n")[0]!).resultText).toBe("");
+    expect(parseOpencodeEvents(EVENTS.split("\n")[0]!, true).resultText).toContain("a.py");
   });
 
   it("the dual channel is codex.py's: the larger wins, a tie goes to MCP, raw text scores nothing", () => {
@@ -381,67 +413,93 @@ describe("what OpenCode wrote → what the scorer and the defect judge read", ()
   });
 });
 
+// A scratch "prefetched store": a repo with a base and a head commit.
+function scratchCase(tmp: string): {
+  c: BenchCase;
+  meta: PrefetchMeta;
+  store: string;
+  root: string;
+  outDir: string;
+} {
+  const src = join(tmp, "src");
+  mkdirSync(src);
+  // No auto-maintenance: a commit can leave a detached `git maintenance
+  // run --auto` writing into .git, and on a loaded machine it is still
+  // there when the copy below walks the directory (a vanished lock file).
+  const git = (...a: string[]) =>
+    execFileSync(
+      "git",
+      [
+        "-C",
+        src,
+        "-c",
+        "user.email=a@b",
+        "-c",
+        "user.name=a",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
+        ...a,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      },
+    ).trim();
+  git("init", "-q");
+  writeFileSync(join(src, "a.py"), "x = 1\n");
+  git("add", "a.py");
+  git("commit", "-q", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(src, "a.py"), "x = 1\ny = 2\nz = 3\n");
+  git("commit", "-q", "-am", "head");
+  const head = git("rev-parse", "HEAD");
+  const c: BenchCase = { ...CASE, base_commit: base, head_commit: head };
+  const store = join(tmp, "store");
+  mkdirSync(store);
+  execFileSync("cp", ["-r", join(src, ".git"), join(store, c.instance_id)]);
+  const meta = {
+    instance_id: c.instance_id,
+    repo: c.repo,
+    pr: 7,
+    base_commit: base,
+    head_commit: head,
+    merge_base: base,
+    base_ref: "main",
+    base_ref_source: "github-api",
+    title: null,
+    body: null,
+    depth: 2,
+    diff: { files: 1, additions: 2, deletions: 0 },
+    fetched_at: "t",
+  } as PrefetchMeta;
+  const root = join(tmp, "root");
+  mkdirSync(join(root, "wt"), { recursive: true });
+  return { c, meta, store, root, outDir: join(tmp, "out") };
+}
+
+/** The bridge's /stats in its own shape, `n` finished requests in. */
+const bridgeStats = (n: number, inflight?: number) => ({
+  requests: n,
+  ok: n,
+  errors: 0,
+  upstream_refusals: 0,
+  input_tokens: 1000 * n,
+  cached_tokens: 400 * n,
+  output_tokens: 50 * n,
+  reasoning_tokens: 10 * n,
+  by_status: { "200": n },
+  dropped_keys: {},
+  ...(inflight === undefined ? {} : { inflight }),
+});
+
 describe("one case end to end, OpenCode stubbed", () => {
   it("prepares the tree, runs the argv, folds the MCP partial into the result, reports", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-opencode-case-"));
     try {
-      // A scratch "prefetched store": a repo with a base and a head commit.
-      const src = join(tmp, "src");
-      mkdirSync(src);
-      // No auto-maintenance: a commit can leave a detached `git maintenance
-      // run --auto` writing into .git, and on a loaded machine it is still
-      // there when the copy below walks the directory (a vanished lock file).
-      const git = (...a: string[]) =>
-        execFileSync(
-          "git",
-          [
-            "-C",
-            src,
-            "-c",
-            "user.email=a@b",
-            "-c",
-            "user.name=a",
-            "-c",
-            "maintenance.auto=false",
-            "-c",
-            "gc.auto=0",
-            ...a,
-          ],
-          {
-            encoding: "utf8",
-            env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-          },
-        ).trim();
-      git("init", "-q");
-      writeFileSync(join(src, "a.py"), "x = 1\n");
-      git("add", "a.py");
-      git("commit", "-q", "-m", "base");
-      const base = git("rev-parse", "HEAD");
-      writeFileSync(join(src, "a.py"), "x = 1\ny = 2\nz = 3\n");
-      git("commit", "-q", "-am", "head");
-      const head = git("rev-parse", "HEAD");
-      const c: BenchCase = { ...CASE, base_commit: base, head_commit: head };
-      const store = join(tmp, "store");
-      mkdirSync(store);
-      execFileSync("cp", ["-r", join(src, ".git"), join(store, c.instance_id)]);
-      const meta = {
-        instance_id: c.instance_id,
-        repo: c.repo,
-        pr: 7,
-        base_commit: base,
-        head_commit: head,
-        merge_base: base,
-        base_ref: "main",
-        base_ref_source: "github-api",
-        title: null,
-        body: null,
-        depth: 2,
-        diff: { files: 1, additions: 2, deletions: 0 },
-        fetched_at: "t",
-      } as PrefetchMeta;
-      const root = join(tmp, "root");
-      const outDir = join(tmp, "out");
-      mkdirSync(join(root, "wt"), { recursive: true });
+      const { c, meta, store, root, outDir } = scratchCase(tmp);
+      const { base_commit: base, head_commit: head } = c;
       const seen: { argv?: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {};
       const runImpl: typeof run = async (bin, args, opts = {}) => {
         if (bin !== "/usr/local/bin/opencode") return run(bin, args, opts);
@@ -511,6 +569,9 @@ describe("one case end to end, OpenCode stubbed", () => {
       expect(seen.argv).toContain("--command");
       expect(seen.argv!.at(-1)).toBe(opencodeReviewArguments(base, head));
       expect(seen.env!["HOME"]).toContain(`${c.instance_id}.opencode`);
+      expect(seen.env!["HTTPS_PROXY"]).toBe("http://127.0.0.1:9");
+      // The final answer is the body the defect judge reads beside the comments.
+      expect(reviewForJudge(outDir, c.instance_id).body).toBe("Summary: one finding.");
       const result = JSON.parse(
         readFileSync(join(outDir, "results", "all", `${c.instance_id}.json`), "utf8"),
       );
@@ -535,6 +596,156 @@ describe("one case end to end, OpenCode stubbed", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  const timedOut: typeof run = async (bin, args, opts = {}) =>
+    bin === "/usr/local/bin/opencode"
+      ? { code: -1, stdout: "", stderr: "", timedOut: true }
+      : run(bin, args, opts);
+  const options = (
+    t: ReturnType<typeof scratchCase>,
+    fetchImpl: typeof fetch,
+    sleepImpl: (ms: number) => Promise<void>,
+  ) => ({
+    root: t.root,
+    store: t.store,
+    outDir: t.outDir,
+    opencodeBin: "/usr/local/bin/opencode",
+    bridgeUrl: "http://127.0.0.1:8766",
+    model: "gpt-6-sol",
+    mcpPython: "/opt/aacr-venv/bin/python",
+    mcpScript: "/opt/aacr-bench/evaluation/mcp_codex_finding_server.py",
+    flags: { timeoutMin: 30, variant: "medium" },
+    fingerprint: FP,
+    fetchImpl,
+    runImpl: timedOut,
+    sleepImpl,
+  });
+
+  it("a request a timed-out OpenCode left running at the bridge is charged to its own case, once the bridge is idle", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-opencode-inflight-"));
+    try {
+      const t = scratchCase(tmp);
+      const calls: string[] = [];
+      let statsReads = 0;
+      const fetchImpl = (async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (!u.endsWith("/stats")) {
+          calls.push(`${u.slice(u.lastIndexOf("/"))} ${String(init?.body ?? "")}`);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        calls.push("/stats");
+        statsReads++;
+        // Before the case: idle. Right after the kill: two requests counted,
+        // the third still running; then it ends and is counted.
+        const body =
+          statsReads === 1
+            ? bridgeStats(0, 0)
+            : statsReads === 2
+              ? bridgeStats(2, 1)
+              : bridgeStats(3, 0);
+        return new Response(JSON.stringify(body), { status: 200 });
+      }) as unknown as typeof fetch;
+      const slept: number[] = [];
+      const s = await reviewCaseOpencode(
+        t.c,
+        t.meta,
+        options(t, fetchImpl, async (ms) => {
+          slept.push(ms);
+        }),
+      );
+      expect(s.status).toBe("timeout");
+      expect(s.bridge).toMatchObject({ requests: 3, ok: 3, input_tokens: 3000 });
+      expect(s.usage).toEqual({ input: 1800, cacheRead: 1200, output: 150 });
+      expect(slept).toEqual([2000]);
+      // The label stays this case's until the last request is counted.
+      expect(calls).toEqual([
+        "/stats",
+        `/label {"label":"${t.c.instance_id}"}`,
+        "/stats",
+        "/stats",
+        '/label {"label":""}',
+      ]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a request still running at the bridge past the deadline leaves the case's usage unknown, never a partial count", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-opencode-stuck-"));
+    try {
+      const t = scratchCase(tmp);
+      let statsReads = 0;
+      const fetchImpl = (async (url: string) => {
+        const u = String(url);
+        const body = u.endsWith("/stats")
+          ? ++statsReads === 1
+            ? bridgeStats(0, 0)
+            : bridgeStats(2, 1)
+          : { ok: true };
+        return new Response(JSON.stringify(body), { status: 200 });
+      }) as unknown as typeof fetch;
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const s = await reviewCaseOpencode(
+          t.c,
+          t.meta,
+          options(t, fetchImpl, async (ms) => {
+            vi.setSystemTime(Date.now() + ms);
+          }),
+        );
+        expect(s.status).toBe("timeout");
+        expect(s.bridge).toBeNull();
+        expect(s.usage).toBeNull();
+        expect(s.warnings.join("\n")).toContain(
+          `bridge: 1 model request(s) still running after ${BRIDGE_IDLE_DEADLINE_MS / 1000} s — this case's usage is unknown`,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the bridge's snapshot once idle", () => {
+  const stub = (bodies: Array<Record<string, unknown> | null>): typeof fetch =>
+    (async () => {
+      const b = bodies.length > 1 ? bodies.shift()! : bodies[0]!;
+      return b === null
+        ? new Response("", { status: 503 })
+        : new Response(JSON.stringify(b), { status: 200 });
+    }) as unknown as typeof fetch;
+
+  it("a bridge that reports no in-flight count, or no stats, is read once", async () => {
+    let slept = 0;
+    const w = { deadlineMs: 60_000, pollMs: 1_000, sleep: async () => void slept++ };
+    const plain = await bridgeStatsWhenIdle(
+      { bridgeUrl: "http://b", fetchImpl: stub([bridgeStats(4)]) },
+      w,
+    );
+    expect(plain).toEqual({ stats: bridgeStats(4), inflight: 0 });
+    const down = await bridgeStatsWhenIdle({ bridgeUrl: "http://b", fetchImpl: stub([null]) }, w);
+    expect(down).toEqual({ stats: null, inflight: 0 });
+    expect(slept).toBe(0);
+  });
+
+  it("past the deadline it returns the last snapshot with the requests still running", async () => {
+    let clock = 0;
+    const r = await bridgeStatsWhenIdle(
+      { bridgeUrl: "http://b", fetchImpl: stub([bridgeStats(1, 2)]) },
+      {
+        deadlineMs: 10_000,
+        pollMs: 3_000,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      },
+    );
+    expect(r).toEqual({ stats: bridgeStats(1, 2), inflight: 2 });
+    expect(clock).toBe(12_000);
+  });
 });
 
 describe("a replacement attempt", () => {
@@ -545,6 +756,7 @@ describe("a replacement attempt", () => {
       const caseDir = join(outDir, "cases", CASE.instance_id);
       mkdirSync(caseDir, { recursive: true });
       const earlier = [
+        "review.md",
         "opencode.log",
         "opencode-result.txt",
         "opencode-argv.json",
@@ -757,6 +969,72 @@ describe("the credential: the bridge's refresh-disabled copy, never a refresher"
       }
     },
   );
+
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases (armrun.ts) — this fails
+  it("an --only run drops another configuration's result outside its selection and keeps this one's", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-opencode-outside-"));
+    try {
+      const out = join(tmp, "out");
+      const fp: OpencodeFingerprint = {
+        qcr_commit: "c",
+        opencode_version: "1.18.33",
+        model: "model-B",
+        effort: "medium",
+        verbosity: "medium",
+        variant: "medium",
+        timeout_min: 30,
+        ...authFingerprint(),
+      };
+      const seed = (id: string, f: OpencodeFingerprint) => {
+        mkdirSync(join(out, "cases", id), { recursive: true });
+        writeFileSync(
+          join(out, "cases", id, "case-summary.json"),
+          JSON.stringify({ instance_id: id, arm: "opencode", status: "ok", fingerprint: f }),
+        );
+        mkdirSync(join(out, "results", "all"), { recursive: true });
+        writeFileSync(join(out, "results", "all", `${id}.json`), "{}");
+      };
+      const OLD = "acme__widget@ccccccc";
+      const SAME = "acme__widget@ddddddd";
+      seed(CASE.instance_id, fp);
+      seed(OLD, { ...fp, model: "model-A" });
+      seed(SAME, fp);
+      const lines: string[] = [];
+      const code = await runOpencodeReview({
+        set: SET,
+        cases: [CASE],
+        outDir: out,
+        root: join(tmp, "root"),
+        store: join(tmp, "store"),
+        authSrc: join(tmp, "no-login"),
+        agentDir: join(tmp, "agent"),
+        opencodeBin: "opencode",
+        opencodeVersion: fp.opencode_version,
+        bridgeUrl: "http://127.0.0.1:1",
+        model: fp.model,
+        effort: fp.effort,
+        verbosity: "medium",
+        mcpPython: "p",
+        mcpScript: "s",
+        flags: { timeoutMin: fp.timeout_min, variant: fp.variant },
+        qcrCommit: fp.qcr_commit,
+        resume: true,
+        keepTree: false,
+        readMeta: () => {
+          throw new Error("unreached: the selected case is done");
+        },
+        log: (l) => lines.push(l),
+      });
+      expect(code).toBe(0);
+      expect(lines.join("\n")).toContain(`opencode: ${OLD} (not in this run) was reviewed by`);
+      expect(existsSync(join(out, "results", "all", `${OLD}.json`))).toBe(false);
+      expect(existsSync(join(out, "cases", OLD, "case-summary.json"))).toBe(false);
+      expect(existsSync(join(out, "results", "all", `${SAME}.json`))).toBe(true);
+      expect(existsSync(join(out, "results", "all", `${CASE.instance_id}.json`))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 
   it("the bridge's self-test passes, streaming replay included", () => {
     const r = spawnSync(

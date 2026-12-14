@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
-import { piHeader } from "../src/tui/board.js";
+import { piHeader, renderBoard } from "../src/tui/board.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { PiMirror, keepSgrOnly, keysToTmux, splitCapture } from "../src/tui/pipane.js";
 import {
@@ -68,7 +68,7 @@ describe("captureArgv", () => {
       "-p",
       "-J",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
   });
 
@@ -76,7 +76,7 @@ describe("captureArgv", () => {
     const argv = captureArgv({ ...TUI_DEFAULTS, sudo_docker: false }, "takeover-pr-5012");
     expect(argv[0]).toBe("docker");
     expect(argv).not.toContain("-it");
-    expect(argv[argv.length - 1]).toBe("takeover-pr-5012");
+    expect(argv[argv.length - 1]).toBe("=takeover-pr-5012:");
   });
 
   it("asks for scrollback with tmux's negative line numbers (-S above the visible top)", () => {
@@ -93,7 +93,7 @@ describe("captureArgv", () => {
       "-S",
       "-212",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
     // Both edges when a caller knows them; `-E` is omitted by the mirror so the
     // capture always runs through the bottom of the visible pane.
@@ -114,10 +114,59 @@ describe("sendKeysArgv", () => {
       "tmux",
       "send-keys",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-l",
       "hi",
     ]);
+  });
+
+  // tmux resolves a bare `-t name` by prefix, then as a pattern, when no
+  // session has that exact name: keys for a `debug-pr-12` that has ended
+  // would be typed into `debug-pr-123`'s pi. `=name:` is that session or an
+  // error (verified against tmux 3.5/3.7; tui-tmux-keys.test.ts drives it).
+  // MUTATION: target `name` bare in sendKeysArgs (src/tmux.ts) — this fails.
+  it("aims at exactly the PR's session, never one whose name it prefixes", () => {
+    const argv = sendKeysArgv(TUI_DEFAULTS, "debug-pr-12", ["-l", "--", "x"]);
+    expect(argv[argv.indexOf("-t") + 1]).toBe("=debug-pr-12:");
+    // MUTATION: target `session` bare in tmuxCaptureArgs — this fails.
+    const capture = captureArgv(TUI_DEFAULTS, "debug-pr-12", undefined, { cols: 80, rows: 9 });
+    const targets = capture.flatMap((a, i) => (capture[i - 1] === "-t" ? [a] : []));
+    expect(targets).toEqual(["=debug-pr-12:", "=debug-pr-12:"]); // resize and capture
+  });
+
+  // tmux reads an argument ENDING in `;` as its command separator and drops
+  // the `;`: a typed `;` never reached pi, `x;` arrived as `x`, and Alt-;
+  // as `M-`. No argument may end in `;`: the trailing ones travel as `-H`
+  // key codes, each group its own send-keys (literalKeyGroups, src/tmux.ts).
+  // MUTATION: return the text as one `["-l", "--", text]` group from
+  // literalKeyGroups — this fails.
+  it.each([
+    [";", [["send-keys", "-t", "=s:", "-H", "3b"]]],
+    [";;", [["send-keys", "-t", "=s:", "-H", "3b", "3b"]]],
+    [
+      "x;",
+      [
+        ["send-keys", "-t", "=s:", "-l", "--", "x"],
+        ["send-keys", "-t", "=s:", "-H", "3b"],
+      ],
+    ],
+    [
+      "a\\;",
+      [
+        ["send-keys", "-t", "=s:", "-l", "--", "a\\"],
+        ["send-keys", "-t", "=s:", "-H", "3b"],
+      ],
+    ],
+    ["a;b", [["send-keys", "-t", "=s:", "-l", "--", "a;b"]]],
+    ["\x1b;", [["send-keys", "-t", "=s:", "-H", "1b", "3b"]]],
+  ])("a typed %j reaches pi as typed", (typed, want) => {
+    const groups = keysToTmux(Buffer.from(typed, "utf8"));
+    const argvs = groups.map((g) =>
+      sendKeysArgv(TUI_DEFAULTS, "debug-pr-5" as PiTerminalSession, g),
+    );
+    const tmux = argvs.map((argv) => argv.slice(argv.indexOf("tmux") + 1));
+    expect(tmux).toEqual(want.map((args) => args.map((a) => (a === "=s:" ? "=debug-pr-5:" : a))));
+    expect(tmux.flat().filter((a) => a.endsWith(";"))).toEqual([]);
   });
 
   it("drops sudo when configured off and passes key names through", () => {
@@ -130,7 +179,7 @@ describe("sendKeysArgv", () => {
       "tmux",
       "send-keys",
       "-t",
-      "takeover-pr-5012",
+      "=takeover-pr-5012:",
       "Enter",
     ]);
   });
@@ -187,6 +236,28 @@ describe("keysToTmux", () => {
     expect(t("- item")).toEqual([["-l", "--", "- item"]]);
     expect(t("--flag")).toEqual([["-l", "--", "--flag"]]);
     expect(t("a\r- b")).toEqual([["-l", "--", "a"], ["Enter"], ["-l", "--", "- b"]]);
+  });
+
+  // tmux reads an argument that ENDS in `;` as its command separator, so a
+  // `;` typed on its own, or the last `;` of a run, never reached the pane.
+  // A semicolon inside a run is plain text; only the trailing ones travel as
+  // hex key codes, which hold no `;` for tmux to split on.
+  // MUTATION: push the literal whole in keysToTmux's flushLiteral — this fails.
+  it("a trailing semicolon travels as a key code, never as tmux's command separator", () => {
+    expect(t(";")).toEqual([["-H", "3b"]]);
+    expect(t("let x = 1;")).toEqual([
+      ["-l", "--", "let x = 1"],
+      ["-H", "3b"],
+    ]);
+    expect(t("a;b")).toEqual([["-l", "--", "a;b"]]);
+    expect(t("p;q;;\r")).toEqual([["-l", "--", "p;q"], ["-H", "3b", "3b"], ["Enter"]]);
+    // Alt-; is ESC then `;` — the name `M-;` would end in the separator too.
+    expect(t("\x1b;")).toEqual([["-H", "1b", "3b"]]);
+    expect(t("a\x1b;\r")).toEqual([["-l", "--", "a"], ["-H", "1b", "3b"], ["Enter"]]);
+    // No argument of any group ends in `;` — what tmux would split on.
+    for (const s of [";", "x;", ";;", "\x1b;", "a;\x1b[A;"])
+      for (const g of t(s))
+        for (const a of g) expect(a.endsWith(";"), JSON.stringify(s)).toBe(false);
   });
 
   it("keeps a pasted multi-line block to one invocation per run", () => {
@@ -341,7 +412,7 @@ describe("PiMirror", () => {
       expect(calls).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(300);
       expect(calls).toHaveLength(1);
-      expect(calls[0]).toContain("debug-pr-5049");
+      expect(calls[0]).toContain("=debug-pr-5049:");
       mirror.stop();
     } finally {
       vi.useRealTimers();
@@ -422,6 +493,58 @@ describe("PiMirror", () => {
     expect(mirror.view(8)).toBeUndefined();
     session = "debug-pr-8"; // a debug round: nothing of the takeover's text survives
     expect(mirror.view(8)?.lines).toEqual([]);
+  });
+
+  // A capture answers for the terminal it set out to read. The board can move
+  // the PR's pane to another terminal (a debug round ends and a takeover
+  // starts) while the capture is in flight; landing it then would paint the
+  // old terminal's text, or its "no session" flag, under the new one.
+  // MUTATION: apply the result without re-checking the session — this fails.
+  it("a capture that lands after the PR's terminal changed is dropped, output and missing flag alike", async () => {
+    const pending: Array<(r: RemoteResult) => void> = [];
+    const ssh: SshRunner = () => new Promise<RemoteResult>((res) => pending.push(res));
+    let session: PiTerminalSession = "debug-pr-8";
+    const mirror = new PiMirror(
+      TUI_DEFAULTS,
+      ssh,
+      () => {},
+      0,
+      () => session,
+    );
+    const fresh = {
+      pr: 8,
+      lines: [],
+      missing: false,
+      stale: false,
+      offset: 0,
+      session: "takeover-pr-8",
+    };
+
+    const first = mirror.refresh(8);
+    session = "takeover-pr-8";
+    expect(mirror.view(8)).toEqual(fresh); // the board repaints on the new terminal
+    pending.shift()!(ok("the debug round's last words"));
+    await first;
+    expect(mirror.view(8)).toEqual(fresh);
+
+    session = "debug-pr-8";
+    const second = mirror.refresh(8);
+    session = "takeover-pr-8";
+    mirror.view(8);
+    pending.shift()!(fail()); // the debug session is gone — not the takeover
+    await second;
+    expect(mirror.view(8)).toEqual(fresh);
+  });
+
+  it("a capture in flight when the mirror is dropped does not bring it back", async () => {
+    const pending: Array<(r: RemoteResult) => void> = [];
+    const ssh: SshRunner = () => new Promise<RemoteResult>((res) => pending.push(res));
+    const mirror = new PiMirror(TUI_DEFAULTS, ssh, () => {}, 0, debugOf);
+    const first = mirror.refresh(4);
+    mirror.invalidate(4);
+    pending.shift()!(ok("before the drop"));
+    await first;
+    expect(mirror.view(4)?.lines).toEqual([]);
   });
 
   it("invalidate drops a PR's mirror", async () => {
@@ -529,8 +652,8 @@ const settle = async (): Promise<void> => {
 };
 
 /** A click inside the pane region of a 100x24 board (piTop 12, rows 13–22). */
-const CLICK_IN_PANE = "\x1b[<0;40;18M";
-const CLICK_ON_ROW = "\x1b[<0;20;3M";
+const CLICK_IN_PANE = "\x1b[<0;40;18M\x1b[<0;40;18m";
+const CLICK_ON_ROW = "\x1b[<0;20;3M\x1b[<0;20;3m";
 
 describe("App ↔ pi mirror", () => {
   it("follows the selection through a debounce and caches per PR", async () => {
@@ -616,7 +739,7 @@ describe("focused pi pane — keys go to the session", () => {
         "tmux",
         "send-keys",
         "-t",
-        "debug-pr-5012",
+        "=debug-pr-5012:",
         "-l",
         "--",
         "hello",
@@ -671,6 +794,53 @@ describe("focused pi pane — keys go to the session", () => {
     ]);
     h.app.quit();
     await h.running;
+  });
+
+  // The same PR in a takeover instead of its debug round: another pi, another
+  // tmux session, behind the same pane.
+  const takeover: StatusSnapshot = {
+    ...snapshot,
+    prs: snapshot.prs.map((p) =>
+      p.number === 5012 ? { ...p, runtime: "takeover" as PrRuntime } : p,
+    ),
+  };
+  const pollWith = (app: App, s: StatusSnapshot): void => {
+    app.poller.stop(); // only this poll moves the runtime
+    app.poller.state.snapshot = s;
+    (app as unknown as { onPoll(): void }).onPoll();
+  };
+
+  // A key queued behind a slow send belongs to the pi it was typed at.
+  // MUTATION: resolve the session when the queued send runs instead of when
+  // the key was typed — the ⏎ reaches takeover-pr-5012, red.
+  it("a key queued while the PR's pi terminal becomes another session never reaches the new one", async () => {
+    const h = appWith({ sendLatencyMs: (n) => (n === 0 ? 30 : 0) });
+    h.app.repaint();
+    h.streams.type(CLICK_IN_PANE);
+    await settle();
+    h.sendKeys.length = 0;
+    h.streams.type("a"); // in flight to debug-pr-5012 for 30 ms
+    h.streams.type("\r"); // queued behind it
+    await settle(); // the first send has reached its ssh
+    pollWith(h.app, takeover); // the debug round became a takeover meanwhile
+    const deadline = Date.now() + 4_000;
+    while (!h.app.view.noticeLine?.includes("dropped") && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 10));
+    await settle();
+    expect(h.sendKeys.map((a) => a[7])).toEqual(["=debug-pr-5012:"]); // its exact target
+    expect(h.app.view.noticeLine).toContain("debug-pr-5012 is now takeover-pr-5012");
+    h.app.quit();
+    await h.running;
+  });
+
+  // MUTATION: hand the keyboard back only on a viewer/terminal flip — red.
+  it("a PR whose pi terminal becomes another session hands the keyboard back", async () => {
+    const { app, running } = await focused();
+    pollWith(app, takeover);
+    expect(app.piFocused()).toBe(false);
+    expect(app.view.noticeLine).toContain("keyboard back on the board");
+    app.quit();
+    await running;
   });
 
   it("board bindings are just text while focused — j/k/q/1-5 never act", async () => {
@@ -784,7 +954,7 @@ describe("pi pane scrollback (wheel)", () => {
       "tmux",
       "resize-window",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-x",
       "96",
       "-y",
@@ -797,7 +967,7 @@ describe("pi pane scrollback (wheel)", () => {
       "-S",
       "-203",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
     expect(stripAnsi(piHeader(5012, app.view.pi, true))).toContain("↑ 3 lines back · End live");
 
@@ -822,6 +992,40 @@ describe("pi pane scrollback (wheel)", () => {
     await settle();
     expect(app.view.pi?.offset).toBe(0);
     expect(captureArgvs.at(-1)).not.toContain("-S");
+    app.quit();
+    await running;
+  });
+
+  // The board's detail is cut at the body's height; the wheel over it is the
+  // way to the sections below. MUTATION: drop the scrollDetail branch from the
+  // board's wheel handling — the wheel moves the selection instead, red.
+  it("wheel over a long detail scrolls it; moving the selection starts the next PR's at its top", async () => {
+    const { app, streams, running } = appWith();
+    await settle();
+    app.view.detail = {
+      pr: 5012,
+      known: true,
+      state: "reviewing",
+      title: "a",
+      head_sha: "aa",
+      spend_usd: 0,
+      rounds: [],
+      threads: { open: 0, total: 0 },
+      ledger: Array.from({ length: 40 }, (_, i) => `- finding ${i}`).join("\n"),
+    } as never;
+    app.repaint();
+    const meta = renderBoard(app.view, 100, 24).meta;
+    expect(meta["detailMax"]).toBeGreaterThan(3);
+    const overDetail = `${meta["listW"]! + 10};4`;
+    streams.type(`\x1b[<65;${overDetail}M`); // wheel-down over the detail
+    expect(app.view.detailScroll).toBe(3);
+    expect(app.view.selected).toBe(0); // the selection stayed put
+    streams.type(`\x1b[<64;${overDetail}M`);
+    expect(app.view.detailScroll).toBe(0);
+    streams.type(`\x1b[<65;${overDetail}M`);
+    streams.type("j"); // another PR: its detail starts at the top
+    expect(app.view.selected).toBe(1);
+    expect(app.view.detailScroll).toBe(0);
     app.quit();
     await running;
   });

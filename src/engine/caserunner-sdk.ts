@@ -39,6 +39,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { piAgentDir } from "../piagentdir.js";
 import {
   AuthError,
   AuthExpiring,
@@ -47,6 +48,7 @@ import {
   borrowedCredentials,
   scanAuthExpiring,
   scanAuthMissing,
+  scanLoginIsCompanions,
   type BorrowedAuth,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
@@ -136,20 +138,24 @@ export interface CaseHostOptions {
  * The scan's route as a case's host takes it: fixed, so the host resolves
  * nothing of its own. A custom id (one pi's catalog does not hold) is handed
  * over as a pin instead: the host then makes pi's own model object for the
- * id, on the same catalog the route was resolved over.
+ * id, on the same catalog the route was resolved over. `skipped` is the
+ * logins the case's borrow left out as too short: a lens pinned to one of
+ * their providers is refused as such, never moved to another provider.
  */
-export function caseHostRoute(route: ModelRoute): NonNullable<PiHostOptions["route"]> {
-  return route.custom ? { pin: { text: route.spec, from: "flag" } } : { fixed: route };
+export function caseHostRoute(
+  route: ModelRoute,
+  skipped: readonly SkippedLogin[] = [],
+): NonNullable<PiHostOptions["route"]> {
+  const left = skipped.length > 0 ? { skipped } : {};
+  return route.custom
+    ? { pin: { text: route.spec, from: "flag" }, ...left }
+    : { fixed: route, ...left };
 }
 
 /** Where the borrowed login is read from: the scan container's read-only mount
  * of the companion's agent dir, else the process's own pi agent dir. */
 export function scanAuthSource(env: NodeJS.ProcessEnv): string {
-  return (
-    env[SCAN_AUTH_SRC_ENV]?.trim() ||
-    env["PI_CODING_AGENT_DIR"]?.trim() ||
-    join(env["HOME"]?.trim() || homedir(), ".pi", "agent")
-  );
+  return env[SCAN_AUTH_SRC_ENV]?.trim() || piAgentDir(env);
 }
 
 /** How long a login must last for one case. In the scan container the
@@ -207,7 +213,9 @@ export function scanRefusalWords(
     /** The agent dir the login was looked for in. */
     src: string;
     needMs: number;
-    /** The login is the companion's, mounted read-only. */
+    /** The login is the companion's, mounted read-only
+     * (`scanLoginIsCompanions`); a scan sandbox over another login (the
+     * release wrapper's) speaks as a host scan does. */
     sandboxed: boolean;
     configPath?: string | null;
     nameOf?: (provider: string) => string;
@@ -355,7 +363,7 @@ export async function scanRoute(o: ScanRouteOptions): Promise<ScanRouteAnswer> {
       refusal: scanRefusalWords(refusal, {
         src,
         needMs,
-        sandboxed: Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim()),
+        sandboxed: scanLoginIsCompanions(o.env),
         configPath: o.configPath ?? null,
         nameOf: got.nameOf,
         ...(o.now ? { now: o.now } : {}),
@@ -388,7 +396,11 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
     env: o.env,
     runtime: async (extras) => {
       const src = scanAuthSource(o.env);
-      const sandboxed = Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim());
+      // A login mounted read-only (a scan sandbox's), and whether it is the
+      // companion's: the first decides what a case may start on, the second
+      // only whose login the refusals speak of.
+      const mounted = Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim());
+      const sandboxed = scanLoginIsCompanions(o.env);
       const needMs = scanAuthWindowMs(o.env);
       // The scan's one route, when its driver resolved one.
       const route = o.route?.();
@@ -429,7 +441,7 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
         // file, needs no login file at all.
         if (route.credential.origin === "stored" && borrowed.summary[route.provider] === undefined)
           stop(scanLoginGone(route, { src, sandboxed }), "missing");
-      } else if (sandboxed && Object.keys(borrowed.summary).length === 0) {
+      } else if (mounted && Object.keys(borrowed.summary).length === 0) {
         stop(scanRefusalWords({ code: "no-credential" }, { src, needMs, sandboxed }), "missing");
       }
       mkdirSync(o.agentDir, { recursive: true, mode: 0o700 });
@@ -443,7 +455,7 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
         agentDir: o.agentDir,
         credentials: borrowed.credentials,
         authEnv: o.authEnv ?? o.env,
-        ...(route !== undefined ? { route: caseHostRoute(route) } : {}),
+        ...(route !== undefined ? { route: caseHostRoute(route, borrowed.skipped) } : {}),
       };
       const host = await (o.makeHost
         ? o.makeHost(hostOptions)

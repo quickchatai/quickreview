@@ -26,9 +26,9 @@ import {
 } from "./localreview.js";
 import { openReviewStoreIn } from "./reviewstore.js";
 
-export type Destination = "terminal" | "file" | "json" | "pr";
+export const DESTINATIONS = ["terminal", "file", "json", "pr"] as const;
 
-export const DESTINATIONS: readonly Destination[] = ["terminal", "file", "json", "pr"];
+export type Destination = (typeof DESTINATIONS)[number];
 
 /** What a non-interactive run with no default does: print, and hand the agent JSON. */
 export const FALLBACK_DESTINATIONS: readonly Destination[] = ["terminal", "json"];
@@ -186,9 +186,14 @@ export function saveDefaultDestinationsIn(
 ): boolean {
   const path = home === null ? null : (openReviewStoreIn(home, cwd)?.destinationPath() ?? null);
   if (path === null) return false;
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ destinations: d }, null, 2) + "\n");
-  return true;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ destinations: d }, null, 2) + "\n");
+    return true;
+  } catch {
+    // the preference is optional: a read-only home never aborts a review
+    return false;
+  }
 }
 
 /** The markdown report: the same findings the JSON carries, worst first. One

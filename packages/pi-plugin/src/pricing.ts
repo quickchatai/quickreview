@@ -36,6 +36,16 @@ const num = finiteNumber;
 /** The token fields of a pi `usage` object, a lens child's and a message's. */
 const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const;
 
+/** Did this `usage` object record any tokens, in any field pi reports them in
+ * (input, output, cacheRead, cacheWrite, totalTokens)? The one reading of
+ * "the call used tokens" the meter here and the daemon's transcript
+ * measurement (src/usage.ts) share. */
+export function usedTokens(usage: unknown): boolean {
+  if (typeof usage !== "object" || usage === null) return false;
+  const u = usage as Record<string, unknown>;
+  return TOKEN_FIELDS.some((k) => num(u[k]) > 0);
+}
+
 /** Is this `usage` object pi's stamp on a call it has no price for: tokens
  * used, at a cost of exactly 0? `cost` is a number (a lens child's sum) or an
  * assistant message's `{ total }`. A call with no tokens (one that failed
@@ -43,12 +53,16 @@ const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens
  * says nothing either way. */
 export function isUnpricedUsage(usage: unknown): boolean {
   if (typeof usage !== "object" || usage === null) return false;
-  const u = usage as Record<string, unknown>;
-  const raw = u["cost"];
+  const raw = (usage as Record<string, unknown>)["cost"];
   const cost = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
   if (cost !== 0) return false;
-  return TOKEN_FIELDS.some((k) => num(u[k]) > 0);
+  return usedTokens(usage);
 }
+
+/** Dollar rendering for the whole scan/setup family; a missing measurement
+ * stays unknown. */
+export const usd = (n: number | null): string => (n === null ? "unknown" : `$${n.toFixed(2)}`);
+const usdText = usd;
 
 /** A spend sum as every surface says it. `unknownRounds` is how many rounds
  * behind the sum recorded tokens and no price: `$X` with none, `$X + N rounds
@@ -57,7 +71,7 @@ export function isUnpricedUsage(usage: unknown): boolean {
  * is not a zero: the sum is said as it is, and nothing is claimed about the
  * rest. `basis` is said after the sum (`at list prices`). */
 export function spendText(usd: number, unknownRounds?: number | null, basis = ""): string {
-  const sum = `$${usd.toFixed(2)}${basis === "" ? "" : ` ${basis}`}`;
+  const sum = `${usdText(usd)}${basis === "" ? "" : ` ${basis}`}`;
   const n = unknownRounds ?? 0;
   if (!(n > 0)) return sum;
   const rounds = `${n} round${n === 1 ? "" : "s"}`;
@@ -67,6 +81,14 @@ export function spendText(usd: number, unknownRounds?: number | null, basis = ""
 /** A scan's words where a dollar figure would be a zero pi stamped on a model
  * it has no price for. */
 export const NO_PRICE_NO_STOP = "no price for this model: no dollar stop";
+
+/** The stop a scan run is held to, as every surface says it: its dollar cap,
+ * or — a cap of zero, the total of estimates measured on readings pi stamped
+ * at 0 — that there is none. The runner admits a zero-cap run's cases until it
+ * sees spend (scanrun.ts), so a zero is never offered as "$0.00". */
+export function hardStopWords(capUsd: number): string {
+  return capUsd > 0 ? `hard stop ${usd(capUsd)}` : NO_PRICE_NO_STOP;
+}
 
 /** Did this scan run read its cases on a model pi has no price for? Every
  * call of such a model is stamped at exactly 0, so the run spent nothing it
@@ -108,7 +130,7 @@ function toolEventCost(
 const LEDGER = "\0ledger";
 
 /** A pi `--mode json` stream's running price. An assistant `message_end` adds
- * its own price. A lens tool call (`subagent`/`launch_plan`, or `lens`/
+ * its own price, and a `compaction_end` its summary's (`result.usage`). A lens tool call (`subagent`/`launch_plan`, or `lens`/
  * `lens_wave`) prices its lens children twice over its life: each `tool_execution_update` carries what they have
  * spent so far (counted as the largest value seen for that toolCallId — the
  * figure only grows, and a repeated or reordered update adds nothing), and the
@@ -181,6 +203,17 @@ export class EventCostMeter {
       const usd = num(e.message.usage?.cost?.total);
       this.total += usd;
       if (isUnpricedUsage(e.message.usage)) this.unpriced++;
+      return usd;
+    }
+    // A compaction's summary is a paid request of its own, which no
+    // message_end reports: pi prices it on the compaction's result. A
+    // compaction that ended with no result (aborted, failed) reports nothing.
+    if (e.type === "compaction_end") {
+      const usage = (e.result as { usage?: { cost?: { total?: unknown } } } | null | undefined)
+        ?.usage;
+      const usd = num(usage?.cost?.total);
+      this.total += usd;
+      if (isUnpricedUsage(usage)) this.unpriced++;
       return usd;
     }
     if (

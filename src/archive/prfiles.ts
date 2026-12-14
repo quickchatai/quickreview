@@ -1,4 +1,4 @@
-// The per-PR INVENTORY (docs/archiving.md §7.2): which live files
+// The per-PR INVENTORY: which live files
 // belong to a closed PR, found without a synchronous walk.
 //
 //   - One async `readdir` of each live directory the per-PR artifacts sit in,
@@ -12,14 +12,16 @@
 //     by PR).
 //
 // The plan (`plan.ts`) tallies this inventory; an archive pass
-// (`prarchive.ts`) moves it. One definition of §7.2, two readers.
+// (`prarchive.ts`) moves it. One definition, two readers.
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { operatorDir, operatorStateDir } from "../homes.js";
+import { isSessionTranscript } from "../sessionjsonl.js";
 import type { StateStore } from "../state.js";
 
-/** The per-PR artifact classes that LEAVE the live tree (§7.2). */
+/** The per-PR artifact classes that LEAVE the live tree. */
 export const ARTIFACT_CLASSES = [
   "transcripts",
   "round_prompts",
@@ -43,7 +45,7 @@ export type ArtifactClass = (typeof ARTIFACT_CLASSES)[number];
  * per-round workers. */
 export const OWN_GZIP_CLASSES: ReadonlySet<ArtifactClass> = new Set(["live_logs", "lens_sessions"]);
 
-/** The non-transcript classes; most are bundled, `OWN_GZIP_CLASSES` get standalone gzips. */
+/** The non-transcript classes: those not in `OWN_GZIP_CLASSES` are bundled, the others get standalone gzips. */
 export type SmallClass = Exclude<ArtifactClass, "transcripts">;
 
 /** Measures the synchronous spans it is handed. */
@@ -149,7 +151,7 @@ const LEDGER = /^pr-(\d+)\.md$/;
 const VERDICT = /(?:^|-)pr-(\d+)-/;
 const INJECT_RECOVERY = /\.operator-recovery-/;
 
-/** Session-command statuses whose payload may leave (§7.2): terminal only. */
+/** Session-command statuses whose payload may leave: terminal only. */
 export const TERMINAL_COMMAND_STATUSES = ["acked", "cancelled", "failed"] as const;
 
 /** The live directories, each listed ONCE and grouped by PR. */
@@ -174,17 +176,20 @@ export const LIVE_TREES = [
 ] as const satisfies ReadonlyArray<readonly [SmallClass, string]>;
 
 /** List every live directory once. Throws when one cannot be listed (an
- * unreadable listing is never "nothing there"). */
+ * unreadable listing is never "nothing there"). Each is opened where the
+ * daemon keeps it (src/homes.ts `operatorStateDir`, `operatorDir`), so an
+ * operator's plan reads a package-manager install's dirs in its daemon home,
+ * whether or not a daemon has linked them into the package yet. */
 export async function listLiveTree(
   root: string,
   sessionsRoot: string,
   meter: SpanMeter = new SpanMeter(),
 ): Promise<LiveListing> {
-  const stateDir = join(root, "state");
+  const stateDir = operatorStateDir(root);
   const sessionDirs = groupBy(meter, sessionsRoot, await listDir(sessionsRoot), PR_DIR, "dir");
   const injectRoot = dirname(injectDirOf(root, 0));
   const injectDirs = groupBy(meter, injectRoot, await listDir(injectRoot), PR_DIR, "dir");
-  const archiveRoot = join(root, "archive");
+  const archiveRoot = operatorDir(root, "archive");
   const archiveDirs = groupBy(meter, archiveRoot, await listDir(archiveRoot), PR_DIR, "dir");
   const flat: LiveListing["flat"] = [];
   const listing = async (
@@ -211,17 +216,19 @@ export async function listLiveTree(
   await listing("session_files", join(stateDir, "session-prompts"), SESSION_PROMPT);
   await listing("session_files", join(stateDir, "sessions"), SESSION_STATE);
   await listing("session_files", join(stateDir, "round-progress"), PROGRESS);
-  await listing("verdicts", join(root, "verdict", "processed"), VERDICT, "any");
-  await listing("verdicts", join(root, "verdict", "failed"), VERDICT, "any");
+  const verdictDir = operatorDir(root, "verdict");
+  await listing("verdicts", join(verdictDir, "processed"), VERDICT, "any");
+  await listing("verdicts", join(verdictDir, "failed"), VERDICT, "any");
   await listing("ledger", join(stateDir, "ledgers"), LEDGER);
   for (const [cls, tree] of LIVE_TREES) await listing(cls, join(stateDir, tree), PR_DIR, "dir");
   return { sessionDirs, injectDirs, archiveDirs, flat, unclassified };
 }
 
-/** `inject/pr-<n>/`, the PR session's drop-box. The archiver only LISTS it
- * (an undelivered top-level wake holds the PR) and archives what was
- * consumed; it never puts a wake there. */
-export const injectDirOf = (root: string, pr: number): string => join(root, "inject", `pr-${pr}`);
+/** `inject/pr-<n>/`, the PR session's drop-box, where the daemon keeps it
+ * (`operatorDir`). The archiver only LISTS it (an undelivered top-level wake
+ * holds the PR) and archives what was consumed; it never puts a wake there. */
+export const injectDirOf = (root: string, pr: number): string =>
+  join(operatorDir(root, "inject"), `pr-${pr}`);
 
 /** The top-level `*.md` files of a PR's inject dir — its undelivered wakes
  * (an eligibility input). [] when the dir is absent; throws when it cannot be
@@ -253,16 +260,17 @@ export interface SmallFile extends InventoryFile {
   command?: PayloadCommand;
 }
 
-/** What one PR has in the live tree (§7.2). */
+/** What one PR has in the live tree. */
 export interface PrInventory {
   pr: number;
-  /** Every `*.jsonl` under `<sessionsRoot>/pr-<n>/` (not only the newest). */
+  /** Every `*.jsonl` under `<sessionsRoot>/pr-<n>/` (not only the newest),
+   * and every `*.jsonl.rotated-<stamp>` restart-session moved aside. */
   transcripts: InventoryFile[];
   /** The bundled classes. */
   small: SmallFile[];
   /** `state/ledgers/pr-<n>.md` — snapshotted into the bundle, KEPT live. */
   ledger: InventoryFile | null;
-  /** `archive/pr-<n>/session.jsonl`, the legacy uncompressed copy (§7.5). */
+  /** `archive/pr-<n>/session.jsonl`, the legacy uncompressed copy. */
   legacy: InventoryFile | null;
   /** `archive/pr-<n>/` — where the PR's archive lives (absent until made). */
   archiveDir: string;
@@ -274,7 +282,7 @@ export interface PrInventory {
 /**
  * One PR's live files, from the pass's listing. `staleInjects` are the
  * top-level inject files the eligibility rule found TERMINAL (leftovers of a
- * failed round command, §7.2). Throws when a dir of the PR cannot be walked.
+ * failed round command). Throws when a dir of the PR cannot be walked.
  */
 export async function prInventory(
   listing: LiveListing,
@@ -305,13 +313,14 @@ export async function prInventory(
     seen.add(f.path);
     inv.small.push(f);
   };
-  // Transcripts: every *.jsonl under pi-sessions/pr-<n>/, not just the newest.
+  // Transcripts: every *.jsonl under pi-sessions/pr-<n>/, not just the newest,
+  // and every one restart-session rotated aside.
   for (const dir of listing.sessionDirs.get(pr) ?? []) {
     const files: string[] = [];
     const dirs: string[] = [];
     await walkFiles(dir, files, signal, dirs);
     for (const f of files) {
-      if (!f.endsWith(".jsonl")) continue;
+      if (!isSessionTranscript(f)) continue;
       const size = await fileSize(f);
       if (size !== null) inv.transcripts.push({ path: f, size });
     }

@@ -28,6 +28,16 @@ describe("digestHeadline", () => {
     expect(digestHeadline("# only\n## headings\n\n")).toBeUndefined();
     expect(digestHeadline("")).toBeUndefined();
   });
+
+  // A Markdown heading is one to six `#` and then a space or the line's end;
+  // a prose line that opens on a PR reference (`#6385 …`) is no heading.
+  // MUTATION: go back to skipping every line that starts with "#" — this fails.
+  it("keeps a prose line that opens on a PR reference", () => {
+    const content = "# Digest — 2026-08-13\n\n#6385 merged after 3 rounds; 2 blockers fixed.\n";
+    expect(digestHeadline(content)).toBe("#6385 merged after 3 rounds; 2 blockers fixed.");
+    expect(digestHeadline("###### six\n####### seven is prose\n")).toBe("####### seven is prose");
+    expect(digestHeadline("#\n##\ttabbed heading\n#hashtag line\n")).toBe("#hashtag line");
+  });
 });
 
 describe("writeDigest / latestDigestHeadline", () => {

@@ -52,13 +52,18 @@ const VERB_OF = new Map<string, PrintableVerb>(PRINTABLE_VERBS.map(([ch, kind]) 
 const CHAR_OF = new Map<string, string>(PRINTABLE_VERBS.map(([ch, kind]) => [kind, ch]));
 
 /** The control keys both decoders share: ⏎, Alt-⏎, Esc, Backspace. */
-function decodeControl(s: string): BoardKey | undefined {
+export function decodeControl(s: string): BoardKey | undefined {
   if (s === "\r" || s === "\n") return { kind: "enter" };
   if (s === "\x1b\r" || s === "\x1b\n") return { kind: "alt-enter" };
   if (s === "\x1b") return { kind: "escape" };
   if (s === "\x7f" || s === "\b") return { kind: "backspace" };
   return undefined;
 }
+
+/** A chunk is admitted as text by a line editor when it holds anything
+ * printable (not C0, DEL or C1), wherever that starts: a paste may open with
+ * a tab or a newline. A lone control key is not text. */
+export const hasPrintable = (s: string): boolean => /[^\x00-\x1f\x7f-\x9f]/.test(s);
 
 /** Typed text: one or more printables, no escape. */
 function isText(s: string): boolean {

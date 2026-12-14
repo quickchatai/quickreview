@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   JournalError,
+  lockOwnerAlive,
   newestSnapshotQueuedAt,
   PostingJournal,
   payloadHash,
@@ -35,6 +36,7 @@ import {
 } from "../src/posting-receipt.js";
 import type { StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { decidedVerdictFromReceipt } from "../src/verdicts.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
 
 const PR = 12;
 const ROUND = 2;
@@ -234,6 +236,40 @@ describe("the journal writes the receipt and job files the readers expect", () =
         journal.defer(o);
       } else journal.deferUnattempted(o);
       expect(readPostingJob(path)!.unposted_attempts).toBeUndefined();
+    },
+  );
+
+  // A handoff GitHub answered with a wait (a rate limit's Retry-After) keeps
+  // that wait on the job: the deferred retry's schedule reads `not_before`,
+  // so its first attempt never calls GitHub inside the wait.
+  // MUTATION: drop the not_before the deferral writes — this fails.
+  it.each(["defer", "deferUnattempted"] as const)(
+    "%s keeps GitHub's requested wait on the job",
+    (how) => {
+      const t = new Date("2026-10-14T10:00:00.000Z");
+      journal = new PostingJournal({ dir: tsDir, repo: REPO, now: () => t });
+      enqueue();
+      const o = {
+        key: KEY,
+        pr: PR,
+        round: ROUND,
+        head: HEAD,
+        intended: "REQUEST_CHANGES" as const,
+        payload: payload(),
+        reason: "GitHub answered 429",
+        retryAfterMs: 90_000,
+      };
+      if (how === "defer") {
+        prepare();
+        journal.defer(o);
+      } else journal.deferUnattempted(o);
+      const job = readPostingJob(join(tsDir, jobName))!;
+      expect(job).toMatchObject({
+        status: "pending",
+        deferred_at: "2026-10-14T10:00:00.000Z",
+        not_before: "2026-10-14T10:01:30.000Z",
+        next_attempt_at: "2026-10-14T10:01:30.000Z",
+      });
     },
   );
 
@@ -439,6 +475,48 @@ describe("the journal writes the receipt and job files the readers expect", () =
     expect(receiptMatchesVerdict({ ...app }, { ...verdict, verdict: "APPROVE" })).toBe(false);
   });
 
+  // Guard 4 runs before the person-mode step: on red CI it withholds the
+  // approval itself, and the posted review carries its note. That COMMENT is
+  // a withheld approval in person mode too, or the green-CI retry is lost.
+  // MUTATION: never mark a person-mode receipt approval_withheld in confirm — this fails.
+  it("person mode: an APPROVE guard 4 withheld (its note in the posted review) reads as withheld", () => {
+    journal = new PostingJournal({ dir: tsDir, repo: REPO, personMode: true });
+    enqueue("APPROVE");
+    prepare("APPROVE");
+    journal.confirm({
+      key: KEY,
+      pr: PR,
+      round: ROUND,
+      head: HEAD,
+      intended: "APPROVE",
+      payload: payload("APPROVE"),
+      response: {
+        id: 81,
+        commit_id: HEAD,
+        state: "COMMENTED",
+        body: `${payload("APPROVE").body}\n\n${withheldApprovalNote("red", HEAD)}`,
+      },
+    });
+    const receipt = readPostingReceipt(tsDir, PR, ROUND) as PostingReceipt;
+    expect(receipt).toMatchObject({ person_mode: true, approval_withheld: true });
+    expect(retrySoftenedApproval(receipt)).toBe(true);
+    expect(decidedVerdictFromReceipt(receipt)).toEqual({
+      verdict: "APPROVE",
+      approval_withheld: true,
+    });
+    const verdict = {
+      pr: PR,
+      round_no: ROUND,
+      head_sha: HEAD,
+      finished_at: "2026-10-24T10:00:00Z",
+    };
+    expect(receiptMatchesVerdict(receipt, { ...verdict, verdict: "APPROVE" })).toBe(true);
+    expect(
+      receiptMatchesVerdict(receipt, { ...verdict, verdict: "APPROVE", approval_withheld: true }),
+    ).toBe(true);
+    expect(receiptMatchesVerdict(receipt, { ...verdict, verdict: "REQUEST_CHANGES" })).toBe(false);
+  });
+
   it("person mode: a REQUEST_CHANGES posted as a COMMENT still settles as REQUEST_CHANGES", () => {
     journal = new PostingJournal({ dir: tsDir, repo: REPO, personMode: true });
     enqueue("REQUEST_CHANGES");
@@ -543,6 +621,75 @@ describe("the posting lock", () => {
     await expect(journal.locked(PR, ROUND, KEY, async () => 1)).rejects.toThrow(
       /another posting attempt owns/,
     );
+  });
+
+  // Where procfs cannot be read (a host with no /proc) every owner record is
+  // pid-only and procfs says nothing about any pid: a quiet lock is taken
+  // over only once signal 0 says its pid is gone.
+  // MUTATION: treat an unreadable procfs as a dead owner again
+  // (`live !== undefined` for a pid-only record) — the live owner's quiet
+  // lock is taken and this fails.
+  it("without procfs, reclaims a quiet lock only once its owner's pid is gone", async () => {
+    const asked: number[] = [];
+    const errno = (code: string) => Object.assign(new Error(`kill: ${code}`), { code });
+    const noProc = new PostingJournal({
+      dir: tsDir,
+      repo: REPO,
+      ownerProbe: {
+        record: () => undefined,
+        signal: (pid) => {
+          asked.push(pid);
+          if (pid === 4242) throw errno("ESRCH");
+          if (pid === 4343) throw errno("EPERM"); // another user's live process
+        },
+      },
+    });
+    const lock = join(tsDir, `${receiptName}.lock`);
+    mkdirSync(lock, { recursive: true });
+    const old = new Date(Date.now() - 3_600_000);
+    const ownedBy = (record: string): void => {
+      writeFileSync(join(lock, "pid"), record);
+      utimesSync(lock, old, old);
+    };
+    for (const live of ["777", "4343", `777 12345 ${"a".repeat(36)}`]) {
+      ownedBy(live);
+      await expect(
+        noProc.locked(PR, ROUND, KEY, async () => 1),
+        live,
+      ).rejects.toThrow(/another posting attempt owns/);
+    }
+    expect(asked).toEqual([777, 4343, 777]);
+    ownedBy("4242");
+    expect(await noProc.locked(PR, ROUND, KEY, async () => "taken")).toBe("taken");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  // The one owner rule both the journal's and the outbox's lock reclaim read.
+  // MUTATION: return `live === recorded` for a full record whether or not
+  // procfs could read it — the full record without procfs reads dead and
+  // this fails.
+  it("lockOwnerAlive: dead only once established, never for want of procfs", () => {
+    const boot = "b".repeat(36);
+    const probe = (procfs: Record<number, string>, gone: number[]) => ({
+      record: (pid: number) => procfs[pid],
+      signal: (pid: number) => {
+        if (gone.includes(pid))
+          throw Object.assign(new Error("kill: ESRCH"), { code: "ESRCH" as const });
+      },
+    });
+    // procfs readable: the full record decides, a reused pid is dead
+    const proc = probe({ 10: `10 500 ${boot}` }, []);
+    expect(lockOwnerAlive(`10 500 ${boot}`, proc)).toBe(true);
+    expect(lockOwnerAlive(`10 499 ${boot}`, proc)).toBe(false);
+    // no procfs: signal 0 decides, for a full record and a pid-only one
+    const none = probe({}, [11]);
+    expect(lockOwnerAlive(`10 500 ${boot}`, none)).toBe(true);
+    expect(lockOwnerAlive("10", none)).toBe(true);
+    expect(lockOwnerAlive(`11 500 ${boot}`, none)).toBe(false);
+    expect(lockOwnerAlive("11", none)).toBe(false);
+    // no usable pid names no owner
+    expect(lockOwnerAlive("", none)).toBe(false);
+    expect(lockOwnerAlive("garbage", none)).toBe(false);
   });
 
   it("is released when the attempt throws", async () => {

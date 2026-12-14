@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
 import { parseConfig } from "../src/config.js";
 import { StateStore } from "../src/state.js";
+import * as dispatch from "../src/dispatch.js";
 import * as recheck from "../src/recheck.js";
 import * as webhook from "../src/webhook.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
@@ -151,6 +152,38 @@ it(
   },
 );
 
+// A CI result for a head the row has not observed yet is not obsolete: the
+// recheck keeps it ("head-unobserved"), and the delivery must stay in the
+// inbox so it runs again once the row has caught up.
+// MUTATION: let requireRecheckHandoff accept "head-unobserved" — red.
+it(
+  "does not acknowledge a CI result whose head the row has not observed yet",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      f.store.acceptWebhookDelivery("unobserved", "check_suite", null, "{}");
+      vi.spyOn(recheck, "runRecheck").mockResolvedValue({
+        action: "noop",
+        reason: "head-unobserved",
+        class: "empty",
+      });
+      const i: webhook.Interpretation = {
+        kind: "ci_completed",
+        pr: 4242,
+        prs: [4242],
+        head_sha: "abc",
+        conclusion: "failure",
+      };
+      await expect(
+        f.deps.onInterpretation(i, { guid: "unobserved", event: "check_suite", action: null }),
+      ).rejects.toThrow(/has not observed/);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it.each(["push", "ci", "base_advance"] as const)(
   "does not acknowledge %s recheck failure before durable handoff",
   { timeout: HEAVY_TIMEOUT_MS },
@@ -200,7 +233,8 @@ it.each(["push", "ci", "base_advance"] as const)(
           trigger,
           head_sha: "abc",
           ci: trigger === "ci" ? { conclusion: "failure" } : undefined,
-          base: trigger === "base_advance" ? { after: "new" } : undefined,
+          // a base advance is fingerprinted by its range
+          base: trigger === "base_advance" ? { before: "old", after: "new" } : undefined,
         });
         f.store.claimRecheck(4242, fingerprint, {
           head_sha: "abc",
@@ -209,6 +243,76 @@ it.each(["push", "ci", "base_advance"] as const)(
         });
         await expect(f.deps.onInterpretation(i, ctx)).resolves.toBeUndefined();
       }
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+// A review command's acknowledgement refused because the posting guard could
+// not read the PR sent nothing; the delivery must stay owed so a retry posts it.
+// MUTATION: drop the pr-unreadable throw in ackSecurityRequest (src/daemon.ts) — red.
+it(
+  "keeps a security command's delivery owed when its acknowledgement was refused for an unreadable PR",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      const createIssueComment = vi
+        .fn()
+        .mockResolvedValueOnce({ executed: false, blocked: "pr-unreadable" })
+        .mockResolvedValue({ executed: true, response: { id: 1 } });
+      (f.adapter as unknown as { createIssueComment: unknown }).createIssueComment =
+        createIssueComment;
+      f.store.acceptWebhookDelivery("ack-guid", "issue_comment", "created", "{}");
+      const i: webhook.Interpretation = {
+        kind: "security_requested",
+        pr: 4242,
+        by: "maya-dev",
+        source: "comment",
+        comment_id: 777,
+      };
+      const ctx = { guid: "ack-guid", event: "issue_comment", action: "created" };
+      await expect(f.deps.onInterpretation(i, ctx)).rejects.toThrow(/unreadable/);
+      await f.deps.onInterpretation(i, ctx);
+      expect(createIssueComment).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+// A trigger's dispatch must not hold the inbox: a close delivered behind it is
+// what dispatch's own closed-PR checks read from the store.
+// MUTATION: make onPrTouched await pump() in src/daemon.ts — red (the delivery never settles).
+it(
+  "a trigger delivery settles while its dispatch is still running",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      const dispatching = vi
+        .spyOn(dispatch, "dispatchOnce")
+        .mockImplementation(() => new Promise<never>(() => {}));
+      f.store.acceptWebhookDelivery("slow-dispatch", "pull_request", "labeled", "{}");
+      const i: webhook.Interpretation = {
+        kind: "trigger",
+        pr: 4243,
+        source: "label",
+        meta: { number: 4243, title: "Review", author: "human", head_sha: "abc" },
+      };
+      const settled = await Promise.race([
+        Promise.resolve(
+          f.deps.onInterpretation(i, {
+            guid: "slow-dispatch",
+            event: "pull_request",
+            action: "labeled",
+          }),
+        ).then(() => "settled"),
+        new Promise((resolve) => setTimeout(() => resolve("held"), 500)),
+      ]);
+      expect(settled).toBe("settled");
+      expect(dispatching).toHaveBeenCalled();
     } finally {
       await f.close();
     }

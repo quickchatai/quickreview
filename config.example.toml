@@ -66,6 +66,11 @@ review_team = ""                            # ← FILL (4): "org/team" whose rev
 # about a particular KIND of change, that is the optional [escalation] section
 # further down — off by default.
 trigger_label = "AI review requested"
+# What brings a PR in for review: "label" (the default; a missing key means
+# "label") — the trigger_label above or a review_team request; "all" — also
+# every open PR that is not a draft and not a bot's, once per head commit,
+# whoever opened it (on a public repository, each outside head is a paid round).
+#trigger = "label"
 in_progress_label = "AI review in progress"
 reviewed_label = "Automatic Review"
 improvement_label = "Bot improvement"
@@ -126,6 +131,7 @@ port = 8787                                  # loopback only; your HTTPS ingress
 #sweep_interval_s = 300                      # polling backstop behind fs.watch
 
 [daemon]
+# The reconcile poll, in seconds, clamped 1…86400; zero or less means 300.
 poll_interval_s = 300
 # Rounds are network-IO-bound (model calls), not CPU-bound; the container's
 # 2 CPU / 8 GB Docker cap is the hard resource guard.
@@ -383,7 +389,7 @@ evidence_why_interval_s = 10      # evidence sweep pace: at most one
 # VERIFY-ON-PIN: package + version mirrored in package.json "qcrPi" block and the
 # ansible group_vars; the image never floats.
 package = "@earendil-works/pi-coding-agent"
-version = "1.4.0"
+version = "1.10.0"
 session_dir = "state/pi-sessions"
 # The lens settings that used to live here (subagent_max_concurrency,
 # subagent_cache_group, subagent_cache_stagger_ms, subagent_pass_deadline_min)
@@ -416,7 +422,9 @@ session_dir = "state/pi-sessions"
 #                          the daemon's [daemon] lens_permits is the bot's
 #                          cross-worker budget
 #   lens_cache_group       lens sessions per shared provider prompt-cache key
-#                          (default 5; 0 = a random id each, no cache hits)
+#                          (default 32: a round's lenses on one model, tool
+#                          list and thinking level share one key and one
+#                          warm-up; 0 = a random id each, no cache hits)
 #   lens_cache_stagger_ms  how long a group's later sessions wait after its
 #                          first, so the cache is written first (default 2500)
 #   lens_pass_deadline_min per-pass deadline in minutes: a pass still running
@@ -425,7 +433,7 @@ session_dir = "state/pi-sessions"
 # [engine]
 # runtime = "sdk"
 # lens_max_concurrency = 4
-# lens_cache_group = 5
+# lens_cache_group = 32
 # lens_cache_stagger_ms = 2500
 # lens_pass_deadline_min = 8
 
@@ -640,11 +648,12 @@ home = "/opt/quickreview/state/openviking"
 # ov.conf is TEMPLATED at boot by the entrypoint — the interactive
 # `openviking-server init` wizard is never invoked in-container.
 workers = 1                       # ov.conf server.workers, 2-CPU cap
-queue_concurrency = 2             # accepted, unused: the entrypoint takes ov.conf's queue concurrency from the deploy (group_vars openviking_queue_concurrency)
+queue_concurrency = 2             # read by the memory image entrypoint for ov.conf's queue concurrency (the deploy's group_vars openviking_queue_concurrency overrides it)
 # Health gate is /ready, NEVER `doctor`: doctor makes live provider calls and
 # exits 1 when no `vlm` is configured, which is our normal state. /health is
 # unauthenticated and carries the version the drift check reads. The heartbeat
 # reports the CACHED sample, so writing status.json never waits on the network.
+# In seconds, clamped 1…86400; zero or less means the default.
 health_interval_s = 30
 # The /health + /ready probe and the local embedder's /health, in ms (clamped
 # 100…20000). /ready runs an embedding and queues behind a case batch's
@@ -692,7 +701,8 @@ embedding_key_file = "openai_embeddings_api_key"
 # TRIPLE MIRROR: these == group_vars openviking_local_embedder_* == the
 # memory Dockerfile's model layer (tests/openviking.test.ts,
 # tests/memory-image.test.ts and the scripts/deploy.sh preflight refuse on
-# drift). A changed pin needs `scripts/deploy.sh rebuild`.
+# drift). A changed pin ships in a new memory image: a release
+# (`scripts/deploy.sh release <version>`).
 local_embedder_file = "/opt/openviking/models/bge-small-en-v1.5-f16.gguf"
 local_embedder_url = "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/d32f8c040ea3b516330eeb75b72bcc2d3a780ab7/bge-small-en-v1.5-f16.gguf"
 local_embedder_sha256 = "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999"
@@ -718,7 +728,9 @@ local_embedder_threads = 1
 # model = "provider/id:medium"    # shipped: none named, so the companion's pi runs on its own
 #                                 # choice for the login it has; uncomment to pin one
 # repo_dir = ""                   # host review-sandbox repo → /workspace (rw);
-#                                 # empty = this sandbox root
+#                                 # empty = this sandbox root. A daemon's dirs
+#                                 # in it (state/, pihome/, inject/, …) are
+#                                 # hidden under an empty tmpfs
 # tracker_dir = "~/projects/your-tracker"                  # → /tracker (rw)
 # tracker_docs_dir = "~/projects/your-tracker-docs"
 #                                 # → /tracker-docs (READ-ONLY): the tracker
@@ -738,8 +750,12 @@ local_embedder_threads = 1
 #                                 # The companion reads plain files and gains
 #                                 # NO ssh and no credential. Kept indefinitely
 #                                 # and unbounded, so the default is a
-#                                 # deliberate home OUTSIDE the repo; empty
-#                                 # means <sandbox root>/evidence (gitignored).
+#                                 # deliberate home OUTSIDE the repo, one
+#                                 # store per reviewed repository under it
+#                                 # (repos/<name>-<hash>); empty means
+#                                 # <sandbox root>/evidence (gitignored). A
+#                                 # store holds one repository's rounds: a
+#                                 # dir already holding another's is refused.
 # feed_dir = ""                   # → /feed;    empty = state/companion/feed
 # alerts_dir = ""                 # → /alerts;  empty = state/companion/alerts
 # ssh_dir = "~/.ssh"              # accepted, unused: ~/.ssh is never mounted
@@ -852,9 +868,23 @@ preset = "default"
 # or a "Code style" section in CONTRIBUTING) and applies only that guide.
 # quality_lenses = false
 # style_lens = false
-# How many nits a review posts: "strict" (default — true-but-trivial nits are
-# dropped, and review volume comes out of nits) or "open" (every true nit
-# posts; style still needs your written guide).
+# The quiet review (on by default): a PR review raises and posts no nit and
+# nothing below P2 — no P3 question, no polish (naming, style, structure,
+# duplication, leftovers, doc wording, missing-test asks) unless it names a
+# wrong behaviour someone can hit. Blockers, P2 questions (a likely defect in
+# a rare state), [check this] items and security questions still post, and
+# the verdict is unchanged: it depends on blockers only. Under quiet the style
+# lens reports only breaks of rules your repo enforces (a lint, format or type
+# check its CI runs, or a written house rule whose break does something), the
+# intent lens is not planned, and whatever slips through is withheld at
+# posting. Whole-repo scans are never quieted. quiet = false restores the
+# review as it was before quiet became the default: nits and P3 questions,
+# the intent lens, and the nits policy below.
+# quiet = false
+# With quiet = false only: how many nits a review posts — "strict" (default:
+# true-but-trivial nits are dropped, and review volume comes out of nits) or
+# "open" (every true nit posts; style still needs your written guide). Under
+# quiet no nit is raised, whatever this says.
 # nits = "open"
 # Per-lens cost knobs — both off by default, and the defaults are the review
 # as shipped. skip_lenses lists passes never planned nor addable (known pass
@@ -1073,7 +1103,7 @@ session_drain_budget_min_per_day = 90      # total session-drain minutes per day
 session_pause_max_min = 240                # longest single session pause of one PR
 session_pause_budget_min_per_day = 480     # total session-pause minutes per PR per day (>= the cap)
 
-# Archiving (docs/archiving.md): closed-PR history leaves every live
+# Archiving: closed-PR history leaves every live
 # path for a compressed archive under <root>/archive/ — nothing of analysis
 # value is deleted, only proven duplicates. The archiver runs on its own timer,
 # never before the first healthy reconcile + start_delay_min, and holds while

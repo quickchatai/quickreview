@@ -120,7 +120,6 @@ describe("[T4] every config knob has a reader, not just a parser", () => {
     // retired (every admitted message is `dropped_no_overseer`), so it is
     // accepted for an older config and read by nothing.
     "catchup_max_age_s",
-    "queue_concurrency",
     // The tmux host's command timing (the start lease of an inject file, the
     // unknown-evidence wait, the compaction hold). A worker's ack is its
     // receipt, so nothing reads them; they stay parsed so an older config.toml

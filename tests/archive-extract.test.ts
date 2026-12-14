@@ -1,9 +1,8 @@
-// `qcr archive extract <pr> --to <dir>` (docs/archiving.md §11,
-// §15):
+// `qcr archive extract <pr> --to <dir>`:
 //
-//   (2) extract writes files byte-identical (by sha256) to a scratch dir, and
-//       refuses a --to under <root>/state, the pi-sessions root, inject/ or
-//       archive/ — and one that would contain them, symlinks resolved.
+//   - extract writes files byte-identical (by sha256) to a scratch dir, and
+//     refuses a --to under <root>/state, the pi-sessions root, inject/ or
+//     archive/ — and one that would contain them, symlinks resolved.
 //
 // Plus: it is read-only over the archive; a re-run is idempotent and never
 // overwrites a different file; a gzip that does not decompress to its
@@ -17,6 +16,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -75,7 +75,7 @@ const opts = (f: PrFixture, to: string) => ({
 const tree = (dir: string): Map<string, string> =>
   new Map(filesUnder(dir).map((p) => [p, sha(readFileSync(join(dir, p)))]));
 
-describe("extraction is byte-identical (acceptance 2)", () => {
+describe("extraction is byte-identical", () => {
   it(
     "every archived byte lands in the scratch dir, sha256-equal to the original — and the archive is untouched",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -113,6 +113,31 @@ describe("extraction is byte-identical (acceptance 2)", () => {
       // Read-only over the archive, and nothing left half-written.
       expect(tree(archiveDir)).toEqual(before);
       expect(filesUnder(to).filter((p) => p.endsWith(".extract-partial"))).toEqual([]);
+    },
+  );
+
+  it(
+    "the manifest written out is the one the files were extracted by, though the archiver appended since",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archivedFixture();
+      const live = join(f.root, "archive", `pr-${f.pr}`, "manifest.json");
+      const read = readFileSync(live);
+      const to = scratchDir();
+      const r = await extractPr({
+        ...opts(f, to),
+        step: (name) => {
+          if (name !== "extracted") return;
+          // A later pass appends while the extraction runs (it takes no lock).
+          const m = JSON.parse(read.toString("utf8")) as { passes: unknown[] };
+          m.passes.push({ id: "later", kind: "archive", started_at: "2026-10-22T00:00:00.000Z" });
+          writeFileSync(live, `${JSON.stringify(m, null, 1)}\n`);
+        },
+      });
+      expect(r.ok && r.errors).toEqual([]);
+      expect(r.ok && r.copied).toContain("manifest.json");
+      expect(readFileSync(join(to, "manifest.json")).equals(read)).toBe(true);
+      expect(readFileSync(live).equals(read)).toBe(false);
     },
   );
 
@@ -155,6 +180,36 @@ describe("extraction is byte-identical (acceptance 2)", () => {
       expect(existsSync(join(to, r.errors[0]!.path))).toBe(false);
       expect(r.files.length).toBeGreaterThan(f.small.length);
       expect(filesUnder(to).filter((p) => p.endsWith(".extract-partial"))).toEqual([]);
+    },
+  );
+});
+
+describe("a versioned transcript extracts as a JSONL", () => {
+  it(
+    "`<name>.jsonl.v2.gz` becomes `<name>.v2.jsonl` — every revision a `*.jsonl` `qcr open` reads",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archivedFixture();
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      const manifestFile = join(dir, "manifest.json");
+      const m = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+        entries: Array<{ kind: string; archive?: string; source?: string }>;
+      };
+      // The newest transcript's copy as a later revision under its `.v2` name.
+      const newest = f.transcripts[2]!;
+      const e = m.entries.find((x) => x.kind === "transcript" && x.source === newest)!;
+      const v2 = e.archive!.replace(/\.jsonl\.gz$/, ".jsonl.v2.gz");
+      renameSync(join(dir, e.archive!), join(dir, v2));
+      e.archive = v2;
+      writeFileSync(manifestFile, `${JSON.stringify(m, null, 1)}\n`);
+      const to = scratchDir();
+      const r = await extractPr(opts(f, to));
+      expect(r.ok && r.errors).toEqual([]);
+      if (!r.ok) return;
+      const out = r.files.find((x) => x.from === v2)!;
+      expect(out.path).toBe(v2.replace(/\.jsonl\.v2\.gz$/, ".v2.jsonl"));
+      expect(sha(readFileSync(join(to, out.path)))).toBe(sha(f.bytes.get(newest)!));
+      expect(statSync(join(to, out.path)).mtimeMs).toBe(f.mtimes.get(newest));
     },
   );
 });
@@ -216,7 +271,7 @@ describe("every byte is checked against the manifest's sha256", () => {
   );
 });
 
-describe("never into a live tree (acceptance 2)", () => {
+describe("never into a live tree", () => {
   it("refuses --to under state/, the pi sessions root, inject/, archive/ — or the root — and writes nothing", async () => {
     const f = await archivedFixture();
     const sessions = join(f.root, "state", "pi-sessions");
@@ -431,5 +486,39 @@ describe("qcr why carries the manifest summary", () => {
     expect(why.archive_manifest).toMatchObject({ state: "unreadable" });
     expect(archiveManifestLine(why.archive_manifest!)).toMatch(/^archive manifest: UNREADABLE/);
     expect(why.ledger).toBe("## Ledger\nSETTLED: nothing\n");
+  });
+
+  it("a manifest whose passes or entries a reader would trip on is unreadable, never a throw", () => {
+    const f = prFixture();
+    open.push(f);
+    const dir = join(f.root, "archive", `pr-${f.pr}`);
+    const bundle = {
+      pass: "p",
+      kind: "bundle",
+      archive: "state-p.jsonl.gz",
+      records: 0,
+      bytes: 0,
+      gz_bytes: 0,
+      verified_at: "2026-10-21T12:00:00.000Z",
+      files: [],
+    };
+    const shapes: Array<[string, unknown[], unknown[]]> = [
+      ["a null pass", [null], []],
+      ["a bundle without files", [], [{ ...bundle, files: null }]],
+      ["a bundle with a null record", [], [{ ...bundle, files: [null] }]],
+      ["a bundle whose kept is not a list", [], [{ ...bundle, sources_removed_at: "x", kept: 7 }]],
+      ["a removal without paths", [], [{ pass: "p", kind: "sources_removed", archive: "a" }]],
+      ["a restore with a null file", [], [{ pass: "p", kind: "restore", restored: [null] }]],
+    ];
+    for (const [what, passes, entries] of shapes) {
+      writeFileSync(
+        join(dir, "manifest.json"),
+        JSON.stringify({ format: 1, subject: `pr-${f.pr}`, passes, entries }),
+      );
+      expect(whyJson(f.store, f.pr, dir).archive_manifest, what).toMatchObject({
+        state: "unreadable",
+        error: expect.stringContaining("not a format-1 manifest"),
+      });
+    }
   });
 });

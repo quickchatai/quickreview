@@ -24,20 +24,27 @@ import { stripModelDocs } from "@quickchatai/pi-quickreview/src/promptdoc.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { isNoTmuxServer } from "../tmux.js";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import type { CompanionConfig } from "../config.js";
 import { zoneDateString } from "../eod.js";
+import { splitInjectMarker } from "../session-bridge.js";
 import type { StatusSnapshot } from "../state.js";
 import { parseAlert, readPolicyState } from "./alerts.js";
+import { errText, readJsonFile, writeJsonFile } from "./jsonfile.js";
 import {
   CONTAINER,
+  DAY_OPEN_SUFFIX,
   companionSessionDir,
   dockerFailureLine as execReason,
   type DockerRunner,
@@ -50,13 +57,10 @@ export type SessionFileLookup =
   { state: "found"; file: string } | { state: "none" } | { state: "unreadable"; reason: string };
 
 /** Likewise for the conversation's contents: an empty conversation and one we
- * could not fetch are different facts. */
+ * could not fetch are different facts. `partial`: the conversation is longer
+ * than the bounded read, so `text` is its tail and its opening was not read. */
 export type ConversationRead =
-  { state: "read"; text: string } | { state: "unreadable"; reason: string };
-
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
+  { state: "read"; text: string; partial: boolean } | { state: "unreadable"; reason: string };
 
 /** Bounds for the compacted summary and the raw tail — the opening message is
  * a briefing, not a transcript. */
@@ -65,6 +69,9 @@ export const TAIL_MAX_CHARS = 2000;
 export const TURN_MAX_CHARS = 400;
 export const HEAD_TURNS = 6;
 export const TAIL_TURNS = 12;
+/** How much of yesterday's conversation file is read: its last this-many
+ * bytes. A longer file is read in part, and the summary says so. */
+export const CONVERSATION_READ_BYTES = 400_000;
 
 // ---- the last-open date -----------------------------------------------------
 
@@ -107,20 +114,9 @@ export type RolloverStateRead =
  * not absent — the file is there, we simply cannot understand it.
  */
 export function readRolloverStateFile(path: string): RolloverStateRead {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") return { state: "absent" };
-    return { state: "unreadable", reason: code ?? errText(err) };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    return { state: "unreadable", reason: errText(err) };
-  }
+  const read = readJsonFile(path);
+  if (read.state !== "parsed") return read;
+  const parsed = read.value;
   // `null`, a number, an array: valid JSON, still not a state row. Without
   // this the property read below throws past the catch above.
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -152,10 +148,7 @@ export function readRolloverState(path: string): RolloverState | undefined {
 }
 
 export function writeRolloverState(path: string, state: RolloverState): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  renameSync(tmp, path);
+  writeJsonFile(path, state);
 }
 
 /**
@@ -204,6 +197,9 @@ export function decideRollover(today: string, read: RolloverStateRead): Rollover
 export interface Turn {
   role: "user" | "assistant";
   text: string;
+  /** A wake the inject bridge delivered (the day-open, an alert, a TUI ask):
+   * pi records it in the user role, but nobody typed it. */
+  automated?: true;
 }
 
 /**
@@ -214,6 +210,11 @@ export interface Turn {
  * `{entry:{role,content}}`) and content may be a string or an array of
  * `{type:"text",text}` parts. An unrecognised line is skipped, so a schema
  * drift degrades the summary rather than breaking the rollover.
+ *
+ * A user-role turn carrying the inject bridge's marker is `automated`: the
+ * bridge delivers every wake through pi's user role, so the role alone would
+ * attribute the day-open, alerts and the TUI's asks to the owner. The marker
+ * itself is plumbing and is dropped from the text.
  */
 export function parseConversation(jsonl: string): Turn[] {
   const turns: Turn[] = [];
@@ -229,9 +230,12 @@ export function parseConversation(jsonl: string): Turn[] {
     if (!node) continue;
     const role = node.role;
     if (role !== "user" && role !== "assistant") continue;
-    const text = contentText(node.content).trim();
+    const raw = contentText(node.content);
+    const { text: body, injected } =
+      role === "user" ? splitInjectMarker(raw) : { text: raw, injected: false };
+    const text = body.trim();
     if (text === "") continue;
-    turns.push({ role, text });
+    turns.push(injected ? { role, text, automated: true } : { role, text });
   }
   return turns;
 }
@@ -273,6 +277,12 @@ function ownerLabel(ownerName?: string): string {
   return ownerName?.trim() || "the operator";
 }
 
+/** Who a turn is from: the owner, the companion ("you"), or a delivered wake. */
+function speaker(t: Turn, ownerName?: string): string {
+  if (t.automated) return "automated";
+  return t.role === "user" ? ownerLabel(ownerName) : "you";
+}
+
 /** Renders turns in chronological order within a character budget. `keep`
  * says which end survives when the budget runs out: an opening keeps its
  * oldest turns, an ending its newest. */
@@ -286,7 +296,7 @@ function renderTurns(
   const lines: string[] = [];
   let used = 0;
   for (const t of ordered) {
-    const line = `- **${t.role === "user" ? ownerLabel(ownerName) : "you"}**: ${oneLine(t.text)}`;
+    const line = `- **${speaker(t, ownerName)}**: ${oneLine(t.text)}`;
     if (used + line.length > budget) break;
     lines.push(line);
     used += line.length + 1;
@@ -300,11 +310,16 @@ function renderTurns(
  * the TUI too). Head + tail sectioning with a hard character budget: the
  * opening of the day tells the companion how yesterday started, how it ended,
  * and how much it is not being shown.
+ *
+ * `partial`: the turns are the tail of a conversation longer than the
+ * bounded read. Their first turns are then not how the day opened, nor is
+ * their count the day's, and the summary says so instead of claiming either.
  */
 export function compactConversation(
   turns: Turn[],
   budget: number = SUMMARY_MAX_CHARS,
   ownerName?: string,
+  partial = false,
 ): string {
   if (turns.length === 0) return "";
   const head = turns.slice(0, HEAD_TURNS);
@@ -312,10 +327,18 @@ export function compactConversation(
     turns.length > HEAD_TURNS ? turns.slice(Math.max(HEAD_TURNS, turns.length - TAIL_TURNS)) : [];
   const skipped = turns.length - head.length - tail.length;
   const half = Math.floor((budget - 200) / 2);
+  const automated = turns.filter((t) => t.automated).length;
+  const who =
+    `${turns.filter((t) => t.role === "user" && !t.automated).length} from ${ownerLabel(ownerName)}` +
+    (automated > 0 ? `, ${automated} automated` : "");
   const sections = [
-    `Yesterday: ${turns.length} turns (${turns.filter((t) => t.role === "user").length} from ${ownerLabel(ownerName)}).`,
+    partial
+      ? `Yesterday (only its last ${CONVERSATION_READ_BYTES / 1000} KB could be read — how it opened is not shown): ${turns.length} turns read (${who}).`
+      : `Yesterday: ${turns.length} turns (${who}).`,
   ];
-  sections.push(`**How it opened**\n${renderTurns(head, half, ownerName)}`);
+  sections.push(
+    `**${partial ? "Earliest turns read" : "How it opened"}**\n${renderTurns(head, half, ownerName)}`,
+  );
   if (skipped > 0) sections.push(`…${skipped} turn${skipped === 1 ? "" : "s"} elided…`);
   if (tail.length > 0)
     sections.push(`**How it ended**\n${renderTurns(tail, half, ownerName, "newest")}`);
@@ -340,9 +363,40 @@ export function readSnapshot(feedDir: string): StatusSnapshot | undefined {
   }
 }
 
-/** One paragraph of board state: counts by state, rounds, mode, spend. */
-export function snapshotSummary(snap: StatusSnapshot | undefined): string {
+/** The newer of two snapshots by `written_at`, either of which may be
+ * missing; a stamp that does not parse loses to one that does. */
+export function freshestSnapshot(
+  a: StatusSnapshot | undefined,
+  b: StatusSnapshot | undefined,
+): StatusSnapshot | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const ta = Date.parse(a.written_at);
+  const tb = Date.parse(b.written_at);
+  if (!Number.isFinite(tb)) return a;
+  if (!Number.isFinite(ta)) return b;
+  return tb > ta ? b : a;
+}
+
+/**
+ * One paragraph of board state: counts by state, rounds, mode, spend.
+ *
+ * `day`: the ops day the reader takes as "now". A snapshot written on any
+ * other ops day (or at a time that does not parse) is not the board now, and
+ * its `today_spend_usd` is its own day's: it is labelled stale and its day's
+ * spend carries that day's date, never "today".
+ */
+export function snapshotSummary(
+  snap: StatusSnapshot | undefined,
+  day?: { today: string; timeZone: string },
+): string {
   if (!snap) return "";
+  const written = Date.parse(snap.written_at);
+  const writtenDay = Number.isFinite(written)
+    ? zoneDateString(new Date(written), day?.timeZone ?? "UTC")
+    : undefined;
+  const stale = day !== undefined && writtenDay !== day.today;
+  const dayWord = !stale ? "today" : writtenDay ? `on ${writtenDay}` : "on an unknown day";
   const byState = new Map<string, number>();
   for (const p of snap.prs) byState.set(p.state, (byState.get(p.state) ?? 0) + 1);
   const states = [...byState.entries()]
@@ -352,9 +406,13 @@ export function snapshotSummary(snap: StatusSnapshot | undefined): string {
     `${snap.prs.length} tracked PR${snap.prs.length === 1 ? "" : "s"}${states.length > 0 ? ` (${states.join(", ")})` : ""}; ` +
       `${snap.running_rounds} round${snap.running_rounds === 1 ? "" : "s"} running; mode ${snap.dry_run ? "dry-run" : "LIVE"}; ` +
       // Each sum with the rounds it could not count beside it, never as $0.
-      `spend ${spendText(snap.total_spend_usd, snap.total_unknown_spend_rounds)} total${snap.today_spend_usd !== undefined ? ` / ${spendText(snap.today_spend_usd, snap.today_unknown_spend_rounds)} today` : ""}.`,
+      `spend ${spendText(snap.total_spend_usd, snap.total_unknown_spend_rounds)} total${snap.today_spend_usd !== undefined ? ` / ${spendText(snap.today_spend_usd, snap.today_unknown_spend_rounds)} ${dayWord}` : ""}.`,
     `Snapshot written ${snap.written_at}.`,
   ];
+  if (stale)
+    lines.unshift(
+      `STALE — the newest board snapshot is from ${writtenDay ?? "an unknown time"}, not today (${day.today}): the board right now is unknown.`,
+    );
   const notable = snap.prs
     .filter((p) => p.state !== "closed")
     .slice(0, 8)
@@ -400,8 +458,11 @@ export function openAlerts(alertsDir: string, policyStatePath: string, today: st
   if (policy && policy.day !== today) {
     for (const [cause, mem] of Object.entries(policy.causes)) {
       if (mem.lastTier !== "alert") continue;
+      // The day's folds; a state file that predates `folded` has only its
+      // last window's.
+      const folded = mem.folded ?? mem.folds;
       lines.push(
-        `- [alert] cause \`${cause}\` last raised ${policy.day}${mem.folds > 0 ? ` (+${mem.folds} folded repeats)` : ""} — carried over`,
+        `- [alert] cause \`${cause}\` last raised ${policy.day}${folded > 0 ? ` (+${folded} folded repeats)` : ""} — carried over`,
       );
     }
   }
@@ -422,6 +483,8 @@ export function alertKnobs(cfg: CompanionConfig): string {
 
 export interface DayOpenSources {
   date: string;
+  /** The ops timezone `date` is a calendar date in (`[ops] timezone`). */
+  timezone: string;
   digest: string;
   yesterday_summary: string;
   yesterday_tail: string;
@@ -432,6 +495,7 @@ export interface DayOpenSources {
 
 const PLACEHOLDERS: Array<keyof DayOpenSources> = [
   "date",
+  "timezone",
   "digest",
   "yesterday_summary",
   "yesterday_tail",
@@ -442,18 +506,23 @@ const PLACEHOLDERS: Array<keyof DayOpenSources> = [
 
 /** Fill a companion template: the model docs stripped, each `{{key}}` in
  * `keys` replaced by its trimmed source, and an empty source rendered as `—`
- * — a missing item is stated, never silent. */
+ * — a missing item is stated, never silent.
+ *
+ * One pass over the template, with a replacer function: the sources are
+ * yesterday's conversation and other carried text, so an inserted value is
+ * never scanned again (a `{{key}}` it quotes stays literal) and never read
+ * as a replacement pattern (`$&`, `$$` stay as written). */
 function renderTemplate<K extends string>(
   template: string,
   keys: readonly K[],
   sources: Partial<Record<K, string>>,
 ): string {
-  let out = stripModelDocs(template);
-  for (const key of keys) {
-    const value = (sources[key] ?? "").trim();
-    out = out.replaceAll(`{{${key}}}`, value === "" ? "—" : value);
-  }
-  return out;
+  const known = new Set<string>(keys);
+  return stripModelDocs(template).replace(/\{\{(\w+)\}\}/g, (whole, key: string) => {
+    if (!known.has(key)) return whole;
+    const value = (sources[key as K] ?? "").trim();
+    return value === "" ? "—" : value;
+  });
 }
 
 /** Fill prompts/companion-day-open.md. An empty source renders as `—`, per the
@@ -464,7 +533,10 @@ export function renderDayOpen(template: string, sources: DayOpenSources): string
 
 /** The inject file the bridge will deliver as the first user message. */
 export function dayOpenFileName(date: string): string {
-  return `${date}-day-open.md`;
+  // The suffix is how the companion's spawn knows the day rolled
+  // (CompanionLifecycle.dayOpenPending): a waiting day-open opens a NEW
+  // conversation, everything else resumes the saved one.
+  return `${date}${DAY_OPEN_SUFFIX}`;
 }
 
 // ---- first-run interview ----------------------------------------------------
@@ -539,13 +611,79 @@ export function firstRunFileName(date: string): string {
  * but unreadable is not the same answer, and `ls`'s own status decides, not
  * the status of a `head` after it.
  */
+/** `s` as one single-quoted shell word, whatever it holds: the paths below
+ * are host paths on the native companion, and a host path may hold an
+ * apostrophe. */
+function sq(s: string): string {
+  return `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
 export function newestSessionScript(dir: string): string {
   return (
-    `d='${dir}'; [ -e "$d" ] || exit 0; ` +
+    `d=${sq(dir)}; [ -e "$d" ] || exit 0; ` +
     `[ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || { echo "cannot list $d" >&2; exit 1; }; ` +
     `set -- "$d"/*.jsonl; [ -e "$1" ] || exit 0; ` +
     `out=$(ls -1t -- "$@") || exit 1; printf '%s\n' "$out" | head -1`
   );
+}
+
+/** How old a rollover lock is before it counts as a dead start's. The
+ * section it guards — a re-read, one `tmux kill-session` (bounded by the
+ * docker runner's own timeout), two file writes — takes seconds. */
+export const ROLLOVER_LOCK_STALE_MS = 2 * 60_000;
+
+type RolloverLock =
+  { state: "taken"; release: () => void } | { state: "held" } | { state: "failed"; reason: string };
+
+/**
+ * Take the rollover lock: exclusive-create of `path` (the tracker's edit-lock
+ * primitive, as the TUI's filing lock uses it). `held` while another start
+ * holds it; a lock older than ROLLOVER_LOCK_STALE_MS is a dead start's,
+ * removed and taken. Anything else that stops the create is `failed`.
+ */
+function takeRolloverLock(path: string): RolloverLock {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+  } catch (err) {
+    return { state: "failed", reason: errText(err) };
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd: number;
+    try {
+      fd = openSync(path, "wx");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") return { state: "failed", reason: code ?? errText(err) };
+      let age: number;
+      try {
+        age = Date.now() - statSync(path).mtimeMs;
+      } catch {
+        continue; // released between the two calls: try again
+      }
+      if (age < ROLLOVER_LOCK_STALE_MS) return { state: "held" };
+      rmSync(path, { force: true });
+      continue;
+    }
+    try {
+      // Who holds it, for a person reading the file; the lock is its existence.
+      writeFileSync(fd, `qcr-tui ${process.pid} ${new Date().toISOString()}\n`);
+    } catch {
+      /* the lock holds without its note */
+    } finally {
+      closeSync(fd);
+    }
+    return {
+      state: "taken",
+      release: () => {
+        try {
+          rmSync(path, { force: true });
+        } catch {
+          /* left behind: stale after ROLLOVER_LOCK_STALE_MS */
+        }
+      },
+    };
+  }
+  return { state: "held" };
 }
 
 export interface RolloverOptions {
@@ -570,6 +708,16 @@ export interface RolloverOptions {
    * first-run.json`). Absent/missing file is fine — the no-state-ever
    * fallback still detects a fresh installation. */
   firstRunMarkerPath?: string;
+  /** The companion's own spelling of a path, for what this rollover tells
+   * it and the operator: the native companion's container-path → host-path
+   * rewrite (`NativeCompanion.hostText`). Absent: the container, whose paths
+   * are the ones the messages and the archive already name. */
+  hostText?: (text: string) => string;
+  /** The freshest snapshot the TUI's own poll holds. The feed's copy is only
+   * the fallback: the companion channels that write it are wired after the
+   * rollover, so at a rollover it is the previous session's — usually
+   * yesterday's. The newer of the two is the board. */
+  snapshot?: () => StatusSnapshot | undefined;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   timeZone?: string;
@@ -579,7 +727,8 @@ export interface RolloverReport {
   verdict: RolloverVerdict;
   /** Ordered step log — what actually happened, for the status line and tests. */
   steps: string[];
-  /** In-container path the previous conversation was archived to. */
+  /** Where the previous conversation was archived to, as the companion
+   * reaches it: the in-container path, or the host path on the native one. */
   archivedTo?: string;
   /** Host path of the day-open inject file, when one was written. */
   dayOpenFile?: string;
@@ -625,6 +774,16 @@ export class CompanionRollover {
 
   today(): string {
     return todayDate(this.now(), this.env, this.timeZone);
+  }
+
+  /** `text` with the paths as the companion that reads it reaches them. */
+  private hostText(text: string): string {
+    return this.opts.hostText ? this.opts.hostText(text) : text;
+  }
+
+  /** The cross-process lock over a rollover's re-read → kill → record. */
+  private lockPath(): string {
+    return `${this.opts.statePath}.lock`;
   }
 
   /** In-container session dir — the one pi is given (`companionSessionDir`). */
@@ -677,7 +836,7 @@ export class CompanionRollover {
       this.cfg.container_name,
       "sh",
       "-c",
-      `mkdir -p '${this.archiveDir(date)}' && cp '${file}' '${dest}'`,
+      `mkdir -p ${sq(this.archiveDir(date))} && cp ${sq(file)} ${sq(dest)}`,
     ]);
     return res.ok ? { ok: true, dest } : { ok: false, reason: execReason(res) };
   }
@@ -685,19 +844,25 @@ export class CompanionRollover {
   /** Read a bounded tail of the conversation file through the docker seam.
    * A failed exec is `unreadable`, never `""` — an empty conversation and a
    * conversation we could not fetch produce very different day-opens, and
-   * only one of them is true. */
+   * only one of them is true.
+   *
+   * One byte past the bound is asked for: getting it back is how a longer
+   * file is known (`partial`), in the same exec, so no growth between two
+   * reads can mislabel it. Measured in bytes, not characters: a cut through
+   * a multi-byte character decodes to U+FFFD, which is never shorter than
+   * the bytes it replaces, so a cut file still measures past the bound. */
   async readConversation(file: string): Promise<ConversationRead> {
-    if (file === "") return { state: "read", text: "" };
+    if (file === "") return { state: "read", text: "", partial: false };
     const res = await this.docker([
       "exec",
       this.cfg.container_name,
       "sh",
       "-c",
-      `tail -c 400000 '${file}'`,
+      `tail -c ${CONVERSATION_READ_BYTES + 1} ${sq(file)}`,
     ]);
-    return res.ok
-      ? { state: "read", text: res.stdout }
-      : { state: "unreadable", reason: execReason(res) };
+    if (!res.ok) return { state: "unreadable", reason: execReason(res) };
+    const partial = Buffer.byteLength(res.stdout, "utf8") > CONVERSATION_READ_BYTES;
+    return { state: "read", text: res.stdout, partial };
   }
 
   /** Stop the old session. No session (or no tmux server) to kill is the
@@ -739,19 +904,29 @@ export class CompanionRollover {
     return this.writeInject(dayOpenFileName(date), text);
   }
 
-  /** Assemble the opening context from the five carry items + the knobs. */
-  buildDayOpen(date: string, turns: Turn[]): string {
-    const snap = readSnapshot(this.cfg.feed_dir);
+  /** The board an opening message describes: the newer of the TUI's polled
+   * snapshot and the feed's copy (see `RolloverOptions.snapshot`). */
+  private board(): StatusSnapshot | undefined {
+    return freshestSnapshot(this.opts.snapshot?.(), readSnapshot(this.cfg.feed_dir));
+  }
+
+  /** Assemble the opening context from the five carry items + the knobs.
+   * `partial`: the turns are the tail of a longer conversation. */
+  buildDayOpen(date: string, turns: Turn[], partial = false): string {
+    const snap = this.board();
     const template = readFileSync(this.opts.templatePath, "utf8");
-    return renderDayOpen(template, {
+    // A native companion reads it on the host: its paths are the host's.
+    const text = renderDayOpen(template, {
       date,
+      timezone: this.timeZone,
       digest: digestLine(snap, this.opts.localDigestHeadline?.()),
-      yesterday_summary: compactConversation(turns, undefined, this.opts.ownerName),
+      yesterday_summary: compactConversation(turns, undefined, this.opts.ownerName, partial),
       yesterday_tail: conversationTail(turns),
       open_alerts: openAlerts(this.cfg.alerts_dir, this.opts.policyStatePath, date),
-      snapshot_summary: snapshotSummary(snap),
+      snapshot_summary: snapshotSummary(snap, { today: date, timeZone: this.timeZone }),
       alert_knobs: alertKnobs(this.cfg),
     });
+    return this.hostText(text);
   }
 
   /** `prior` is the state `run()` already read, passed in rather than re-read:
@@ -783,11 +958,13 @@ export class CompanionRollover {
   /** Assemble the first-run interview from its template. */
   buildInterview(date: string): string {
     const template = readFileSync(this.opts.firstRunTemplatePath!, "utf8");
-    return renderFirstRun(template, {
-      date,
-      owner: ownerLabel(this.opts.ownerName),
-      snapshot_summary: snapshotSummary(readSnapshot(this.cfg.feed_dir)),
-    });
+    return this.hostText(
+      renderFirstRun(template, {
+        date,
+        owner: ownerLabel(this.opts.ownerName),
+        snapshot_summary: snapshotSummary(this.board(), { today: date, timeZone: this.timeZone }),
+      }),
+    );
   }
 
   /**
@@ -822,17 +999,28 @@ export class CompanionRollover {
     let interview: string;
     try {
       interview = this.buildInterview(today);
-    } catch {
+    } catch (err) {
       // Still owed: the no-state fallback that found it due is gone once the
       // state exists, so the obligation is written down for the next start.
       if (!state.first_run_owed)
         writeRolloverState(this.opts.statePath, { ...state, first_run_owed: today });
       steps.push(
-        "first-run interview template unreadable — skipped (system unaffected); still owed, retried on the next start",
+        `first-run interview template unreadable (${errText(err)}) — skipped (system unaffected); still owed, retried on the next start`,
       );
       return {};
     }
-    const interviewFile = this.writeInject(firstRunFileName(today), interview);
+    let interviewFile: string;
+    try {
+      interviewFile = this.writeInject(firstRunFileName(today), interview);
+    } catch (err) {
+      // Same as an unreadable template: still owed, retried on the next start.
+      if (!state.first_run_owed)
+        writeRolloverState(this.opts.statePath, { ...state, first_run_owed: today });
+      steps.push(
+        `first-run interview not queued (${errText(err)}) — still owed, retried on the next start`,
+      );
+      return {};
+    }
     steps.push(`queued first-run interview → ${interviewFile}`);
     // Mark it delivered so it fires exactly once; later starts run the normal
     // day-open. An abandoned interview resumes in conversation, never here.
@@ -898,7 +1086,7 @@ export class CompanionRollover {
       if (file !== "") {
         const copy = await this.archive(file, verdict.previous);
         if (copy.ok) {
-          archivedTo = copy.dest;
+          archivedTo = this.hostText(copy.dest);
           steps.push(`archived → ${archivedTo}`);
         } else {
           const warning = `archive FAILED — ${file} is unarchived (it remains on the volume): ${copy.reason}`;
@@ -920,27 +1108,26 @@ export class CompanionRollover {
         };
       }
       const turns = parseConversation(convo.text);
-      steps.push(`compacted ${turns.length} turn${turns.length === 1 ? "" : "s"}`);
-      dayOpen = this.buildDayOpen(today, turns);
+      steps.push(
+        `compacted ${turns.length} turn${turns.length === 1 ? "" : "s"}${convo.partial ? ` (the last ${CONVERSATION_READ_BYTES / 1000} KB of a longer conversation)` : ""}`,
+      );
+      dayOpen = this.buildDayOpen(today, turns, convo.partial);
       steps.push(`assembled opening context (${dayOpen.length} chars)`);
       // The verdict was read before the awaits above. A second TUI starting
-      // the same morning may have rolled the day over meanwhile and spawned
-      // the fresh conversation; killing now would end THAT one. Its record
-      // says so — stand down and leave the day to it. This narrows the race,
-      // it does not close it: there is no cross-process lock, so a start
-      // whose re-read lands before the other's record can still kill the
-      // conversation the other start just spawned.
-      const now = readRolloverStateFile(this.opts.statePath);
-      if (now.state === "state" && now.value.last_open_date >= today) {
-        const stoodDown = `another start already rolled the day over to ${now.value.last_open_date} — nothing killed or queued`;
+      // the same morning may be rolling the day over too; killing after its
+      // spawn would end the fresh conversation it just birthed. The re-read,
+      // the kill and the record are one section under a cross-process lock:
+      // a start that finds it held, or that re-reads the day already
+      // recorded, stands down and leaves the day to the other.
+      const lockPath = this.lockPath();
+      const lock = takeRolloverLock(lockPath);
+      if (lock.state === "held") {
+        const stoodDown = `another start is rolling the day over right now (${lockPath} is held) — nothing killed or queued`;
         steps.push(stoodDown);
         return { verdict, steps, archivedTo, stoodDown, ...(warnings.length ? { warnings } : {}) };
       }
-      const kill = await this.killSession();
-      if (kill.state === "failed") {
-        // Yesterday's conversation may still be running: a day-open queued now
-        // would land in it, and a recorded day would never retry the rotation.
-        const deferred = `could not stop the companion session ${this.cfg.session} (${kill.reason}) — day NOT rolled over; retrying on the next start`;
+      if (lock.state === "failed") {
+        const deferred = `could not take the rollover lock ${lockPath} (${lock.reason}) — day NOT rolled over; retrying on the next start`;
         steps.push(deferred);
         return {
           verdict,
@@ -951,10 +1138,41 @@ export class CompanionRollover {
           ...(warnings.length ? { warnings } : {}),
         };
       }
-      steps.push(`killed tmux session ${this.cfg.session}`);
-      dayOpenFile = this.writeDayOpen(dayOpen, today);
-      steps.push(`queued day-open message → ${dayOpenFile}`);
-      current = this.record(today, archivedTo, prior);
+      try {
+        const now = readRolloverStateFile(this.opts.statePath);
+        if (now.state === "state" && now.value.last_open_date >= today) {
+          const stoodDown = `another start already rolled the day over to ${now.value.last_open_date} — nothing killed or queued`;
+          steps.push(stoodDown);
+          return {
+            verdict,
+            steps,
+            archivedTo,
+            stoodDown,
+            ...(warnings.length ? { warnings } : {}),
+          };
+        }
+        const kill = await this.killSession();
+        if (kill.state === "failed") {
+          // Yesterday's conversation may still be running: a day-open queued now
+          // would land in it, and a recorded day would never retry the rotation.
+          const deferred = `could not stop the companion session ${this.cfg.session} (${kill.reason}) — day NOT rolled over; retrying on the next start`;
+          steps.push(deferred);
+          return {
+            verdict,
+            steps,
+            archivedTo,
+            deferred,
+            ...this.maybeInterview(today, prior, current, steps),
+            ...(warnings.length ? { warnings } : {}),
+          };
+        }
+        steps.push(`killed tmux session ${this.cfg.session}`);
+        dayOpenFile = this.writeDayOpen(dayOpen, today);
+        steps.push(`queued day-open message → ${dayOpenFile}`);
+        current = this.record(today, archivedTo, prior);
+      } finally {
+        lock.release();
+      }
     }
 
     const interview = this.maybeInterview(today, prior, current, steps);

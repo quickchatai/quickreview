@@ -32,10 +32,17 @@ export function isPersonMode(g: Pick<GithubConfig, "auth">): boolean {
 
 /** Every hidden marker the system writes opens `<!-- qcr-` or `<!-- qcr:`
  * (posting key, finding, round, recheck, reply, migration, escalation,
- * filing, author response). */
+ * filing, author response, `OWN_POST_MARKER`). */
 const OWN_MARKER_RE = /<!--\s*qcr[-:]/;
 /** The review footer's fixed words (`renderedFooter`, reviewrender.ts). */
 const OWN_FOOTER_RE = /\(quickreview sandbox\)/;
+
+/** The inert marker a reviewer post carries in person mode when nothing else
+ * in it is the reviewer's own: a post with no round has no posting marker (an
+ * operator-authorized answer, a wake), and its body may be a default line
+ * with no footer. There the login is the person's, so without it the post
+ * reads as the person's words. */
+export const OWN_POST_MARKER = "<!-- qcr-own -->";
 
 /** The body carries something only the reviewer writes. */
 export function carriesOwnMarker(body: string | null | undefined): boolean {
@@ -53,10 +60,12 @@ export function ownLogins(g: GithubIdentity): string[] {
   return [...out];
 }
 
-/** GraphQL's bare App actor, only for a matching configured bot login, and
- * never in person mode (there is no App). */
+/** GraphQL's bare App actor, only for a matching configured bot login. In
+ * person mode only when the token is an App installation's (`bot_login` is
+ * `<slug>[bot]`). */
 export function ownActorAlias(g: GithubIdentity): string | undefined {
-  if (isPersonMode(g) || !g.app_slug) return undefined;
+  if (isPersonMode(g)) return /^(.+)\[bot\]$/.exec(g.bot_login)?.[1];
+  if (!g.app_slug) return undefined;
   return g.bot_login === `${g.app_slug}[bot]` ? g.app_slug : undefined;
 }
 
@@ -73,7 +82,8 @@ export function isOwnContent(
 ): boolean {
   const login = author ?? "";
   if (login === "") return false;
-  if (isPersonMode(g)) return login === g.bot_login && carriesOwnMarker(body);
+  if (isPersonMode(g))
+    return (login === g.bot_login || login === ownActorAlias(g)) && carriesOwnMarker(body);
   return ownLogins(g).includes(login) || login === ownActorAlias(g);
 }
 

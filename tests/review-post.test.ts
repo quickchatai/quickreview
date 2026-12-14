@@ -15,6 +15,7 @@ import {
   securityRowsNotReturned,
   type PostRequest,
 } from "@quickchatai/pi-quickreview/src/reviewpost.js";
+import { postAssembled } from "@quickchatai/pi-quickreview/src/savedpost.js";
 import {
   SECURITY_PASSES_UNKNOWN_LINE,
   securityPassIncompleteLine,
@@ -307,6 +308,21 @@ describe("postReviewToPr", () => {
     expect(res).toMatchObject({ ok: true, posted: 1, skipped: 1 });
   });
 
+  // MUTATION: restore the key-only match in sameFinding (same round, key and
+  // line) — this fails.
+  it("posts a finding that reuses a key of the same round on the same line", async () => {
+    const first = assemblePostReview(record("COMMENT"), { cfg, roundNo: 1, lenses: [] });
+    const gh = stubGitHub(
+      first.comments.map((c) => ({ path: c.path, line: c.line, body: c.body })),
+    );
+    // a second full review whose state was not kept: round 1 again, the same keys
+    const again = record("COMMENT");
+    again.findings[0]!.title = "an unrelated defect";
+    again.findings[0]!.body = "something else entirely.";
+    const res = await postReviewToPr(req(gh.fetchFn, again));
+    expect(res).toMatchObject({ ok: true, posted: 1, skipped: 1 });
+  });
+
   it("posts a new body-only finding although every inline comment is already there", async () => {
     const first = assemblePostReview(record("COMMENT"), { cfg, roundNo: 1, lenses: [] });
     const gh = stubGitHub(
@@ -427,5 +443,60 @@ describe("the posting module stays out of the daemon", () => {
     expect(readFileSync(join(ROOT, "packages/pi-plugin/src/githubcore.ts"), "utf8")).not.toMatch(
       /reviewpost/,
     );
+  });
+});
+
+describe("postAssembled", () => {
+  const github = (gh: ReturnType<typeof stubGitHub>) => ({
+    fetchFn: gh.fetchFn,
+    apiBase: "https://api.test",
+  });
+  const opts = (
+    gh: ReturnType<typeof stubGitHub>,
+    review: ReturnType<typeof assemblePostReview>,
+  ) => ({
+    repo: "o/r",
+    pr: 7,
+    headSha: "abc",
+    credential: { ok: true as const, token: "tok" },
+    review,
+    skipped: 2,
+    dryRun: false,
+    dryrunDir: join(tmp, "dryrun"),
+    github: github(gh),
+  });
+  // Every inline finding was the bot's already, but the review still carries a
+  // fail-closed security line: it is a review of its own, not a repeat.
+  // MUTATION: leave `securityLines.length` out of bodyFindings in
+  // assemblePostReview — this fails.
+  it("posts a security-incomplete warning although every finding was already posted", async () => {
+    const none = { verdict: "COMMENT", summary: "s", findings: [] };
+    const review = assemblePostReview(none, {
+      cfg,
+      roundNo: 1,
+      lenses: [],
+      security: { state: "unknown" },
+    });
+    expect(review.comments).toHaveLength(0);
+    const gh = stubGitHub();
+    const out = await postAssembled(opts(gh, review));
+    expect(out.failed).toBe(false);
+    const posts = gh.calls.filter((c) => c.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(posts[0]!.body.body).toContain(SECURITY_PASSES_UNKNOWN_LINE);
+  });
+
+  // MUTATION: say "Nothing posted" whenever posted is 0, whatever the url —
+  // this fails.
+  it("a posted review body is not reported as nothing posted", async () => {
+    const review = assemblePostReview(
+      { verdict: "COMMENT", summary: "s", findings: [] },
+      { cfg, roundNo: 1, lenses: [], security: { state: "unknown" } },
+    );
+    const gh = stubGitHub();
+    const out = await postAssembled(opts(gh, review));
+    expect(out.line).not.toMatch(/Nothing posted/);
+    expect(out.line).toMatch(/Posted the review body to PR #7/);
+    expect(out.line).toContain("https://x/review/99");
   });
 });

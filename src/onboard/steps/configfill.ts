@@ -42,8 +42,9 @@
 // files live under the sandbox root derived from `adapters.paths.stateDir`.
 // Tests point both at a temp dir and fake the prompter — no network, no docker,
 // no real repo write.
+import { APP_SECRET_FILES } from "../../secretfiles.js";
 import { parse as parseToml } from "smol-toml";
-import { splitTail, tomlValueAt } from "../toml.js";
+import { DRY_RUN_TOKEN, linesInMultilineValue, splitTail, tomlValueAt } from "../toml.js";
 export { splitTail } from "../toml.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -65,6 +66,7 @@ import {
   ingressChoiceOf,
   userAuthRecorded,
   type IngressChoice,
+  trimmedString,
 } from "../choices.js";
 import {
   readTextOrNull,
@@ -75,8 +77,13 @@ import {
   type StepContext,
   type StepReport,
 } from "../engine.js";
-import { deliverConfigChange, configDeliveryChecks } from "./configdelivery.js";
+import {
+  deliverConfigChange,
+  configDeliveryChecks,
+  markConfigDeliveryOwed,
+} from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
+import { vmDeployNames, vmDeployNamesOf, type VmDeployNames } from "./inventory.js";
 import { BARE_HOSTNAME_RE, CONTAINER_STATE_DIR, readTomlKey, secretsDirFor } from "./ingress.js";
 import { SSH_ALIAS_RE, topologyOf, type Topology } from "./topology.js";
 
@@ -97,9 +104,50 @@ export interface TomlEdit {
   value: string;
 }
 
-// A header may carry a trailing comment (`[tui] # mine` is legal TOML, and the
-// ingress reader accepts it) — missing one would append a duplicate table.
-const HEADER_RE = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+/** A bare TOML key: written as is in a canonical table name. */
+const BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The table a header line opens, canonical: its dotted key parsed the way the
+ * loader parses it, so `["tui"]`, `[ tui ]` and `[slack . "policy"]` name the
+ * same tables as `[tui]` and `[slack.policy]` (a missed spelling would append
+ * a duplicate table). A part that is not a bare key stays quoted, so `["a.b"]`
+ * is not `[a.b]`. An array-of-tables header (`[[x]]`) opens `[[x]]`, which no
+ * edit names. A trailing comment is legal (`[tui] # mine`). null when the line
+ * is not a header.
+ */
+function tableHeader(line: string): string | null {
+  const open = /^\s*\[(\[?)/.exec(line);
+  if (!open) return null;
+  const array = open[1] === "[";
+  let i = open[0].length;
+  for (; i < line.length && line[i] !== "]"; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      for (i++; i < line.length && line[i] !== '"'; i++) if (line[i] === "\\") i++;
+    } else if (ch === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end < 0) return null;
+      i = end;
+    }
+  }
+  const close = array ? /^\]\]\s*(?:#.*)?$/ : /^\]\s*(?:#.*)?$/;
+  if (!close.test(line.slice(i))) return null;
+  const path: string[] = [];
+  try {
+    let node: unknown = parseToml(`${line.slice(open[0].length, i)} = 0`);
+    while (typeof node === "object" && node !== null) {
+      const keys = Object.keys(node);
+      if (keys.length !== 1) return null;
+      path.push(keys[0]!);
+      node = (node as Record<string, unknown>)[keys[0]!];
+    }
+  } catch {
+    return null;
+  }
+  const name = path.map((p) => (BARE_KEY_RE.test(p) ? p : JSON.stringify(p))).join(".");
+  return array ? `[[${name}]]` : name;
+}
 
 /** A TOML basic string. JSON's escape set is a subset of TOML's, so a hostile
  * answer (quotes, backslashes, newlines) can never break out of the value. */
@@ -127,26 +175,18 @@ export function rewriteFillMarker(comment: string): string {
 /** A line without the CR of its CRLF ending. */
 const bare = (line: string): string => line.replace(/\r$/, "");
 
+/** The table each line belongs to, or "\0" for a line inside a multi-line
+ * value (a string, an array, an inline table): value content, never a header
+ * or an assignment, whatever key opened the value (a dotted `x.note = """`
+ * included). */
 function sectionAt(lines: string[]): string[] {
-  const out: string[] = [];
+  const inValue = linesInMultilineValue(lines.map(bare));
   let cur = "";
-  let continuation: string | null = null;
-  for (const line of lines) {
-    if (continuation !== null) {
-      continuation += "\n" + line;
-      out.push("\0");
-      if (splitTail(continuation) !== null) continuation = null;
-      continue;
-    }
-    const m = HEADER_RE.exec(bare(line));
-    if (m) cur = m[1]!.trim();
-    out.push(cur);
-    const assignment = /^\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(
-      bare(line),
-    );
-    if (assignment && splitTail(assignment[1]!) === null) continuation = assignment[1]!;
-  }
-  return out;
+  return lines.map((line, i) => {
+    if (inValue[i]) return "\0";
+    cur = tableHeader(bare(line)) ?? cur;
+    return cur;
+  });
 }
 
 /**
@@ -158,11 +198,77 @@ function sectionAt(lines: string[]): string[] {
  * endings survive too: a CRLF file is patched as LF and given its CRs back, so
  * an edited or added line ends the way every other line does, and in a file of
  * mixed endings the edited line keeps its own.
+ *
+ * The result is checked before it is returned (`assertEditsLanded`): it must
+ * parse, and every edited key must read back at its table as the value the
+ * edit wrote. A patch that fails either throws `TomlPatchError`, so no caller
+ * can write it.
  */
 export function patchToml(text: string, edits: readonly TomlEdit[]): string {
-  if (text.includes("\r\n") && !/(^|[^\r])\n/.test(text))
-    return patchLines(text.replace(/\r\n/g, "\n"), edits).replace(/\n/g, "\r\n");
-  return patchLines(text, edits);
+  const patched =
+    text.includes("\r\n") && !/(^|[^\r])\n/.test(text)
+      ? patchLines(text.replace(/\r\n/g, "\n"), edits).replace(/\n/g, "\r\n")
+      : patchLines(text, edits);
+  assertEditsLanded(patched, edits);
+  return patched;
+}
+
+/** A TOML patch that did not land: its text does not parse, or an edited key
+ * does not read back where the edit aimed it. */
+export class TomlPatchError extends Error {
+  override name = "TomlPatchError";
+}
+
+/** One TOML value equal to another, as the parser returns them. */
+function sameTomlValue(a: unknown, b: unknown): boolean {
+  if (a instanceof Date || b instanceof Date)
+    return a instanceof Date && b instanceof Date && String(a) === String(b);
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => sameTomlValue(v, b[i]))
+    );
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return (
+      ka.length === kb.length &&
+      ka.every(
+        (k) =>
+          Object.hasOwn(b, k) &&
+          sameTomlValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+      )
+    );
+  }
+  return Object.is(a, b);
+}
+
+/**
+ * The check every patch passes: `text` parses, and each edited key reads back
+ * at its table as the value written (the last edit of a key is the one that
+ * counts). Throws `TomlPatchError` naming the first that does not.
+ */
+export function assertEditsLanded(text: string, edits: readonly TomlEdit[]): void {
+  let doc: unknown;
+  try {
+    doc = parseToml(text);
+  } catch (err) {
+    throw new TomlPatchError(
+      `the patched TOML does not parse (${(err instanceof Error ? err.message : String(err)).split("\n")[0]})`,
+    );
+  }
+  const last = new Map<string, TomlEdit>();
+  for (const edit of edits) last.set(`${edit.section}\0${edit.key}`, edit);
+  for (const edit of last.values()) {
+    const wanted = parseToml(`value = ${edit.value}`)["value"];
+    if (!sameTomlValue(tomlValueAt(doc, edit.section, edit.key), wanted))
+      throw new TomlPatchError(
+        `[${edit.section}] ${edit.key} does not read back as ${edit.value} after the patch — ` +
+          "the line patcher put it where the config does not read it",
+      );
+  }
 }
 
 function patchLines(text: string, edits: readonly TomlEdit[]): string {
@@ -205,7 +311,10 @@ function patchLines(text: string, edits: readonly TomlEdit[]): string {
       lines.push(`[${edit.section}]`, `${edit.key} = ${edit.value}`, "");
       continue;
     }
-    while (end > 0 && lines[end]!.trim() === "") end--;
+    // The section's last value may span lines (a string, an array): its body
+    // and closing line are the section's too, so the key goes after them.
+    while (end + 1 < lines.length && sections[end + 1] === "\0") end++;
+    while (end > 0 && sections[end] !== "\0" && lines[end]!.trim() === "") end--;
     lines.splice(end + 1, 0, `${edit.key} = ${edit.value}`);
   }
   return lines.join("\n");
@@ -214,8 +323,6 @@ function patchLines(text: string, edits: readonly TomlEdit[]): string {
 /** Rule 1's structural belt on the edit list: `dry_run` is not a key this step
  * may write, however it is spelled. Same spirit as `configPatchViolation` in
  * src/tui/proposals.ts — a refusal before anything reaches the file. */
-const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;
-
 export function assertNoDryRunEdit(edits: readonly TomlEdit[]): void {
   for (const e of edits) {
     if (DRY_RUN_TOKEN.test(e.key) || DRY_RUN_TOKEN.test(e.section)) {
@@ -250,11 +357,15 @@ export interface FillFacts {
   github_auth?: string;
   /** The person's own login on the "user" route (`GET /user`). */
   account_login?: string;
+  /** The names the VM deploy gives the server's containers (inventory.ts's
+   * `vmDeployNames`, the source vm_inventory writes from): what a VM-route
+   * fill puts back over a local fill's. Absent ⇒ the group_vars defaults. */
+  vm_names?: VmDeployNames;
 }
 
 export type AnswerKey = Exclude<
   keyof FillFacts,
-  "secrets_dir" | "topology" | "ingress" | "github_auth" | "account_login"
+  "secrets_dir" | "topology" | "ingress" | "github_auth" | "account_login" | "vm_names"
 >;
 
 export interface Question {
@@ -291,8 +402,7 @@ function oneLine(v: string): string | null {
 const OPERATOR_HOSTNAME_INGRESS = new Set<IngressChoice>(["named"]);
 
 function str(choices: Readonly<Record<string, unknown>>, key: string): string {
-  const v = choices[key];
-  return typeof v === "string" ? v.trim() : "";
+  return trimmedString(choices[key]);
 }
 
 export const QUESTIONS: readonly Question[] = [
@@ -302,8 +412,9 @@ export const QUESTIONS: readonly Question[] = [
     key: "repo",
     title: "The repository to review",
     teach:
-      "QuickReview watches exactly ONE repository. It never reviews a PR on its own initiative: a round starts when " +
-      "someone puts the trigger label on a pull request (or requests the review team). Everything else — labels, " +
+      "QuickReview watches exactly ONE repository. By default it never reviews a PR on its own initiative: a round " +
+      "starts when someone puts the trigger label on a pull request (or requests the review team); with " +
+      '[github] trigger = "all" it also reviews every open non-draft PR once per head commit. Everything else — labels, ' +
       "clone directory, backfill identity — is derived from this one answer.",
     prompt: 'Which repository should the reviewer watch? ("owner/name")',
     optional: false,
@@ -538,6 +649,26 @@ function tuiTargetFor(topology: string): "local" | "ssh" {
 /** The release image's state dir inside the compose daemon container (the
  * `qcr-state` volume), where the local TUI reads status.json. */
 const LOCAL_TUI_STATE_DIR = CONTAINER_STATE_DIR;
+/** The bundled Compose project's daemon and memory containers. */
+const LOCAL_TUI_CONTAINER = "quickreview-daemon-1";
+const LOCAL_TUI_MEMORY_CONTAINER = "quickreview-memory-1";
+
+/** Whether the existing config still carries a value this step writes for
+ * the local route (the daemon container or the state dir): it was filled
+ * there, and its sudo_docker is the local fill's too, not an operator's
+ * choice. */
+function filledForLocal(existing: Config | undefined): boolean {
+  return (
+    existing?.tui.container === LOCAL_TUI_CONTAINER ||
+    existing?.tui.remote_state_dir === LOCAL_TUI_STATE_DIR
+  );
+}
+
+/** The VM deploy's container names for a fill. Read at call time only:
+ * inventory.ts imports this module, so nothing here reads it while loading. */
+function vmNamesOf(f: FillFacts): VmDeployNames {
+  return f.vm_names ?? vmDeployNamesOf("");
+}
 
 export const DERIVABLES: readonly Derivable[] = [
   {
@@ -613,47 +744,36 @@ export const DERIVABLES: readonly Derivable[] = [
     stable: false,
     holds: () => null,
   },
+  // The three cascades below are the loader's: an absent key follows its
+  // source, and an explicit one is a supported override (the template says
+  // when to uncomment it). Neither is a fault, so none of them is checked.
   {
     id: "eod_timezone",
     path: "[eod] timezone",
     explain:
-      "the end-of-day sweep runs on the [ops] timezone — the cascade means you state your day once",
+      "the end-of-day sweep runs on the [ops] timezone unless [eod] timezone overrides it — the cascade means you state your day once",
     write: () => null,
-    stable: true,
-    holds: (cfg) =>
-      cfg.eod.timezone === cfg.ops.timezone
-        ? null
-        : `[eod] timezone "${cfg.eod.timezone}" no longer follows [ops] "${cfg.ops.timezone}"`,
+    stable: false,
+    holds: () => null,
   },
   {
     id: "slack_policy_timezone",
     path: "[slack.policy] timezone",
-    explain: "the Slack day caps run on the [ops] timezone by the same cascade",
+    explain:
+      "the Slack day caps run on the [ops] timezone by the same cascade, unless [slack.policy] timezone overrides it",
     write: () => null,
-    stable: true,
-    holds: (cfg) =>
-      cfg.slack.policy.timezone === cfg.ops.timezone
-        ? null
-        : `[slack.policy] timezone "${cfg.slack.policy.timezone}" no longer follows [ops] "${cfg.ops.timezone}"`,
+    stable: false,
+    holds: () => null,
   },
   {
     id: "backfill_identity",
     path: "[backfill] *",
     explain:
-      "the history importer's identity and labels cascade off [github] — never a second copy to keep in sync",
+      "the history importer's identity and labels cascade off [github] — never a second copy to keep in sync; a key set in " +
+      "[backfill] overrides its cascade (a renamed label or another identity)",
     write: () => null,
-    stable: true,
-    holds: (cfg, f) => {
-      if (cfg.backfill.bot_login !== cfg.github.bot_login)
-        return "[backfill] bot_login no longer follows [github] bot_login";
-      // The actor is the App slug; the own-account route has no App, and the
-      // loader decides what stands in for it there.
-      if (f.github_auth !== "user" && cfg.backfill.bot_actor !== cfg.github.app_slug)
-        return "[backfill] bot_actor no longer follows [github] app_slug";
-      if (cfg.backfill.trigger_label !== cfg.github.trigger_label)
-        return "[backfill] trigger_label no longer follows [github] trigger_label";
-      return null;
-    },
+    stable: false,
+    holds: () => null,
   },
   {
     id: "sink_kind",
@@ -683,16 +803,25 @@ export const DERIVABLES: readonly Derivable[] = [
         : null;
     },
   },
+  // The four [tui] keys below get local values on the local route. On the VM
+  // route, a value this step wrote for the local route (the config was filled
+  // there before the topology switched) goes back to what the VM deploy runs,
+  // the container names from the source vm_inventory asserts them from; an
+  // operator's own value stays.
   {
     id: "tui_container",
     path: "[tui] container",
     explain:
-      "the bundled local Compose project runs service daemon as quickreview-daemon-1; preserve an operator's custom container",
+      `the bundled local Compose project runs service daemon as ${LOCAL_TUI_CONTAINER}; on the VM route, the container the ` +
+      "deploy runs (the inventory's image_name, else group_vars'); preserve an operator's custom container",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.container === TUI_DEFAULTS.container)
-        ? { section: "tui", key: "container", value: tomlString("quickreview-daemon-1") }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.container === TUI_DEFAULTS.container
+          ? { section: "tui", key: "container", value: tomlString(LOCAL_TUI_CONTAINER) }
+          : null
+        : existing?.tui.container === LOCAL_TUI_CONTAINER
+          ? { section: "tui", key: "container", value: tomlString(vmNamesOf(f).daemonContainer) }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -700,12 +829,25 @@ export const DERIVABLES: readonly Derivable[] = [
     id: "tui_memory_container",
     path: "[tui] memory_container",
     explain:
-      "the bundled local Compose project runs the memory sidecar as quickreview-memory-1, where the memory forward must relay; preserve an operator's custom container",
+      `the bundled local Compose project runs the memory sidecar as ${LOCAL_TUI_MEMORY_CONTAINER}, where the memory forward must relay; ` +
+      "on the VM route, the sidecar the deploy runs (the inventory's memory_container_name, else group_vars'); preserve an " +
+      "operator's custom container",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || (existing?.tui.memory_container ?? "") === "")
-        ? { section: "tui", key: "memory_container", value: tomlString("quickreview-memory-1") }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || (existing?.tui.memory_container ?? "") === ""
+          ? {
+              section: "tui",
+              key: "memory_container",
+              value: tomlString(LOCAL_TUI_MEMORY_CONTAINER),
+            }
+          : null
+        : existing?.tui.memory_container === LOCAL_TUI_MEMORY_CONTAINER
+          ? {
+              section: "tui",
+              key: "memory_container",
+              value: tomlString(vmNamesOf(f).memoryContainer),
+            }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -716,10 +858,17 @@ export const DERIVABLES: readonly Derivable[] = [
       `on this machine the TUI reads status.json inside the daemon container, where the release image keeps its state (${LOCAL_TUI_STATE_DIR}, ` +
       "the compose state volume) — the shipped default is the VM host's path; preserve an operator's custom path",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.remote_state_dir === TUI_DEFAULTS.remote_state_dir)
-        ? { section: "tui", key: "remote_state_dir", value: tomlString(LOCAL_TUI_STATE_DIR) }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.remote_state_dir === TUI_DEFAULTS.remote_state_dir
+          ? { section: "tui", key: "remote_state_dir", value: tomlString(LOCAL_TUI_STATE_DIR) }
+          : null
+        : existing?.tui.remote_state_dir === LOCAL_TUI_STATE_DIR
+          ? {
+              section: "tui",
+              key: "remote_state_dir",
+              value: tomlString(TUI_DEFAULTS.remote_state_dir),
+            }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -730,10 +879,13 @@ export const DERIVABLES: readonly Derivable[] = [
       "off on this machine: the wizard's own bring-up drives docker without sudo, so the TUI does too (a sudo password " +
       "prompt behind the TUI's screen can only fail); on the VM route sudo stays the shipped default",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.sudo_docker === TUI_DEFAULTS.sudo_docker)
-        ? { section: "tui", key: "sudo_docker", value: "false" }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.sudo_docker === TUI_DEFAULTS.sudo_docker
+          ? { section: "tui", key: "sudo_docker", value: "false" }
+          : null
+        : filledForLocal(existing) && existing?.tui.sudo_docker !== TUI_DEFAULTS.sudo_docker
+          ? { section: "tui", key: "sudo_docker", value: String(TUI_DEFAULTS.sudo_docker) }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -812,7 +964,8 @@ export const DEFAULT_SECRETS_DIR = "";
 /** The secret files `deploy/collect-secrets.sh` requires, by deployment shape.
  * Read from ITS artefacts (the `deploy_shape` marker it writes) so this step
  * reports the same required set without duplicating the wizard's validators. */
-export const REQUIRED_SECRETS: readonly string[] = ["app_id", "app.pem", "webhook_secret"];
+export { APP_SECRET_FILES };
+export const REQUIRED_SECRETS: readonly string[] = Object.values(APP_SECRET_FILES);
 /** The own-account route's one secret: the person's token, written by
  * `qcr github-token sync` (the github_account step runs it). */
 export const USER_ROUTE_SECRETS: readonly string[] = ["github_token"];
@@ -884,6 +1037,18 @@ function argumentHint(q: Question): string {
  * validator's guidance. Enough for a typo, few enough that a wedged prompter
  * cannot loop forever. */
 export const MAX_ATTEMPTS = 3;
+
+/** The route the fill derives the identity (bot_login) for: "user" while
+ * config.toml itself still says `[github] auth = "user"` — a switch to the
+ * App keeps the file on the person's account until app_slug_reconcile moves
+ * auth, app_slug and bot_login together (appslug.ts `slugEdits`), so until
+ * then bot_login stays the person's login — else the recorded answer. */
+function fillRoute(
+  choices: Readonly<Record<string, unknown>>,
+  liveAuth: string | null | undefined,
+): string {
+  return liveAuth?.trim() === "user" ? "user" : str(choices, CHOICE_KEYS.githubAuth);
+}
 
 /**
  * Run the interview. Precedence per question: a value a SIBLING step recorded
@@ -1005,8 +1170,12 @@ export async function collectAnswers(
       DEFAULT_SECRETS_DIR,
     topology: str(choices, CHOICE_KEYS.topology),
     ingress: str(choices, CHOICE_KEYS.ingress),
-    github_auth: str(choices, CHOICE_KEYS.githubAuth),
+    github_auth: fillRoute(
+      choices,
+      configText !== null ? readTomlKey(configText, "github", "auth") : null,
+    ),
     account_login: str(choices, CHOICE_KEYS.accountLogin),
+    vm_names: vmDeployNames(rootFromStateDir(ctx.adapters.paths.stateDir)),
   };
   return { facts, missing, rejected, asked, ignored };
 }
@@ -1111,6 +1280,14 @@ function secretsReport(dir: string, userRoute: boolean): CheckResult {
   };
 }
 
+/** The `[github]` key each label role lives under — the one table the
+ * snapshot writer (here) and its reader (the App step) both go through. */
+export const LABEL_CONFIG_KEYS = {
+  trigger: "trigger_label",
+  in_progress: "in_progress_label",
+  reviewed: "reviewed_label",
+} as const;
+
 function recordChoices(
   ctx: StepContext,
   facts: FillFacts,
@@ -1131,9 +1308,9 @@ function recordChoices(
   // means rather than the shipped defaults (a customised label name would
   // otherwise be lost).
   ctx.recordChoice(CHOICE_KEYS.labels, {
-    trigger: parsed.github.trigger_label,
-    in_progress: parsed.github.in_progress_label,
-    reviewed: parsed.github.reviewed_label,
+    trigger: parsed.github[LABEL_CONFIG_KEYS.trigger],
+    in_progress: parsed.github[LABEL_CONFIG_KEYS.in_progress],
+    reviewed: parsed.github[LABEL_CONFIG_KEYS.reviewed],
   });
 }
 
@@ -1274,7 +1451,10 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         };
       }
 
-      if (rendered !== source) writeAtomic(configPath, rendered);
+      if (rendered !== source) {
+        if (existing !== null) markConfigDeliveryOwed(ctx, CONFIG_FILL_STEP_ID);
+        writeAtomic(configPath, rendered);
+      }
       const delivery = await deliverConfigChange(
         ctx,
         opts.transport,
@@ -1422,7 +1602,7 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         secrets_dir: cfg.github.secrets_dir,
         topology: str(ctx.choices, CHOICE_KEYS.topology),
         ingress: str(ctx.choices, CHOICE_KEYS.ingress),
-        github_auth: str(ctx.choices, CHOICE_KEYS.githubAuth),
+        github_auth: fillRoute(ctx.choices, cfg.github.auth),
         account_login: str(ctx.choices, CHOICE_KEYS.accountLogin),
       };
       for (const d of DERIVABLES) {

@@ -642,7 +642,8 @@ export async function securityFactsAt(
   const now = opts.now ?? Date.now;
   const late = (): boolean => opts.deadline !== undefined && now() >= opts.deadline;
   if (!reader || !shas.head) return computeSecurityFacts(files, null, checks);
-  const listing = await reader.listFiles(shas.head);
+  // A deadline already past starts no listing: its caller stopped waiting.
+  const listing = late() ? null : await reader.listFiles(shas.head);
   const headSizes = new Map((listing ?? []).map((f) => [f.path, f.size]));
   const cache = new Map<string, string | null>();
   let budget = FACT_READS_MAX;

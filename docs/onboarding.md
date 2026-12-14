@@ -76,7 +76,7 @@ choice (`qcr-model.json`) sits beside it, so they share that too.
   `auth.json.lock`, which is pi's own.
 
 **When the login expires or is revoked,** the home's login line says
-*login expired*, and auto-review shows *Paused: login*. `alt+l` (`l` on the
+_login expired_, and auto-review shows _Paused: login_. `alt+l` (`l` on the
 focused panel, or the `home_relogin` tool) signs in again through pi's own
 `/login`, for any provider. While auto-review runs, the home first pauses its refresher, the same
 handover the image's `login` mode makes, and waits until the refresher says it
@@ -96,7 +96,8 @@ host's login is never copied there.
 - **The spend line** shows today's and this month's review cost: the home's
   own reviews (each finished run's cost, on the day it ended) and
   auto-review's recorded costs (its status snapshot's `today_spend_usd` and
-  `month_spend_usd`), over UTC days and months as `qcr spend` counts them. It
+  `month_spend_usd`), over the operations days and months (`[ops] timezone`,
+  named on the snapshot as `spend_timezone`) as `qcr spend` counts them. It
   reads unknown when either cannot be read, for instance while auto-review is
   switched off with its data kept, never a zero.
 - **Tune to this repo** (`t`, `alt+t`, `home_tune`) runs Setup: the chat's
@@ -136,7 +137,7 @@ host's login is never copied there.
 
 The wizard takes a machine with Docker to a working installation whose first
 review you have watched happen. It is an interactive session: a pi agent talks
-you through what the system is *while building it*, and every act it performs is
+you through what the system is _while building it_, and every act it performs is
 a named, deterministic tool whose result you see. The agent never improvises a
 shell command; the tools do the work, and the agent reads their output back to
 you honestly, red checks included.
@@ -171,8 +172,8 @@ wizard composes exactly those tools rather than replacing them.
   route needs a GitHub account that can create a GitHub App and install it on
   the repository you want reviewed.
 - **On the server route only**: a Linux machine you already reach as `ssh
-  <alias>`, with passwordless sudo there, and `ansible-playbook` installed on
-  *your* machine — the deploy is an Ansible run from here, over your ssh.
+<alias>`, with passwordless sudo there, and `ansible-playbook` installed on
+  _your_ machine — the deploy is an Ansible run from here, over your ssh.
 
 The steps run inside the home, on its own pi at the pinned version
 (`config.toml [pi]`, which the image carries and checks at every start), and on
@@ -217,8 +218,8 @@ input; nothing asks you for what a step cannot take.
 Nineteen steps, in this order. Three are specific to the server route and one
 to the laptop route; the rest run on both, over whichever transport your
 topology chose. The GitHub question splits the list a second way: your own
-account (`user`) runs step 33, a GitHub App (`app`) runs steps 40 and 65 — once
-it is answered, exactly one of 33 and 40 is enabled.
+account (`user`) runs step 33, a GitHub App (`app`) runs steps 40 and 65. Step
+33 stays enabled on both routes, since it is where the route is switched.
 
 | # | step | route |
 |---|---|---|
@@ -226,7 +227,7 @@ it is answered, exactly one of 33 and 40 is enabled.
 | 20 | topology — where the reviewer lives | both |
 | 22 | ssh preflight | server |
 | 30 | model credential | both |
-| 33 | GitHub: your own account (the default), or an App | own account |
+| 33 | GitHub: your own account (the default), or an App | both |
 | 35 | interview and `config.toml` | both |
 | 36 | escalation (optional, off by default) | both |
 | 38 | memory embeddings: local by default | both |
@@ -254,12 +255,13 @@ older one is noted, not refused),
 `docker --version` and `docker compose version`, asks the registry whether the
 release image can be pulled, and captures your user id. The uid matters: the
 containers run as it, so they can read the 0600 files you own in the secrets
-directory. If you change user between here and the bring-up, this step goes red
-again on the next verification.
+directory. Root (uid 0) is refused: a daemon started as root drops to its own run
+uid, which cannot read the files root owns. If you change user between here and
+the bring-up, this step goes red again on the next verification.
 
 The registry question is a note, not a failure: an image it cannot reach (most
-often a `QCR_VERSION` no release carries) shows up here with its fix, but only the laptop route pulls the image — the server route
-builds on the server — and preflight runs before you have chosen. Bring-up's pull
+often a `QCR_VERSION` no release carries) shows up here with its fix, but only the laptop route pulls the image from this
+machine — the server route pulls it on the server, at its deploy — and preflight runs before you have chosen. Bring-up's pull
 is the hard gate and carries the same fix.
 
 Where the wizard runs inside the image there is no Docker, and never will be
@@ -321,11 +323,13 @@ anything**, that sudo on that machine needs no password, and that
 `ansible-playbook` is installed here.
 
 The one worth understanding: a passphrase-protected key with no agent does not
-fail, it *prompts* — and a prompt inside a deploy is an invisible hang. Every
+fail, it _prompts_ — and a prompt inside a deploy is an invisible hang. Every
 ssh the wizard runs carries `-o BatchMode=yes`, so it fails in the open instead.
 When your agent is empty this step hands you the exact `ssh-add` line to run
 **in your own shell**; the passphrase prompt belongs to your terminal and the
-wizard will never try to type into it.
+wizard will never try to type into it. With no agent at all, the line starts
+one first, and that agent is reachable only from the shell that started it, so
+you start `qcr` again from that shell before running the step again.
 
 Passwordless sudo matters for the same reason: the deploy installs packages and
 runs Docker as root on that machine, and a sudo password prompt would hang it
@@ -362,7 +366,7 @@ way in for the login the daemon actually reads:
 - **a daemon with a pi home of its own** (the server route, or a stack brought
   up without the shared login): the one `docker exec` line that runs the
   image's `login` mode there. That login lands on the container's
-  *persistent* pi-home volume, so a container recreate does not cost it;
+  _persistent_ pi-home volume, so a container recreate does not cost it;
 - **a key instead of a login:** a file `model-env/<ENV_NAME>` in the secrets
   dir, named for the environment variable the provider documents.
 
@@ -410,33 +414,69 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
   (from the `gh` this shell resolves; `GH_TOKEN` / `GITHUB_TOKEN` when there is
   no gh), `GET /user` to prove it and name your login, then
   `<secrets>/github_token` written atomically, `0600`, the token alone. The
-  login and the token's kind (`ghu_`/`gho_`/`ghp_`/`github_pat_`) are shown;
-  the token never is.
+  file is written only once the repository, label and config checks below
+  have passed: the daemon reads it, so a run that stops short leaves the
+  token it runs on as it was. The login and the token's kind
+  (`ghu_`/`gho_`/`ghp_`/`github_pat_`) are shown; the token never is.
 - **the refresh** — a user crontab entry every 20 minutes, marked
-  `# qcr github-token sync` (a re-run replaces it), running absolute `node` and
-  `cli.js` with `--gh <the gh this wizard found>` and `--secrets-dir`, because
-  cron's `PATH` is not yours (on Boxes the signed-in gh is the broker wrapper
-  in `/usr/local/bin`, and the `/usr/bin/gh` beside it has no login). Boxes'
+  `# qcr github-token sync` (a re-run replaces it; each secrets dir, so each
+  install, keeps its own), running absolute `node` and the built bin's front
+  door, `dist/src/qcrbin.js` (it runs the refresh without the state database's
+  SQLite driver, which an install can lack), with
+  `--gh <the gh this wizard found>`, `--login <your login>`, on the server
+  route `--push <your ssh alias>`, and `--secrets-dir`, because cron's `PATH`
+  is not yours (on Boxes the signed-in
+  gh is the broker wrapper in `/usr/local/bin`, and the `/usr/bin/gh` beside
+  it has no login). The refresh writes that login's token or nothing: if gh is
+  later switched to another account, the reviewer keeps its own token and the
+  refresh says which account it found. Boxes'
   gh hands out an 8-hour `ghu_` token, so there the refresh is what keeps the
   reviewer signed in; a `gho_`/`ghp_` token does not expire. A machine with no
-  `crontab` gets the manual command and a plain statement of what lapses.
+  `crontab` gets the manual command and a plain statement of what lapses, and
+  so does a token read from `GH_TOKEN` / `GITHUB_TOKEN`: a scheduled job does
+  not see the variable, so no entry is installed.
 - **the repository** — call the step with `repo` (`owner/name` or its GitHub
   URL); with none, it lists the 15 repositories your account pushed to most
-  recently. `GET /repos/{owner}/{repo}` proves your account can read it, which
-  is enough to review and comment.
+  recently. `GET /repos/{owner}/{repo}` proves your account can read it. A
+  `repo` that does not parse is refused as given, never swapped for an earlier
+  answer.
 - **the labels** — the three trigger labels of [step 40](#40--github-app-create-install-label),
   created the same way, with your token, when your account may manage labels
   (triage or better). Otherwise they are skipped with the reason: nothing needs
   them for the first review.
 - **the config** — `[github] auth = "user"`, `bot_login = "<your login>"`,
   `app_slug = ""` and `[ingress] shape = "polling"`. No App secrets exist on this
-  route.
+  route. The edits are parsed back before they are written: a result the TOML
+  parser refuses is never written, and a `config.toml` that exists but cannot
+  be read is refused, never replaced by the template.
+
+On the server route the daemon reads its own copy of the token file, the one
+`vm_deploy` in mode `provision` shipped. The refresh keeps that copy current:
+after it has proven a token and written this machine's file, it ships the same
+token to the server (`--push <alias>`) as
+`ssh -o BatchMode=yes <alias> sudo -n sh -c …`, with the token on ssh's stdin,
+never on a command line. On the server the push replaces only the file the
+deploy placed, `<sandbox_root>/secrets/github_token` (`SANDBOX_ROOT` from the
+run spec provision installed, `/etc/qcr/update.conf`), keeping its owner and
+mode; a server the deploy never shipped a token to is refused, because
+provision ships the first copy. Cron runs without your ssh agent, so the alias
+needs a key ssh can use on its own; a push that fails makes the refresh's line
+a ✗ and its exit 1. The step's verification asks the daemon's container, with
+`qcr github-token check`, whether that copy signs in and as whom; when it does
+not, it names the refresh command, which pushes at once and says why a push
+fails, and `vm_deploy` in mode `provision` still ships it. An entry installed
+before the push existed does not ship it, so verification calls it stale until
+this step runs again.
 
 **`app` — a GitHub App.** The step records the answer; steps 40 and 65 do the
 rest.
 
-You can switch later by running the step again with the other answer. Nothing
-is deleted either way: an App's secrets and your token file stay where they are.
+You can switch later by running the step again with the other answer: the step
+stays available on both routes. Nothing is deleted either way: an App's secrets
+and your token file stay where they are. Switching to an App leaves
+`config.toml` on your account, so the daemon keeps a credential it can use,
+until the App exists: `app_slug_reconcile` then moves `auth`, `app_slug` and
+`bot_login` together and restarts the daemon.
 
 ### 35 — The interview, and `config.toml`
 
@@ -452,7 +492,9 @@ when your ingress does not assign one itself.
 Derived, never asked: the bot login (`<app_slug>[bot]`), the clone directory,
 the secrets directory, the end-of-day and Slack timezones (they cascade off
 `[ops] timezone`, so you state your day once), the backfill identity, the defect
-sink, the companion's repo dir, and the escalation-mention fallback.
+sink, the companion's repo dir, and the escalation-mention fallback. A cascade is
+a default: a timezone you set in `[eod]` or `[slack.policy]`, or a `[backfill]`
+key, is yours, and the step neither rewrites nor flags it.
 
 Three properties worth knowing:
 
@@ -482,7 +524,7 @@ is **not** "send the hard ones to a human". The reviewer decides every pull
 request itself, on the merits, and posts a verdict — that never changes, and
 there is no setting here that makes a review wait for a person. What escalation
 adds is a **note beside that verdict**: an @-mention of one named person,
-pointing them at *one thing* — this file and these lines, this migration, this
+pointing them at _one thing_ — this file and these lines, this migration, this
 decision — with the question spelled out. It is a `[check this]` item with a
 name on it.
 
@@ -503,10 +545,10 @@ Two optional answers:
 - `shape` — `comment` (the default) posts the note. `review_request` **also**
   puts the pull request in that person's review-requested queue. Be aware of
   what you are choosing: GitHub words that queue entry "review this pull
-  request", which is exactly what is *not* being asked, so the note is still
+  request", which is exactly what is _not_ being asked, so the note is still
   posted alongside it and says so explicitly. `comment` is the shape that
   matches the intent.
-- `session_judgement` — may the reviewer *also* escalate on its own judgement?
+- `session_judgement` — may the reviewer _also_ escalate on its own judgement?
   Off by default. With it on it is still bounded to the same `targets`: a
   session that names anyone else is dropped by the daemon, not argued with.
 
@@ -578,7 +620,7 @@ tunnel on this computer, the named tunnel on a server.
 **`quick` — Cloudflare quick tunnel. No account, nothing to sign up for.**
 
 - No account, no credential, no DNS: it works within seconds of `docker compose
-  up`.
+up`.
 - The `*.trycloudflare.com` hostname **rotates** on every tunnel restart — and
   the daemon re-points the App's webhook URL itself, so this costs you nothing
   to operate.
@@ -597,7 +639,7 @@ tunnel on this computer, the named tunnel on a server.
   exhaust that; the paid tier lifts it.
 - Without a reserved domain the hostname still rotates, and the same self-heal
   covers it.
-- The authtoken lives in a *file* in your secrets dir, never on a command line:
+- The authtoken lives in a _file_ in your secrets dir, never on a command line:
   `<secrets>/ngrok_authtoken`.
 
 **`named` — your own Cloudflare tunnel, on your own domain.**
@@ -614,7 +656,7 @@ tunnel on this computer, the named tunnel on a server.
 
 - Nothing to install, nothing reachable from the internet: the daemon only makes
   outbound calls.
-- The reconcile poll becomes the *only* trigger path, so a review starts up to
+- The reconcile poll becomes the _only_ trigger path, so a review starts up to
   one poll interval late (`[daemon] poll_interval_s`, 300s by default).
 - What degrades, plainly: author replies do not route to the PR's session (the
   ping-pong path is webhook-driven), the `[feedback]` tuning loop never sees a
@@ -628,9 +670,20 @@ tunnel on this computer, the named tunnel on a server.
   `sudo systemctl disable --now cloudflared` if it is yours.
 
 The step writes the `[ingress]` block in `config.toml`, `[server] hostname` when
-you gave one, and `COMPOSE_PROFILES` in the project's `.env`. It never accepts a
-token as an argument: for `ngrok` and `named` it checks the secrets file exists
-and tells you the `umask 077` line (or `deploy/collect-secrets.sh`) to create it.
+you gave one (adding the `[server]` table if your file has none), and
+`COMPOSE_PROFILES` in the project's `.env`. For `ngrok`, an empty hostname means
+no reserved domain and drops one you chose before. It never accepts a token as an
+argument: for `ngrok` and `named` it checks the secrets file exists, and while it
+does not, the step writes nothing and tells you the `umask 077` line (or
+`deploy/collect-secrets.sh`) to create it. Under `[github] auth = "user"` in
+`config.toml` it refuses every shape but polling, whatever the checklist recorded.
+
+When the stack already runs on this computer, the step restarts the daemon,
+stops the tunnel sidecar of the shape you left and starts the one you picked; it
+is not done until both happened. On a server, a named tunnel is the
+`cloudflared` host service, which only `provision` installs: when the server
+runs without it, the step says to run `vm_inventory` and then `vm_deploy` with
+mode `provision`.
 
 Note that re-running this step replaces the whole `[ingress]` section body, so
 hand-tuned `debounce_ms` / `sweep_interval_s` values go back to their defaults.
@@ -664,7 +717,9 @@ forwards a public https origin to the box's `127.0.0.1:8788`), set
 manifest's redirect URL becomes `<origin>/manifest-callback`, the listener
 admits the proxy's Host header beside loopback, and it binds port 8788
 strictly: a busy port is a clear refusal, never a silent move to a port the
-proxy does not forward.
+proxy does not forward. The proxy forwards anyone who reaches it, so the page
+answers only the link the wizard prints, which carries a key for this run
+(`page_key`); anyone else gets a refusal, never the page or its state token.
 
 GitHub redirects back to the wizard with a one-time code, which it exchanges for
 the App id, private key and webhook secret — **the only moment GitHub ever
@@ -677,11 +732,11 @@ Then you click Install on your repo. The wizard verifies it through the App's
 own installation listing, checks that the repository is among the selected ones,
 and creates the three labels:
 
-| role | name | colour |
-|---|---|---|
-| trigger | `AI review requested` | blue |
+| role        | name                    | colour |
+| ----------- | ----------------------- | ------ |
+| trigger     | `AI review requested`   | blue   |
 | in progress | `AI review in progress` | yellow |
-| reviewed | `Automatic Review` | green |
+| reviewed    | `Automatic Review`      | green  |
 
 Those are the shipped defaults. The names come from **your** `config.toml`
 (`[github] trigger_label` and its two siblings, recorded by the interview at
@@ -698,13 +753,13 @@ Two things that trip people up:
   A rejected exchange is not a lost App: run the step again and it serves a
   fresh page with a fresh code. Nothing was written.
 - **Organization Apps need an owner's approval for `members: read`** — and that
-  approval is *deferrable*. It only powers the optional review-team trigger. The
+  approval is _deferrable_. It only powers the optional review-team trigger. The
   label trigger, which is the default way to ask for a review, works fully
   without it, so onboarding never waits for an org owner.
 
 Re-running the step never creates a second App: with valid credentials already
 in place it verifies the existing one instead. The only repository write it ever
-makes is creating those label *definitions* — it never applies a label to a PR,
+makes is creating those label _definitions_ — it never applies a label to a PR,
 never posts a review, never pushes a branch.
 
 ### 60 and 72 — Memory, in two phases
@@ -713,11 +768,11 @@ Memory is what lets the reviewer remember what it learned about your repo across
 pull requests. Three keys make it work, and **where each one lives is a security
 boundary**:
 
-| key | the secrets dir (the daemon's, read-only in its container) | the operator key file (yours) |
-|---|---|---|
-| root | `openviking_root_key` | never |
-| reviewer | `openviking_reviewer_key` | `OPENVIKING_REVIEWER_KEY` |
-| companion | **never** | `OPENVIKING_API_KEY` and `OPENVIKING_COMPANION_KEY` |
+| key       | the secrets dir (the daemon's, read-only in its container) | the operator key file (yours)                       |
+| --------- | ---------------------------------------------------------- | --------------------------------------------------- |
+| root      | `openviking_root_key`                                      | never                                               |
+| reviewer  | `openviking_reviewer_key`                                  | `OPENVIKING_REVIEWER_KEY`                           |
+| companion | **never**                                                  | `OPENVIKING_API_KEY` and `OPENVIKING_COMPANION_KEY` |
 
 The reviewer key is what the daemon and every review session hold, and the
 server confines it to the reviewer's namespace. The companion key is yours; it
@@ -725,10 +780,10 @@ must never reach the daemon host, because the container mounts the whole secrets
 directory read-only and a review session could read it there.
 
 **The step is two-phase, and the first phase ending red is expected.** The root
-key can be minted offline and must exist *before* the daemon boots, because the
+key can be minted offline and must exist _before_ the daemon boots, because the
 entrypoint renders it into the server's configuration — without it the memory
 engine degrades to a mode with no per-user confinement at all. The two user keys
-can only be issued *by a running server*. So step 60 places the root key, says
+can only be issued _by a running server_. So step 60 places the root key, says
 so plainly, and step 72 — after bring-up — mints the user keys, places them, and
 proves the confinement with the four-cell matrix. An inconclusive matrix row
 fails: a probe that cannot tell reach from refusal is never a pass.
@@ -747,7 +802,7 @@ key itself — and stays red, naming the provision, until they match.
 
 Nothing is ever re-issued. A key that already exists is read back and
 redistributed; a rotation would orphan every copy already handed out, so a file
-holding a *different* value is reported as a conflict and left alone.
+holding a _different_ value is reported as a conflict and left alone.
 
 **Declining memory is a supported answer, and the step tells the daemon.** The
 reviewer then runs memory-less: rounds still run and are never blocked or
@@ -756,7 +811,11 @@ end-of-day curator and the `[feedback]` sink have nowhere to write. Declining
 mints and places nothing; its one write is `[openviking] enabled = false` in
 config.toml — the daemon's word for "off" — so memory health reports "not
 monitored" and raises nothing (on the server route it ships with the next
-release). Configuring memory later switches it back on. The difference
+release). Configuring memory later switches it back on, and on this computer
+also points the daemon at the compose memory service (`endpoint = "remote"`,
+`host = "memory"`). Either switch restarts the daemon; until that restart is
+confirmed, `state/onboarding/memory.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red and the next run restarts it. The difference
 matters: with memory left ON and no reviewer key, a missing key is what it is —
 a credential failure — and memory health treats it as one: every
 round prompt carries a short `MEMORY UNAVAILABLE THIS ROUND` note (the session
@@ -783,10 +842,11 @@ set it yourself for them to find the relocated file.
 Your App's slug is only settled once the App exists: GitHub makes the name
 globally unique, and you can rename it on GitHub's own page afterwards. The
 config was filled before that. This step asks the App itself (`GET /app` with an
-App JWT) and corrects `[github] app_slug` and `bot_login` to match.
+App JWT) and corrects `[github] app_slug` and `bot_login` to match. On a
+switch from your own account it also sets `[github] auth = "app"`.
 
 It matters more than it looks. `bot_login` is how the reviewer recognises its
-own reviews and comments — and a wrong one fails *silently*: the posting guard
+own reviews and comments — and a wrong one fails _silently_: the posting guard
 reads the bot's own review as a human approval, the ping-pong path mistakes its
 own comments for the author's, and nothing else in the system checks it.
 
@@ -800,7 +860,15 @@ from answers you have already given: the ssh alias, the login user your ssh
 config resolves, and whether the playbook should install the cloudflared service
 (yes for the named tunnel, no for every other ingress shape, in which case you
 front the daemon's port yourself). It also points the operator TUI at that
-machine (`[tui] target = "ssh"`, `[tui] ssh_host`).
+machine and the containers the deploy creates there (`[tui] target = "ssh"`,
+`[tui] ssh_host`, `[tui] container`, `[tui] memory_container`), and the daemon
+at the memory sidecar the deploy runs (`[openviking] endpoint = "remote"` with
+`host = "quickreview-memory"`, which `scripts/deploy.sh` requires of every
+release, with memory on or off).
+
+The deploy targets the inventory's first host, and a release goes to
+`$QC_VM_HOST` instead when it is set. The wizard checks the recorded alias over
+ssh, so it refuses to deploy while either one names another host.
 
 `cloudflared_enabled` is written as a host var in the inventory rather than as
 an override, because inventory host vars outrank the tracked `group_vars`, and a
@@ -813,7 +881,10 @@ release both images are pinned to), `QCR_UID`, `COMPOSE_PROFILES`, the config
 home, the secrets dir and the memory embedder's knobs into the project's
 `.env`, and `[openviking] endpoint = "remote"` with `host = "memory"` into
 `config.toml` (the daemon probes the memory service this stack runs; memory is
-a container of its own, not a process inside the daemon's). Then it runs
+a container of its own, not a process inside the daemon's). It also writes
+`QCR_CLONE_DIR`, the base clone's directory name, and refuses one the daemon
+already has under its app root (`wt`, `login`, `dist`, …), as `scripts/deploy.sh`
+does on the server route; `[github] clone_dir` sets a free one. Then it runs
 `docker compose --project-directory <root> [--profile <p>] pull --ignore-buildable`
 and `... up -d`, streaming every line. Nothing is built except the tunnel you
 chose, from a small wrapper over the vendor's image.
@@ -841,7 +912,7 @@ have run them and run the step again to see the stack up. The paths in that
 elsewhere. No secret is in any of it.
 
 Bring-up's own success bar is "the compose command succeeded and the daemon
-and memory containers are running". Whether the system *works* is step 74's
+and memory containers are running". Whether the system _works_ is step 74's
 question.
 
 ### 71 — Deploy to the server (server route)
@@ -853,6 +924,13 @@ packages, Docker, your secrets and the updater) followed by `release <version>`;
 later ones are `release <version>` alone, and you pass `provision` by name after
 changing the inventory's host settings or the secrets. A release needs the
 deploy manifest CI emitted for that version.
+
+Before the plan, the step makes step 68's memory correction again: `config.toml`
+names the server's memory sidecar (`[openviking] endpoint = "remote"`, `host` =
+the sidecar's container name, `quickreview-memory` unless the inventory sets
+`memory_container_name`). The script refuses a release without it, and an
+inventory written by hand never ran step 68. Like every config edit in the
+wizard, it never touches `dry_run`.
 
 The wizard passes no skip flag and no environment override — there is nowhere in
 the argv builder to put one — so the guided path gets byte-identically the
@@ -870,6 +948,11 @@ part on a small connection.
 
 After the deploy the wizard does not take the script's word for it — it asks
 Docker on that machine what is running.
+
+The script's post-deploy checks include a search with the reviewer's memory
+key. A first deploy has no such key on the server yet: only the running memory
+server can mint it (step 72), and the next `provision` ships it. Until then the
+script says the search was not checked, and the deploy passes.
 
 ### 74 — Verify the running system, in layers
 
@@ -936,7 +1019,7 @@ If nothing happens it stops waiting and tells you what to check, in order: that
 the label is exactly the configured one (a near-miss looks like nothing
 happening); that the PR is in the configured repo, open, and not authored by the
 App itself; that polling-only ingress means allowing one poll interval; then the
-verification step and the daemon's event log. If a round *failed*, the commonest
+verification step and the daemon's event log. If a round _failed_, the commonest
 first-install cause is the review session having no working model credential —
 attach to the session and a login prompt there is your answer.
 
@@ -946,13 +1029,15 @@ The last decision, and it is yours alone, made after setup: re-run the wizard
 and ask for it. It is offered only after a completed
 proof round, and the wizard re-checks that round against the daemon's own state
 store first: this is the one decision it will not make on the strength of a
-checklist file.
+checklist file. The round must still be there, finished, with the verdict you
+were shown; when the daemon answers and it is not, the recorded proof is set
+aside, so the next attempt runs a new proof round.
 
 What it reads out:
 
 > Right now `dry_run = true` in your config.toml. Everything runs — a labelled
 > PR starts a round, the lenses read the diff, the session writes a review — but
-> the single gate every GitHub write passes through records what it *would* have
+> the single gate every GitHub write passes through records what it _would_ have
 > done into `state/dryrun/` instead of doing it. Nothing this system has ever
 > done has reached your repository.
 >
@@ -967,14 +1052,20 @@ What it reads out:
 
 **Declining is a finished installation, not a failure.** Labelled PRs get
 reviewed, the reviewer learns, the TUI and the companion work, and every review
-lands in `state/dryrun/` for you to read. You can flip whenever you like.
+lands in `state/dryrun/` for you to read. You can flip whenever you like. A
+decline is recorded only when both `config.toml` and the running daemon (its
+`status.json`, the value it read at boot) say dry-run.
 
 Accepting takes the explicit phrase `GO LIVE` — not "yes", because a flip is
-worth a sentence. The wizard then writes the flag, loads the result with the
+worth a sentence. In a pi that loads the wizard's tool belt, the go-live tool
+asks you for that phrase itself, in a dialog; what the model passes does not
+count. The wizard then writes the flag, loads the result with the
 strict loader to prove it reads back false, restarts the daemon (on the server
 route that restart is `scripts/deploy.sh release <version>`, with all of its preflights
 intact — so a flip can fail for a reason that looks unrelated, like a dirty
-tree), and re-reads the flag from disk to confirm.
+tree), and re-reads the flag from disk to confirm. Until that restart is
+confirmed, `state/onboarding/golive.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red.
 
 This is the owner-only surface described in [docs/ownership.md](ownership.md):
 the wizard offers, the owner decides, and no other step in the wizard can move
@@ -984,9 +1075,11 @@ that flag as a side effect.
 
 When every step is done, the finish tool re-runs the **entire** verification
 checklist. Anything red comes back as the answer and the session does not exit —
-onboarding is never presented as finished while something is broken. All green
-and it marks the checklist complete, writes
-`state/companion/first-run.json` and closes itself.
+onboarding is never presented as finished while something is broken. Every
+required step green (an after-setup step never holds it up, and the result
+names any still open) and it marks the checklist complete, writes
+`state/companion/first-run.json` and closes itself; open the board with
+`qcr tui`.
 
 ### The companion's first-run interview
 

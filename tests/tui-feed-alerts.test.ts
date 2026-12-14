@@ -382,6 +382,44 @@ describe("AlertPolicy", () => {
     expect(p.decide(rec("notice", "a"))).toMatchObject({ action: "route" });
     expect(p.decide(rec("notice", "b"))).toMatchObject({ action: "route" });
   });
+
+  // The badge's fold counter is the DAY's: a cause that routes again after its
+  // window restarts the counter its status line shows, but the folds it
+  // already took stay in the day's total. MUTATION: sum each cause's window
+  // `folds` in totalFolds — red.
+  it("the day's fold total never drops when a cause starts another cooldown window", () => {
+    let t = new Date("2026-08-14T10:00:00Z");
+    const p = new AlertPolicy(20, () => t);
+    p.decide(rec("notice"));
+    t = new Date("2026-08-14T10:05:00Z");
+    p.decide(rec("notice"));
+    p.decide(rec("notice"));
+    expect(p.totalFolds()).toBe(2);
+    t = new Date("2026-08-14T10:25:00Z");
+    expect(p.decide(rec("notice"))).toEqual({ action: "route", bypass: false });
+    expect(p.totalFolds()).toBe(2);
+    t = new Date("2026-08-14T10:30:00Z");
+    expect(p.decide(rec("notice"))).toEqual({ action: "fold", count: 1 });
+    expect(p.totalFolds()).toBe(3);
+  });
+
+  it("a state file written before the day's fold total existed counts its window's folds", () => {
+    const t = new Date("2026-08-14T10:00:00Z");
+    const legacy: PolicyState = {
+      day: "2026-08-14",
+      causes: {
+        x: {
+          day: "2026-08-14",
+          lastAt: t.getTime(),
+          lastTier: "notice",
+          folds: 2,
+          bypassed: false,
+        },
+      },
+    };
+    const p = new AlertPolicy(20, () => t, { load: () => legacy, save: () => {} });
+    expect(p.totalFolds()).toBe(2);
+  });
 });
 
 // ---- consumer: routing per tier + malformed surfacing ----------------------
@@ -542,6 +580,46 @@ describe("AlertConsumer", () => {
     expect(f.badges.at(-1)).toEqual({ count: 0, folds: 0 });
   });
 
+  // Two TUIs on one alerts dir share one policy state file: each takes in what
+  // the other already decided before it decides, so neither save drops the
+  // other's causes and a cause the other just routed folds here.
+  // MUTATION: decide from this TUI's own memory alone — red.
+  it("two TUIs sharing the policy state keep each other's history and fold what the other routed", () => {
+    let t = new Date("2026-08-14T10:00:00Z");
+    let saved = "";
+    // The file round trip: each TUI reads its own copy of what is on disk.
+    const store: PolicyStore = {
+      load: () => (saved ? (JSON.parse(saved) as PolicyState) : undefined),
+      save: (st) => (saved = JSON.stringify(st)),
+    };
+    const alertFor = (cause: string) => ({
+      tier: "alert",
+      cause,
+      pr: null,
+      title: cause,
+      body: "b",
+      ts: "x",
+    });
+    const a = fakeSinks();
+    const b = fakeSinks();
+    const tuiA = new AlertConsumer(dir, new AlertPolicy(60, () => t, store), a.sinks, () => t);
+    const tuiB = new AlertConsumer(dir, new AlertPolicy(60, () => t, store), b.sinks, () => t);
+    dropAlert(dir, "a1.json", alertFor("daemon-stale"));
+    tuiA.scanOnce();
+    dropAlert(dir, "a2.json", alertFor("round-overdue"));
+    tuiB.scanOnce();
+    expect(Object.keys((JSON.parse(saved) as PolicyState).causes).sort()).toEqual([
+      "daemon-stale",
+      "round-overdue",
+    ]);
+    t = new Date("2026-08-14T10:05:00Z");
+    dropAlert(dir, "a3.json", alertFor("daemon-stale"));
+    tuiB.scanOnce();
+    expect(a.notified.map(([title]) => title)).toEqual(["daemon-stale"]);
+    expect(b.notified.map(([title]) => title)).toEqual(["round-overdue"]); // no second popup
+    expect(b.notices.at(-1)).toContain("×2");
+  });
+
   // Two TUIs read one alert before either moves it: only the one whose move
   // succeeded routes it. MUTATION: route after an ENOENT move — red.
   it("an alert another TUI moved first is not routed again here", () => {
@@ -700,6 +778,20 @@ describe("alert badge in the top bar", () => {
   it("has no zone when there is no alert", () => {
     expect(alertZone(baseView(), 120)).toBeUndefined();
   });
+
+  // A same-day restart restores today's count from the policy state but not
+  // the latest alert (that is never persisted): the badge shows the count it
+  // knows, and no title it does not. MUTATION: return "" from alertSegment
+  // whenever `latest` is absent — red.
+  it("a restored count with no latest alert still shows, with its click zone", () => {
+    const restored: AlertBadge = { count: 2, folds: 1 };
+    const view = { ...baseView(), alerts: restored };
+    const bar = stripAnsi(topBar(view, 120));
+    expect(bar).toContain("• 2 alerts today +1");
+    const zone = alertZone(view, 120)!;
+    expect(bar.slice(zone.x1 - 1, zone.x2)).toBe(stripAnsi(alertSegment(restored, false)));
+    expect(stripAnsi(alertSegment({ count: 1, folds: 0 }, false))).toBe("• 1 alert today");
+  });
 });
 
 function fakeStreams() {
@@ -828,6 +920,25 @@ describe("companion tab", () => {
     await h.close();
   });
 
+  // The bar paints what ⏎ does on this frame: while the alert owns it, its
+  // button names the companion — with no PR selected too, since ⏎ answers then
+  // as well. MUTATION: drop the `alertFocus` branch from boardKeys — the
+  // button is missing here (nothing selected), red.
+  it("while an alert owns ⏎, the bar's ⏎ button names the companion", async () => {
+    const h = harness();
+    const enter = () => h.app.liveKeys().bar.find((b) => b.key === "\r");
+    expect(enter()).toBeUndefined(); // nothing selected, no alert: ⏎ does nothing
+    h.app.setAlertBadge({
+      count: 1,
+      folds: 0,
+      latest: { tier: "alert", title: "t", cause: "c", pr: 5012, ts: "x" },
+    });
+    expect(enter()).toEqual({ key: "\r", label: "⏎ companion" });
+    h.s.type("\x1b"); // Esc acknowledges: ⏎ goes back to doing nothing here
+    expect(enter()).toBeUndefined();
+    await h.close();
+  });
+
   it("a folded repeat of an acknowledged alert does not take ⏎ back", async () => {
     const h = harness();
     // The consumer publishes ONE badge object; a fold bumps its counters and
@@ -916,6 +1027,52 @@ describe("companion tab", () => {
     await running;
   });
 
+  it("the operator's alert pipeline is wired at the first start whatever its outcome — the companion's channels only once it is up", async () => {
+    // MUTATION: wire the alerts only after a start that leaves the companion up — this fails.
+    // The daemon inbox alerts (anomalies, heartbeat, login, EOD) reach the
+    // operator through the status line, the badge and a desktop
+    // notification; none of that needs the companion, so a companion whose
+    // boot start failed must not take them down with it.
+    let up = false;
+    let attempts = 0;
+    const order: string[] = [];
+    const start = companionStarter({
+      start: async () => {
+        attempts++;
+        order.push(`start ${attempts}`);
+        if (attempts > 1) up = true;
+      },
+      up: () => up,
+      wire: async () => {
+        order.push("wire");
+      },
+      wireAlerts: async () => {
+        order.push("alerts");
+      },
+    });
+    await start(); // the boot start fails
+    expect(order).toEqual(["alerts", "start 1"]);
+    await start(); // the retry heals it
+    await start(); // a later start wires nothing again
+    expect(order).toEqual(["alerts", "start 1", "start 2", "wire", "start 3"]);
+  });
+
+  it("a failing alert wiring never keeps the companion from starting", async () => {
+    let started = 0;
+    const start = companionStarter({
+      start: async () => {
+        started++;
+      },
+      up: () => true,
+      wire: async () => {},
+      wireAlerts: async () => {
+        throw new Error("alerts exploded");
+      },
+    });
+    await start();
+    expect(started).toBe(1);
+  });
+
   it("a retry while the boot start is still in flight JOINS it — never a second start", async () => {
     // Two overlapping starts each run the day rollover: the loser kills the
     // winner's fresh conversation and queues a second day-open. The retry
@@ -954,6 +1111,19 @@ describe("companion tab", () => {
     expect(src).not.toMatch(/retry:\s*companionOn\s*\?\s*startCompanion\b/);
     expect(src.match(/wireCompanionChannels\(\)/g)).toHaveLength(1); // only inside the starter
     expect(src).toMatch(/if \(companionOn\) \{\s*await startAndWire\(\);/);
+    // The operator's alert pipeline rides the starter's own once-only slot,
+    // and lives in its own wiring, not the companion's.
+    expect(src.match(/wireAlertChannels\(\)/g)).toHaveLength(1);
+    expect(src).toMatch(/wireAlerts:\s*\(\)\s*=>\s*wireAlertChannels\(\)/);
+    const alertsAt = src.indexOf("const wireAlertChannels = async");
+    const companionAt = src.indexOf("const wireCompanionChannels = async");
+    const alertsEnd = src.indexOf("\n  };\n", alertsAt);
+    for (const piece of ["new InboxPuller(", "new AlertConsumer(", "maybeWritePiAuthAlert("]) {
+      const at = src.indexOf(piece);
+      expect(at).toBeGreaterThan(alertsAt);
+      expect(at).toBeLessThan(alertsEnd);
+    }
+    expect(companionAt).toBeGreaterThan(0);
   });
 
   it("⏎ on a failed companion runs retry and focuses the column once it heals", async () => {

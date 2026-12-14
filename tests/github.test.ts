@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig, type Config } from "../src/config.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
-import { GitHubAdapter } from "../src/github.js";
+import { COMPARE_FILES_CAP, GitHubAdapter, reviewCommentLine } from "../src/github.js";
 import {
   GitHubRequestError,
   IncompleteReadError,
@@ -205,6 +205,26 @@ describe("authoritative per-PR reads", () => {
     expect(await adapter.getRequestedReviewers(12)).toEqual({
       users: ["mhale"],
       teams: ["review"],
+    });
+  });
+
+  it("getPr carries GitHub's merge time when the PR merged", async () => {
+    const { adapter } = build(() => ({
+      number: 12,
+      title: "T",
+      user: { login: "alice" },
+      head: { sha: "abc" },
+      base: { ref: "master" },
+      updated_at: "2026-08-13T10:00:00Z",
+      state: "closed",
+      draft: false,
+      merged: true,
+      merged_at: "2026-08-13T09:58:00Z",
+      labels: [],
+    }));
+    expect(await adapter.getPr(12)).toMatchObject({
+      merged: true,
+      merged_at: "2026-08-13T09:58:00Z",
     });
   });
 
@@ -411,6 +431,36 @@ describe("mutations in dry-run", () => {
     const out = await adapter.removeLabel(3, "AI review in progress");
     expect(out.executed).toBe(false);
     expect(out.response).toMatchObject({ already_absent: "AI review in progress" });
+  });
+
+  // MUTATION: drop the method/path check in removeLabel's catch — the
+  // credential's 404 (an App whose installation is gone) reads as a label
+  // already off the PR, and nothing was ever sent.
+  it("a 404 from minting the credential is a failure, not an absent label: no DELETE was sent", async () => {
+    const calls: string[] = [];
+    const fetchFn = (async (url: string | URL) => {
+      calls.push(String(url));
+      return { ok: true, status: 204, json: async () => ({}), text: async () => "" } as Response;
+    }) as unknown as FetchFn;
+    const goneInstall = {
+      appJwt: () => "jwt.fake.token",
+      installationToken: async () => {
+        throw new GitHubRequestError(
+          "POST",
+          "/app/installations/9/access_tokens",
+          404,
+          '{"message":"Not Found","status":"404"}',
+        );
+      },
+      invalidate: () => {},
+    } as unknown as TokenMinter;
+    let adapter!: GitHubAdapter;
+    const gate = new MutationGate(false, dryrunDir, (intent) => adapter.executeMutation(intent));
+    adapter = new GitHubAdapter(cfg, goneInstall, gate, fetchFn, "https://api.github.com", INSTANT);
+    await expect(adapter.removeLabel(3, "AI review in progress")).rejects.toThrow(
+      /access_tokens → 404/,
+    );
+    expect(calls).toEqual([]);
   });
 
   it("still throws non-404 remove_label failures (live mode)", async () => {
@@ -1234,6 +1284,28 @@ describe("filing command reconciliation", () => {
     const pr = build(() => [{ ...own, pull_request: {} }]);
     expect(await pr.adapter.findFiledItem("issue", marker)).toBeNull();
   });
+
+  // MUTATION: drop `creator=` from the issue listing — the read walks the
+  // whole repository's history, the 30-page bound ends it, and a filing
+  // whose marker sits on the first page is never recovered.
+  it("reads only our identity's issues, so other people's history cannot crowd the receipt out", async () => {
+    const unrelated = (page: number) =>
+      Array.from({ length: 100 }, (_, i) => ({
+        number: 10_000 - page * 100 - i,
+        user: { login: "someone-else" },
+        body: "an issue of the repository's own",
+      }));
+    const { adapter, calls } = build((url) => {
+      const q = new URL(url).searchParams;
+      if (q.get("creator") === cfg.github.bot_login) return [own];
+      const page = Number(q.get("page"));
+      return page === 1 ? [own, ...unrelated(page).slice(1)] : unrelated(page);
+    });
+    expect(await adapter.findFiledItem("issue", marker)).toBe(55);
+    const listed = new URL(calls[0]!.url).searchParams;
+    expect(listed.get("creator")).toBe(cfg.github.bot_login);
+    expect(listed.get("state")).toBe("all");
+  });
 });
 
 describe("complete GitHub evidence", () => {
@@ -1283,14 +1355,41 @@ describe("complete GitHub evidence", () => {
     const { adapter } = build(() => ({ total_count: 101, check_runs: [], statuses: [] }));
     await expect(adapter.listChecks("a")).rejects.toThrow(/incomplete|count/i);
   });
+  // A non-linear range is listed against the merge base: not the change
+  // between the two trees (`diverged`), yet a whole list of what it does
+  // name — the merge-base diff a PR's ownership is read from. Only GitHub's
+  // file cap makes the list a floor (`truncated`).
+  // MUTATION: flag a diverged compare `truncated` again — red.
   it.each(["behind", "diverged"])(
     "does not treat %s compare output as a complete two-head delta",
     async (status) => {
       const { adapter } = build(() => ({ status, files: [] }));
       const files = await adapter.compareFiles("approved-head", "rewritten-head");
-      expect(files.truncated).toBe(true);
+      expect(files.diverged).toBe(true);
+      expect(files.truncated).toBeUndefined();
     },
   );
+  it("flags only a compare at GitHub's file cap truncated", async () => {
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        filename: `f${i}.py`,
+        additions: 1,
+        deletions: 1,
+        status: "modified",
+      }));
+    const capped = await build(() => ({
+      status: "ahead",
+      files: rows(COMPARE_FILES_CAP),
+    })).adapter.compareFiles("a", "b");
+    expect(capped.truncated).toBe(true);
+    expect(capped.diverged).toBeUndefined();
+    const whole = await build(() => ({ status: "ahead", files: rows(3) })).adapter.compareFiles(
+      "a",
+      "b",
+    );
+    expect(whole.truncated).toBeUndefined();
+    expect(whole.diverged).toBeUndefined();
+  });
 });
 
 // `[github] auth = "user"` (person mode): the adapter runs on the person's
@@ -1696,5 +1795,21 @@ describe("listChecks on a moving snapshot", () => {
     expect(err).toBeInstanceOf(IncompleteReadError);
     expect(w.pages).toEqual([1, 2, 1, 2, 1, 2]);
     expect(w.sleeps).toEqual([2500, 2500]);
+  });
+});
+
+describe("reviewCommentLine", () => {
+  it("prefers the live line and falls back to the posted line once outdated", () => {
+    expect(reviewCommentLine(12, 9)).toBe(12);
+    expect(reviewCommentLine(null, 9)).toBe(9);
+    expect(reviewCommentLine(undefined, 9)).toBe(9);
+    expect(reviewCommentLine(null, null)).toBeNull();
+    expect(reviewCommentLine(undefined, undefined)).toBeNull();
+  });
+
+  it("is the one fallback rule: the webhook capture reads it, not its own", () => {
+    const capture = readFileSync(join(__dirname, "..", "src", "capture.ts"), "utf8");
+    expect(capture).toMatch(/reviewCommentLine\(num\(c\.line\)/);
+    expect(capture).not.toMatch(/num\(c\.line\) \?\? num\(c\.original_line\)/);
   });
 });

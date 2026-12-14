@@ -30,6 +30,7 @@ import {
   FeedbackMemoryPump,
   MEMORY_WRITE_BACKLOG_KIND,
   feedbackEntryName,
+  hostMemoryOffNote,
   legacyFeedbackEntry,
   ledgerFeedbackSignal,
   memoryEntryFor,
@@ -54,6 +55,7 @@ import {
 import { OpenVikingStore, entryFrom, sha256Prefixed } from "../src/openviking/store.js";
 import { importMemory } from "../src/memory/import.js";
 import { refOf } from "../src/memory/store.js";
+import { MEMORY_OFF_NO_DOCKER } from "../src/runhost.js";
 import { StateStore } from "../src/state.js";
 import { listedFileStat } from "./helpers/ov-listing.js";
 
@@ -339,6 +341,47 @@ describe("the client tells a busy 409 from a precondition 409", () => {
       expect(busyRetryDelay(retry, () => 0)).toBe(Math.round(step / 2));
       expect(busyRetryDelay(retry, () => 1)).toBe(step);
     }
+  });
+
+  // A foreground CLI write has nothing else on the event loop while it
+  // waits: an unref'd wait lets the process exit before the retry runs.
+  // MUTATION: `unref()` the default sleep's timer — this fails.
+  it("the default wait between busy retries keeps the process alive", async () => {
+    const server = new FakeServer();
+    server.dirs.add(`${ROOT}/events`);
+    server.busyNext = 1;
+    const timers: Array<{ ms: number | undefined; timer: { hasRef?: () => boolean } }> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      const timer = realSetTimeout(fn, ms);
+      timers.push({ ms, timer });
+      return timer;
+    }) as typeof setTimeout);
+    try {
+      const c = new OpenVikingClient({
+        baseUrl: BASE,
+        apiKey: KEY,
+        fetchFn: server.fetch,
+        busyRetry: { baseMs: 1, capMs: 1 },
+        random: () => 1,
+      });
+      const uri = `${ROOT}/events/a.md`;
+      const res = await c.batchWrite({
+        root_uri: `${ROOT}/events`,
+        operations: [{ uri, content: "x\n", precondition: { kind: "create_if_absent" } }],
+        wait: false,
+      });
+      expect(res.ok).toBe(true);
+      expect(server.files.get(uri)).toBe("x\n");
+    } finally {
+      spy.mockRestore();
+    }
+    const waits = timers.filter((t) => t.ms === 1);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]!.timer.hasRef?.()).toBe(true);
   });
 
   it("a busy mkdir is NOT a directory that exists (only the precondition 409 is)", async () => {
@@ -639,6 +682,137 @@ describe("a named note is created at exactly its address, or found there", () =>
     expect(res.ok).toBe(true);
     expect([...server.files.keys()][0]).toMatch(/\/experiences\/20261006T100000-[0-9a-f]{8}\.md$/);
   });
+
+  // MUTATION: take `unchanged` as success for an unnamed note too — the
+  // second note reports "already present" and one entry stands for two.
+  it("an unnamed note never takes identical bytes already at its address — it lands under a fresh name", async () => {
+    const first = await store.apply({ op: "note", text: "#x the same words" });
+    const second = await store.apply({ op: "note", text: "#x the same words" });
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.unchanged).toBeUndefined();
+    expect(second.uri).not.toBe(first.uri);
+    expect(server.files.size).toBe(2);
+  });
+
+  // MUTATION: return the failure of a write whose answer was lost as it
+  // stands — the note that landed reads as failed, and the unknown one names
+  // no address.
+  it("an unnamed note whose answer was lost is read back: landed, absent, or unknown at its address", async () => {
+    const storeOver = (fetchFn: HttpFetch) =>
+      new OpenVikingStore({
+        client: client(server, { fetchFn }).client,
+        now: () => new Date("2026-10-06T10:00:00Z"),
+      });
+    const isBatch = (url: string) => new URL(url).pathname === "/api/v1/content/batch-write";
+    const badGateway = () =>
+      json(502, { status: "error", error: { code: "BAD_GATEWAY", message: "forward dropped it" } });
+
+    // It committed, and the answer was lost.
+    let lose = true;
+    const losing: HttpFetch = async (url, init) => {
+      if (!lose || !isBatch(url)) return server.fetch(url, init);
+      lose = false;
+      await server.fetch(url, init);
+      const e = new Error("The operation was aborted due to timeout");
+      e.name = "TimeoutError";
+      throw e;
+    };
+    const landed = await storeOver(losing).apply({ op: "note", text: "#x a lost answer" });
+    expect(landed).toMatchObject({ ok: true, uri: [...server.files.keys()][0] });
+    expect(landed.message).toMatch(/a re-read confirmed it/);
+    expect(server.files.size).toBe(1);
+
+    // It did not commit, and the read-back says so.
+    const dropping: HttpFetch = (url, init) =>
+      isBatch(url) ? badGateway() : server.fetch(url, init);
+    const absent = await storeOver(dropping).apply({ op: "note", text: "#x never written" });
+    expect(absent.ok).toBe(false);
+    expect(absent.message).toMatch(
+      /experiences\/20261006T100000-[0-9a-f]{8}\.md was read back absent: nothing was written/,
+    );
+
+    // It did not commit, and the read-back fails too: unknown, at its address.
+    const blind: HttpFetch = (url, init) =>
+      isBatch(url) || new URL(url).pathname === "/api/v1/content/read"
+        ? badGateway()
+        : server.fetch(url, init);
+    const unknown = await storeOver(blind).apply({ op: "note", text: "#x nobody knows" });
+    expect(unknown.ok).toBe(false);
+    expect(unknown.message).toMatch(
+      /the outcome is unknown: experiences\/20261006T100000-[0-9a-f]{8}\.md could not be confirmed/,
+    );
+    expect(server.files.size).toBe(1);
+  });
+
+  // The same read-back for an edit, the write beside it.
+  // MUTATION: return an edit's failure as it stands — the edit that landed
+  // reads as failed.
+  it("an edit whose answer was lost is read back: landed, absent, or unknown", async () => {
+    const storeOver = (fetchFn: HttpFetch) =>
+      new OpenVikingStore({
+        client: client(server, { fetchFn }).client,
+        now: () => new Date("2026-10-06T10:00:00Z"),
+      });
+    const isBatch = (url: string) => new URL(url).pathname === "/api/v1/content/batch-write";
+    const badGateway = () =>
+      json(502, { status: "error", error: { code: "BAD_GATEWAY", message: "forward dropped it" } });
+    expect((await store.apply({ op: "note", text: "#x first words" })).ok).toBe(true);
+    // A fresh store per read: `store` caches its sweep under the fixed clock.
+    const current = async () => refOf((await storeOver(server.fetch).read())[0]!);
+
+    // It committed, and the answer was lost.
+    let lose = true;
+    const losing: HttpFetch = async (url, init) => {
+      if (!lose || !isBatch(url)) return server.fetch(url, init);
+      lose = false;
+      await server.fetch(url, init);
+      const e = new Error("The operation was aborted due to timeout");
+      e.name = "TimeoutError";
+      throw e;
+    };
+    const landed = await storeOver(losing).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x second words",
+    });
+    expect(landed.ok).toBe(true);
+    expect(landed.message).toMatch(/a re-read confirmed it/);
+    expect([...server.files.values()]).toEqual(["#x second words\n"]);
+
+    // It did not commit, and the read-back says so.
+    const dropping: HttpFetch = (url, init) =>
+      isBatch(url) ? badGateway() : server.fetch(url, init);
+    const absent = await storeOver(dropping).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x third words",
+    });
+    expect(absent.ok).toBe(false);
+    expect(absent.message).toMatch(/still holds the bytes you read: nothing was written/);
+
+    // It did not commit, and the read-back fails too.
+    let wrote = false;
+    const blind: HttpFetch = (url, init) => {
+      if (isBatch(url)) {
+        wrote = true;
+        return badGateway();
+      }
+      return wrote && new URL(url).pathname === "/api/v1/content/read"
+        ? badGateway()
+        : server.fetch(url, init);
+    };
+    const unknown = await storeOver(blind).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x fourth words",
+    });
+    expect(unknown.ok).toBe(false);
+    expect(unknown.message).toMatch(
+      /the outcome is unknown: experiences\/\S+ could not be confirmed/,
+    );
+    expect([...server.files.values()]).toEqual(["#x second words\n"]);
+  });
 });
 
 // ---- 3. the ledger records what memory owes ----------------------------------
@@ -762,6 +936,64 @@ describe("feedback_signals records the memory write (memory_state/attempts/last_
     expect(r.memory_state).toBe("skipped");
     expect(r.memory_last_error).toContain("enabled = false");
     expect(store.feedbackMemoryBacklog().pending).toBe(0);
+  });
+
+  // A host with no Docker switches memory off for its boot while the config
+  // still says `[openviking] enabled = true` (src/runhost.ts): the row is
+  // skipped the same way, and its note says why — never "enabled = false".
+  // MUTATION: drop `memoryOffNote` from the engine's ledgerFeedbackSignal
+  // call — this fails.
+  it("memory off on this host (no Docker) ledgers `skipped` with the host's reason", async () => {
+    const memory = new FakeMemory();
+    const note = hostMemoryOffNote(MEMORY_OFF_NO_DOCKER);
+    const engine = new FeedbackEngine({
+      store,
+      timezone: TZ,
+      rebuildAgents: vi.fn(),
+      memory,
+      memoryEnabled: false,
+      memoryOffNote: note,
+    });
+    await engine.ingest(comment(9));
+    expect(memory.applied).toEqual([]);
+    const r = store.feedbackSignalsSince("")[0]!;
+    expect(r.memory_state).toBe("skipped");
+    expect(r.memory_last_error).toBe(note);
+    expect(note).toContain("no Docker");
+    expect(note).toContain("[openviking] enabled = true");
+    expect(note).not.toContain("enabled = false");
+    // the pre-engine ledger says the same
+    const early = ledgerFeedbackSignal(store, comment(10), {
+      timezone: TZ,
+      memoryEnabled: false,
+      memoryOffNote: note,
+    });
+    expect(early.row).toMatchObject({ memory_state: "skipped", memory_last_error: note });
+  });
+
+  // Memory configured on but not openable this boot (a failed boot
+  // migration) is an outage, not the operator's off: the signal stays OWED
+  // for a later clean boot's pump, and nothing touches the store now.
+  // MUTATION: drop the `memoryWritable` check in FeedbackEngine.ingest —
+  // the store is written this boot and this fails.
+  it("memory unavailable for this boot ledgers the row OWED and writes nothing now — a clean boot's pump writes it", async () => {
+    const memory = new FakeMemory();
+    const engine = new FeedbackEngine({
+      store,
+      timezone: TZ,
+      rebuildAgents: vi.fn(),
+      memory,
+      memoryEnabled: true,
+      memoryWritable: false,
+    });
+    await engine.ingest(comment(9));
+    expect(memory.applied).toEqual([]);
+    expect(store.feedbackSignalsSince("")[0]).toMatchObject({
+      memory_state: "pending",
+      memory_attempts: 0,
+    });
+    const pump = new FeedbackMemoryPump({ store, memory, healthy: () => true, wake: vi.fn() });
+    expect(await pump.tick()).toMatchObject({ written: 1, pending: 0 });
   });
 
   it("only a PENDING row moves — a late answer cannot undo a settled one", () => {
@@ -923,10 +1155,35 @@ describe("a signal received before the engine is ready ends up written", () => {
     expect(wire).not.toContain("signal before engine ready — dropped");
     expect(wire).toMatch(/if \(!feedback\) \{[\s\S]*?ledgerFeedbackSignal\(daemon\.store, e,/);
     // Memory switched off: the boot-gap row is `skipped`, never owed to a
-    // pump that does not exist.
+    // pump that does not exist. Memory configured on but unavailable for this
+    // boot (a failed boot migration folds `enabled` off) still owes it.
+    // MUTATION: compute feedbackMemoryOwed from `cfg.openviking.enabled`
+    // alone — the first expectation fails.
     expect(wire).toMatch(
-      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: cfg\.openviking\.enabled,/,
+      /const feedbackMemoryOwed = cfg\.openviking\.enabled \|\| parts\.memoryBootFailure !== undefined;/,
     );
+    expect(wire).toMatch(
+      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: feedbackMemoryOwed,/,
+    );
+    // The engine: owed as the ledger says, written only by a boot that can
+    // open memory; and the close paths ledger by the same answer.
+    expect(wire).toMatch(
+      /new FeedbackEngine\(\{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryWritable: cfg\.openviking\.enabled,/,
+    );
+    expect(wire).toMatch(/createDaemon\(\{[^}]*?feedbackMemoryOwed,/);
+    // A host that switched memory off (no Docker) says why on every skipped
+    // row — the config still reads enabled = true there.
+    // MUTATION: compute feedbackMemoryOffNote as undefined — this fails.
+    expect(wire).toMatch(
+      /const feedbackMemoryOffNote =\s*parts\.memoryOff !== undefined \? hostMemoryOffNote\(parts\.memoryOff\) : undefined;/,
+    );
+    expect(wire).toMatch(
+      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryOffNote: feedbackMemoryOffNote,/,
+    );
+    expect(wire).toMatch(
+      /new FeedbackEngine\(\{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryWritable: cfg\.openviking\.enabled,\s*memoryOffNote: feedbackMemoryOffNote,/,
+    );
+    expect(wire).toMatch(/createDaemon\(\{[^}]*?feedbackMemoryOffNote,/);
     // A boot-gap signal reaches the same-day addendum: it is remembered…
     expect(wire).toMatch(/if \(res\.result === "recorded"\) feedbackLedgeredEarly = true;/);
     // …and the agents are rebuilt once the engine exists.
@@ -1026,6 +1283,37 @@ describe("the backfill pump", () => {
     healthy = true;
     expect(await pump.tick()).toMatchObject({ written: 1, pending: 0 });
     expect(wake).toHaveBeenCalledTimes(2);
+  });
+
+  // The sink is `store.logAnomaly`: an insert SQLite refuses throws, and no
+  // anomaly reaches the inbox policy. The cooldown runs from a wake that
+  // landed, never from one that did not.
+  // MUTATION: advance `lastBacklogWakeAt` (and record it) before the wake in
+  // FeedbackMemoryPump.checkBacklog — this fails.
+  it("a backlog wake the sink refused starts no cooldown — the next tick wakes", async () => {
+    ledgerFeedbackSignal(store, comment(1), { timezone: TZ, now: clock });
+    let refuse = true;
+    const landed: string[] = [];
+    const pump = new FeedbackMemoryPump({
+      store,
+      memory: new FakeMemory(),
+      healthy: () => false,
+      healthState: () => "down",
+      wake: (_kind, detail) => {
+        if (refuse) throw new Error("SQLITE_BUSY: database is locked");
+        landed.push(detail);
+      },
+      now: () => clock,
+    });
+    clock = new Date("2026-10-06T10:01:00Z");
+    await pump.tick();
+    expect(landed).toEqual([]);
+    expect(store.feedbackBacklogWokenAt()).toBeNull();
+    refuse = false;
+    clock = new Date("2026-10-06T10:02:00Z");
+    await pump.tick();
+    expect(landed).toHaveLength(1);
+    expect(store.feedbackBacklogWokenAt()).toBe("2026-10-06T10:02:00.000Z");
   });
 
   it("gives a row up after the cap — failed, one wake for the tick", async () => {
@@ -1668,7 +1956,7 @@ describe("the two S2 wake kinds", () => {
 function eodHarness(opts: {
   draining: () => boolean;
   inject?: (m: string, date: string) => Promise<void>;
-  deferred?: { load(): string[]; save(d: string[]): void };
+  deferred?: { load(): string[]; save(d: string[]): void; lastOwed?(): string | null };
   clock: { now: Date };
   sweepInFlight?: () => boolean;
   retryBackoffMs?: readonly number[];
@@ -1743,6 +2031,36 @@ describe("a drain DEFERS the EOD sweep — it fires once the drain lifts", () =>
     // No poll left armed: it fires once.
     expect(h.timers.filter((t) => !t.cleared && t.ms === EOD_DEFAULTS.deferPollMs)).toHaveLength(0);
     h.timer.stop();
+    s.close();
+  });
+
+  // MUTATION: make eodLastOwedDate answer only the LATEST eod_deferred row
+  // (empty once a day settles) — the mark is lost with every settled sweep
+  // and the restart below owes nothing.
+  it("a restart spanning the hour: the store's last owed day makes the next boot owe it", async () => {
+    const s = new StateStore(":memory:");
+    const store = {
+      load: () => s.eodDeferredDates(),
+      save: (d: string[]) => s.recordEodDeferred(d),
+      lastOwed: () => s.eodLastOwedDate(),
+    };
+    // The old daemon was there for 08-24's hour: owed, fired, settled.
+    const clock = { now: new Date("2026-08-24T15:00:00Z") };
+    const before = eodHarness({ draining: () => false, clock, deferred: store });
+    clock.now = new Date("2026-08-24T16:00:00Z");
+    await before.fire(); // the daily timer
+    expect(before.injected).toEqual(["sweep 2026-08-24"]);
+    expect(s.eodDeferredDates()).toEqual([]);
+    expect(s.eodLastOwedDate()).toBe("2026-08-24");
+    before.timer.stop(); // the deploy stops it at 17:55 on 08-25…
+    // …and the new daemon boots at 18:05: 08-25's hour came with no daemon up.
+    clock.now = new Date("2026-08-25T16:05:00Z");
+    const after = eodHarness({ draining: () => false, clock, deferred: store });
+    expect(after.timer.deferredDates()).toEqual(["2026-08-25"]);
+    await after.fire(EOD_DEFAULTS.deferPollMs);
+    expect(after.injected).toEqual(["sweep 2026-08-25"]);
+    expect(s.eodDeferredDates()).toEqual([]);
+    after.timer.stop();
     s.close();
   });
 

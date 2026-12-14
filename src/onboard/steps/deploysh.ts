@@ -13,7 +13,11 @@
 //     own `scripts/deploy.sh` would use. The defaults it computes are exactly
 //     the ones the manual path gets: the install locator's config
 //     (`$QCR_CONFIG`, else the config home's config.toml — never the
-//     checkout's) and deploy/ansible/inventory.ini in the checkout.
+//     checkout's) and deploy/ansible/inventory.ini in the checkout. What the
+//     operator's environment does override is read as deploy.sh reads it
+//     (`effectiveInventoryPath` here, `QC_VM_HOST` in inventory.ts's
+//     `inventoryTargetMismatch`), so every deploy checks the host the script
+//     will actually reach.
 //
 // Every refusal therefore lands unchanged on the guided route: a dirty working
 // tree, a pi/OpenViking pin mismatch (all five mirrors), the "PIN-ME"

@@ -1,13 +1,13 @@
-// The archive PLAN (docs/archiving.md §7.1, §7.2, §13): what an
+// The archive PLAN: what an
 // archive pass WOULD move, computed without moving, writing or reading the
 // contents of anything.
 //
 //   - Inventory (`prfiles.ts`, shared with the archive pass): one async `readdir` of each live directory the per-PR
-//     artifacts sit in (§7.2), grouped by PR; a recursive async walk only
+//     artifacts sit in, grouped by PR; a recursive async walk only
 //     inside an ELIGIBLE PR's own dirs; an async `lstat` per file for its
 //     size. No synchronous directory walk anywhere (`authwatch.ts` and
 //     `newestSessionFile` are the anti-patterns).
-//   - Eligibility: the one rule, `prEligibility` (§7.1), per closed PR.
+//   - Eligibility: the one rule, `prEligibility`, per closed PR.
 //   - Orphans: a `pi-sessions/pr-<n>` dir with no `pr_state` row is reported,
 //     never touched.
 //   - Rows: the reader-less event kinds older than `events_after_days` and the
@@ -22,10 +22,12 @@
 // them, and the longest is measured. Plan mode writes nothing: no file, no
 // directory, no row.
 import { stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { relative } from "node:path";
 import { performance } from "node:perf_hooks";
+import { operatorDir, operatorStateDir } from "../homes.js";
 import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
+import { retentionCutoffMs } from "./archivedb.js";
 import { prEligibility, type IneligibleReason } from "./eligibility.js";
 import { atNearestExisting } from "./fsutil.js";
 import {
@@ -50,8 +52,6 @@ import {
 } from "./prfiles.js";
 
 export { ARTIFACT_CLASSES, SpanMeter, type ArtifactClass };
-
-const DAY_MS = 86_400_000;
 
 /** Rows per counting window: three narrow columns, a few ms on the VM. */
 export const COUNT_WINDOW_ROWS = 2000;
@@ -122,7 +122,7 @@ export interface ArchivePlan {
    * archive pass takes them). */
   candidates: PlannedPr[];
   /** Eligible PRs with nothing live to move — they still get a zero-file
-   * `archived` row (§7.4), so passes stop revisiting them. */
+   * `archived` row, so passes stop revisiting them. */
   empty: number[];
   held: HeldPr[];
   /** `pi-sessions/pr-<n>` dirs with no `pr_state` row: reported, never
@@ -135,9 +135,9 @@ export interface ArchivePlan {
    * (the reopen continuity). */
   ledger_snapshots: Tally;
   /** `archive/pr-<n>/session.jsonl` of the candidates and the empty PRs: the
-   * legacy copies checked as duplicates of an archived transcript (§7.5). */
+   * legacy copies checked as duplicates of an archived transcript. */
   legacy_copies: Tally;
-  /** Top-level `state/` entries named for an eligible PR that no §7.2 class
+  /** Top-level `state/` entries named for an eligible PR that no artifact class
    * claims: KEPT live (never moved on a guess) and reported here, with the
    * first few paths, so nothing stays live unseen under an `archived` row.
    * Absent from a plan an older build made. */
@@ -156,7 +156,7 @@ export interface ArchivePlan {
   same_device: boolean | null;
   /** The plan's longest synchronous span, measured. */
   max_sync_span_ms: number;
-  /** The stores that belong to no PR (§13): what is there and what a
+  /** The stores that belong to no PR: what is there and what a
    * pass would move. `pi_global` is null when the planner was given no store
    * dir. Absent from a plan an older build made. */
   stores?: { overseer: StoreTally; pi_global: StoreTally | null };
@@ -365,9 +365,11 @@ export async function computePlan(deps: PlanDeps): Promise<ArchivePlan> {
   const meter = new SpanMeter();
   const { store, root, signal } = deps;
   const now = deps.now();
-  const filesCutoff = new Date(now.getTime() - deps.afterDays * DAY_MS).toISOString();
-  const eventsCutoff = new Date(now.getTime() - deps.eventsAfterDays * DAY_MS).toISOString();
-  const stateDir = join(root, "state");
+  const filesCutoff = new Date(retentionCutoffMs(now.getTime(), "deliveries", deps)).toISOString();
+  const eventsCutoff = new Date(retentionCutoffMs(now.getTime(), "events", deps)).toISOString();
+  // Where the daemon keeps them (src/homes.ts), never reached through the
+  // links a package-manager install's daemon makes into the package.
+  const stateDir = operatorStateDir(root);
 
   // ---- the registry, and which workers run ---------------------------
   const registry = meter.measure(
@@ -558,7 +560,7 @@ export async function computePlan(deps: PlanDeps): Promise<ArchivePlan> {
   }
 
   const [archiveDev, stateDev] = await Promise.all([
-    deviceOf(join(root, "archive")),
+    deviceOf(operatorDir(root, "archive")),
     deviceOf(stateDir),
   ]);
   // The stores that belong to no PR: listings and lstats only.

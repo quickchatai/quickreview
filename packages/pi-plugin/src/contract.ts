@@ -21,7 +21,10 @@
 // under the older number, legal exactly when every estimate in it is a
 // number. A payload that is not is never printed as version 1: its caller is
 // refused in words instead (packages/pi-plugin/src/localreview.ts
-// `reviewForContract`).
+// `reviewForContract`). The other way round, a result stored under version 1
+// (a detached run's, read by `status`) is restamped as version 2 only when
+// its preview carries what version 2 added (`toReviewNative`); one an older
+// qcr wrote does not, and its version-2 reader is refused in words too.
 //
 // A leaf: no imports, so every CLI and `qcr version` read the same numbers.
 
@@ -110,10 +113,39 @@ function restamped(payload: Record<string, unknown>, version: number): Record<st
   };
 }
 
-/** A review payload under the code's own version, whatever version it was
- * stored under: the fields of version 1 are all fields of version 2. */
-export function toReviewNative(payload: Record<string, unknown>): Record<string, unknown> {
-  return restamped(payload, REVIEW_SCHEMA_VERSION);
+/** What version 2 requires of a preview that version 1 did not: the model the
+ * review runs on, the alternatives, the tiers and what the price is known from
+ * (schemas/review-result.v2.json `$defs.preview.required`). */
+export const V2_PREVIEW_FIELDS: readonly string[] = Object.freeze([
+  "model",
+  "alternatives",
+  "tiers",
+  "price_basis",
+]);
+
+/** Can a payload be stated under version 2? One stored under version 1 only
+ * when its preview carries what version 2 added (a version-1 projection this
+ * build wrote does; a result an older qcr printed does not), its own preview
+ * and that of the result a detached run's status wraps. A payload of the
+ * code's own version is taken as it is. */
+function statesV2Preview(payload: Record<string, unknown>): boolean {
+  const preview = payload["preview"];
+  if (
+    payload["schema_version"] === 1 &&
+    isObject(preview) &&
+    !V2_PREVIEW_FIELDS.every((f) => f in preview)
+  )
+    return false;
+  const result = payload["result"];
+  return !isObject(result) || statesV2Preview(result);
+}
+
+/** A review payload under the code's own version, whatever printable version
+ * it was stored under. Null for one stored under version 1 whose preview lacks
+ * what version 2 states of it (`V2_PREVIEW_FIELDS`): it is never restamped
+ * into a version-2 payload it is not, and the caller says why in words. */
+export function toReviewNative(payload: Record<string, unknown>): Record<string, unknown> | null {
+  return statesV2Preview(payload) ? restamped(payload, REVIEW_SCHEMA_VERSION) : null;
 }
 
 /**

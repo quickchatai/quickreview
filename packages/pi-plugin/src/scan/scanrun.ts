@@ -140,7 +140,8 @@
 // the run records it (`settings.model`). The runner resolves nothing and
 // hands nothing to a case: the host that resolved the route also builds each
 // case's host, on that one route. A host that names no model (the
-// companion's tools) plans, keys and runs as before.
+// companion's tools) plans, keys and runs as before, and a stage-2 proposal
+// keyed under a model is refused to it in words that say where it starts.
 //
 // Persistence: `<state home>/scan/run.json` (the current run and a short
 // history), `scan/suggestions.json` (stage 1's deep-lens suggestions, the
@@ -173,6 +174,7 @@ import {
   type RouteResult,
   type RouteSurface,
 } from "../modelroute.js";
+import { usd } from "../pricing.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./scanports.js";
 import {
   FindingsStore,
@@ -188,6 +190,7 @@ import {
   lastScanned,
   Ledger,
   measuredRate,
+  pricedUnder,
   newestRead,
   partialRanges,
   readings,
@@ -1042,6 +1045,8 @@ export function threatModelCasePrompt(
     "controls",
     "sinks",
     "network",
+    "dataIsolation",
+    "tokenLifetimes",
   ]);
   return [
     `SCAN CASE ${ctx.caseId} — stage 0, the threat model.`,
@@ -1262,9 +1267,12 @@ export class ScanRunner {
     };
     // Priced at the run's depth; from readings at the other depth only when
     // none at this one is priced yet (and the preview says so).
-    const own = measuredRate(entries, { ...key, depth });
-    const rate = own ?? measuredRate(entries, key);
-    const tally = casesFor(entries, key);
+    // From this scan's model's rows only: another model's rate would size an
+    // estimate and a hard cap for a model that never ran.
+    const priced = pricedUnder(entries, model.spec);
+    const own = measuredRate(priced, { ...key, depth });
+    const rate = own ?? measuredRate(priced, key);
+    const tally = casesFor(priced, key);
     const measured = rate?.cases ?? 0;
     // A scan whose host named a route and found none shows its plan and
     // starts nothing.
@@ -1716,7 +1724,7 @@ export class ScanRunner {
         ok: false,
         errors: [
           `the threat model is drafted first (stage 0 — ${stage0.why}): start it with key ${stage0.key}, ` +
-            `stopped hard at $${stage0.cap_usd.toFixed(2)}, then preview again; [scan] threat_model = "off" scans without one`,
+            `stopped hard at ${usd(stage0.cap_usd)}, then preview again; [scan] threat_model = "off" scans without one`,
         ],
       };
     }
@@ -1975,6 +1983,16 @@ export class ScanRunner {
       const raw = JSON.parse(text) as { version?: unknown; suggestions?: unknown };
       if (raw.version !== RUN_VERSION || !Array.isArray(raw.suggestions))
         throw new Error("not a version-1 suggestions file");
+      const bad = raw.suggestions.findIndex(
+        (x) =>
+          typeof x !== "object" ||
+          x === null ||
+          typeof (x as StoredSuggestion).unit !== "string" ||
+          typeof (x as StoredSuggestion).sha !== "string" ||
+          typeof (x as StoredSuggestion).run !== "string" ||
+          typeof (x as StoredSuggestion).at !== "string",
+      );
+      if (bad !== -1) throw new Error(`suggestion ${bad} is not a stored suggestion`);
       return { suggestions: raw.suggestions as StoredSuggestion[], error: null };
     } catch (err) {
       return { suggestions: [], error: `${SUGGESTIONS_FILE} cannot be read: ${clean(err)}` };
@@ -2051,7 +2069,8 @@ export class ScanRunner {
       covered: (lens) => coveredBy(entries, lens, depth),
       partial: (lens) => partialRanges(entries, lens, depth),
       kinds: cfg.kinds,
-      price: (lens, tier, effort) => priceStage2Row(entries, cfg, lens, tier, effort, depth),
+      price: (lens, tier, effort) =>
+        priceStage2Row(pricedUnder(entries, model.spec), cfg, lens, tier, effort, depth),
       budgetUsd,
       ...(depth === "deep" ? { floor: cfg.deep_lenses } : {}),
       path,
@@ -2100,6 +2119,7 @@ export class ScanRunner {
       depth,
       floor: plan.floor,
       ...(path !== null ? { path } : {}),
+      ...(model.key.model !== undefined ? { model: model.key.model } : {}),
     };
     return { ok: true, proposal, tree, settings, cut: pre.cut, threatModel, model };
   }
@@ -2238,6 +2258,16 @@ export class ScanRunner {
         ok: false,
         errors: [
           `${key} is not the latest stage 2 proposal (that is ${stored.proposal.key}) — show the operator the latest one`,
+        ],
+      };
+    }
+    // Its key covers a model: a start that names none cannot hold it.
+    if (routed === undefined && stored.proposal.model !== undefined) {
+      return {
+        ok: false,
+        errors: [
+          `${key} was proposed under ${stored.proposal.model}, and this start names no model — start it where it was proposed, ` +
+            `under the same model: qcr scan stage2 start --key ${key} (or /qcr-scan stage2 start --key ${key} in pi)`,
         ],
       };
     }
@@ -2740,6 +2770,11 @@ export class ScanRunner {
     return finish("done", null);
   }
 
+  /** The last stop answered, kept so a redelivered request whose result
+   * write failed is answered again as it was, not as a refusal about a scan
+   * that has since stopped. */
+  private lastStopResult: ScanStopResult | null = null;
+
   /**
    * Answer the TUI's stop request (scanreport.ts), if there is one
    * not yet answered: stop the run it names when that is the run in flight
@@ -2767,9 +2802,12 @@ export class ScanRunner {
     if (prev !== null && parseStopResult(prev)?.request === req.id) return null;
     // Another process drives that run: the stop is its holder's to answer.
     if (this.active?.id !== req.run && this.ports.lease?.other()?.run === req.run) return null;
+    const again = this.lastStopResult?.request === req.id ? this.lastStopResult : null;
     const inFlight = this.active?.id ?? null;
     const errors: string[] = [];
-    if (!this.active)
+    if (again) {
+      // Already applied: only the result write is retried below.
+    } else if (!this.active)
       errors.push(
         `no scan is running in this companion — ${req.run} is not in flight, so there is nothing to stop (the ledger resumes it when started again)`,
       );
@@ -2778,7 +2816,7 @@ export class ScanRunner {
         `the scan in flight is ${this.active.id}, not ${req.run} — look at the report again`,
       );
     else this.stop();
-    const result: ScanStopResult = {
+    const result: ScanStopResult = again ?? {
       request: req.id,
       run: req.run,
       at: this.ports.clock().toISOString(),
@@ -2786,6 +2824,7 @@ export class ScanRunner {
       errors,
       in_flight: inFlight,
     };
+    this.lastStopResult = result;
     try {
       this.ports.state.write(SCAN_STOP_RESULT_FILE, `${JSON.stringify(result)}\n`);
     } catch (err) {
@@ -3294,6 +3333,7 @@ export class ScanRunner {
         effort: job.effort,
         validator: settings.scan.validator,
         ...(deep ? { depth: "deep" as const } : {}),
+        ...(run.settings.model !== undefined ? { model: run.settings.model } : {}),
         sha: run.sha,
         lines: f.lines,
         cost_usd: cost === null ? null : (cost * Math.max(f.lines, 1)) / total,
