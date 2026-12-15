@@ -1,5 +1,17 @@
 # Release notes
 
+## Unreleased
+
+- **A round that keeps ending without a verdict is retried a bounded number
+  of times.** A session whose required passes fail ends its round without a
+  verdict file, and the daemon requeues the round. Each replacement started
+  its passes, which renewed the retry budget, so the same round was redone
+  for as long as the passes kept failing, every one logged as attempt 1.
+  These requeues now spend a budget that starting passes does not renew:
+  after `[daemon] max_self_requeues` of them (2 by default) at one commit the
+  review fails loud, as it does for a required pass that failed. A verdict
+  applied at the commit, or a new commit, renews it.
+
 ## 1.8.0
 
 - **A check GitHub never marked finished no longer holds an approval back for

@@ -8238,7 +8238,8 @@ export class StateStore {
   /**
    * Requeues of one mode that only a finished round's evidence can raise
    * (`round_self_requeued` with mode `posting_unconfirmed`: its review never
-   * reached GitHub; `required_pass_missing`: a required pass failed; or the
+   * reached GitHub; `required_pass_missing`: a required pass failed;
+   * `infrastructure_settled`: the session settled without a verdict; or the
    * infrastructure stage `passes_incomplete`, stamped `persistent_stage`: the
    * round's passes never all finished) at a
    * head, since the last verdict applied there. A planned fanout does NOT
@@ -8251,7 +8252,11 @@ export class StateStore {
   persistentRequeueCount(
     pr: number,
     headSha: string,
-    mode: "posting_unconfirmed" | "required_pass_missing" | "passes_incomplete",
+    mode:
+      | "posting_unconfirmed"
+      | "required_pass_missing"
+      | "infrastructure_settled"
+      | "passes_incomplete",
   ): number {
     const rows = this.db
       .prepare(
