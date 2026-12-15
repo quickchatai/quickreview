@@ -796,6 +796,11 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         accepted = true;
         report("accepted", { command_id: spec.command_id, continued: continuing });
       }
+      // pi summarises a history near its window before the turn starts, so
+      // `agent_start` waits behind it: the daemon is told a compaction runs,
+      // and when it ends, or it would read the wait as a command never accepted.
+      if (event["type"] === "compaction_start") report("progress", { stage: "compaction_running" });
+      if (event["type"] === "compaction_end") report("progress", { stage: "compaction_ended" });
       watch.hear(event);
     });
     report("ready", {

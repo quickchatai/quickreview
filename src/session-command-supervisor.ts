@@ -114,6 +114,8 @@ export class SessionCommandSupervisor {
   private inFlight = false;
   /** Commands whose finalize hold was already logged (one event each). */
   private readonly finalizeHeld = new Set<string>();
+  /** Commands whose compaction hold was already logged (one event each). */
+  private readonly compactionHeld = new Set<string>();
 
   constructor(private readonly deps: SessionCommandSupervisorDeps) {
     this.now = deps.now ?? (() => new Date());
@@ -841,9 +843,35 @@ export class SessionCommandSupervisor {
     return true;
   }
 
+  /** The session's host reports a compaction running within its bound
+   * (`SessionHooks.sessionCompacting`). Unknown is no reason to wait. */
+  private async tailCompacting(command: SessionCommandRow): Promise<boolean> {
+    if (!this.deps.hooks.sessionCompacting) return false;
+    let compacting = false;
+    try {
+      compacting = (await this.deps.hooks.sessionCompacting(command.pr)) === true;
+    } catch {
+      return false;
+    }
+    if (compacting && !this.compactionHeld.has(command.id)) {
+      if (this.compactionHeld.size >= 1_000) this.compactionHeld.clear(); // a log dedupe, never state
+      this.compactionHeld.add(command.id);
+      this.deps.store.logEvent("round_settled_held_compacting", command.pr, {
+        command_id: command.id,
+        round_no: command.round_no,
+      });
+    }
+    return compacting;
+  }
+
   private async settledWithoutVerdict(command: SessionCommandRow): Promise<void> {
     const reason = `command ${command.id} settled without verdict for round ${command.round_no}`;
     if (command.status === "running") {
+      // The model's turn settled, and the session's host compacts the history
+      // after it: its exit acks the command, and this runs again for the
+      // acked row. That tail is left to finish, as a finished round's is
+      // (`inVerdictTail`); the host bounds it, and says no once it ran over.
+      if (await this.tailCompacting(command)) return;
       // Pi settled but the bridge did not durably ack. Its callback returned
       // with an in-memory barrier still armed, so merely repairing SQLite
       // would strand the successor file. Restart that stale bridge first.

@@ -5,7 +5,8 @@
 import { asyncCommandEffect, commandEffectKey } from "./commandeffects.js";
 import { ovSessionIdForPr } from "./memory/ovsession.js";
 import { verifiedPayload } from "./session-command-payload.js";
-import type { StateStore } from "./state.js";
+import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
+import type { PrStateRow, ReviewFailureRow, StateStore } from "./state.js";
 
 export type OperatorRecoveryMode = "rerun-round" | "restart-session";
 
@@ -29,6 +30,10 @@ export interface OperatorRecoveryDeps {
    * the blocking command is released; returns the undo, run if the release fails.
    * The tmux host births a fresh session after a kill and needs none. */
   rotateSession?: (pr: number) => Promise<() => void> | (() => void);
+  /** What the recovery is recorded as when the operator did not ask for it:
+   * the daemon's own lift of a parked review (`tendParkedReviews`). Absent:
+   * the mode. */
+  recordedAs?: string;
   now?: () => Date;
 }
 
@@ -118,7 +123,8 @@ async function recoverPrForOperatorNow(
 
   // The worker crash-loop breaker parked this PR after repeated worker
   // failures; either lever is the operator's word that it may run again.
-  if (deps.store.clearWorkerBreaker(pr)) deps.store.logEvent("worker_unparked", pr, { by: mode });
+  const by = deps.recordedAs ?? mode;
+  if (deps.store.clearWorkerBreaker(pr)) deps.store.logEvent("worker_unparked", pr, { by });
 
   const failure = deps.store.openReviewFailure(pr);
   if (
@@ -209,8 +215,8 @@ async function recoverPrForOperatorNow(
     failure?.stage === "posting_receipt"
       ? deps.store.repairMigrationPrecheckReviewedHead(pr)
       : false;
-  const cancelled = deps.store.cancelRunningRounds(pr, mode);
-  const recoveredFailure = deps.store.recoverReviewFailure(pr, mode);
+  const cancelled = deps.store.cancelRunningRounds(pr, by);
+  const recoveredFailure = deps.store.recoverReviewFailure(pr, by);
   const successor = deps.store.successorFor(pr);
   if (successor) deps.store.promoteSuccessor(pr);
   // A human may explicitly retrigger the unchanged head while old receipt debt
@@ -227,7 +233,7 @@ async function recoverPrForOperatorNow(
   }
   // The operator's word is a fresh request: a self-requeue's backoff no longer
   // holds the queued row, whose FIFO identity was kept above.
-  deps.store.liftSelfRequeueBackoff(pr, mode);
+  deps.store.liftSelfRequeueBackoff(pr, by);
 
   await deps.pump();
   const after = deps.store.getPr(pr);
@@ -261,4 +267,199 @@ async function recoverPrForOperatorNow(
     };
   }
   return { ok: true, ...base };
+}
+
+// ---- a review parked for the operator ---------------------------------------
+//
+// A FAILED_LOUD incident whose next action is the operator's (`operator_unwedge`)
+// holds the PR's review. Two rules keep that hold from being silent or final:
+// the pull request is told, once per incident, and new evidence lifts the hold
+// (a new head always; a person's fresh request unless a review may already be
+// on GitHub for the head), each piece of evidence once.
+
+/** The stages that fail with a review possibly on GitHub already: redoing the
+ * round at the same head could post a second one. */
+const MAYBE_POSTED_STAGES: ReadonlySet<string> = new Set([
+  "posting_receipt",
+  "posted_without_verdict",
+]);
+
+/** Why the review could not be completed, in a sentence for the PR's author. */
+const PARK_REASONS: Readonly<Record<string, string>> = {
+  command_start: "the review session did not start",
+  first_pass_start: "the review did not get under way",
+  passes_incomplete: "parts of the review did not finish",
+  parent_finalize: "the review did not finish writing its result",
+  settled_without_verdict: "the review ended without reaching a result",
+  running_hard_bound: "the review ran out of time",
+  round_deadline: "the review ran out of time",
+  provider_unavailable: "the model provider was unavailable",
+  malformed_verdict: "the result of the review could not be read",
+  posting_receipt: "it could not be confirmed whether the review was posted",
+  posted_without_verdict: "the result of the review was not recorded",
+  session_command: "a message to the review session could not be delivered",
+};
+
+/** A review may already be on GitHub for the failed round: its stage says so,
+ * or the round has posting linkage on record. */
+function reviewMaybePosted(store: StateStore, failure: ReviewFailureRow): boolean {
+  if (MAYBE_POSTED_STAGES.has(failure.stage)) return true;
+  if (failure.round_id === null) return false;
+  const round = store.db
+    .prepare("SELECT posted_at, gh_review_id FROM rounds WHERE id=?")
+    .get(failure.round_id) as { posted_at: string | null; gh_review_id: number | null } | undefined;
+  return round !== undefined && (round.posted_at !== null || round.gh_review_id !== null);
+}
+
+/** What the pull request is told of a parked review. Plain words only: no
+ * command id, no stage name, no error text. */
+export function parkedReviewComment(
+  failure: Pick<ReviewFailureRow, "stage" | "head_sha">,
+  maybePosted: boolean,
+): string {
+  const reason = PARK_REASONS[failure.stage] ?? "the review round failed repeatedly";
+  const commit = failure.head_sha ? ` for commit \`${failure.head_sha.slice(0, 7)}\`` : "";
+  return maybePosted
+    ? `The automatic review of this pull request could not be completed${commit}: ${reason}. ` +
+        "It will be tried again when a new commit is pushed."
+    : `The automatic review of this pull request could not be completed, and nothing was posted${commit}: ${reason}. ` +
+        "It will be tried again when a new commit is pushed or a review is requested again.";
+}
+
+export interface ParkedReviewDeps {
+  store: StateStore;
+  /** The conversation comment, through the gate (`create_issue_comment`:
+   * GitHubAdapter.createIssueComment). Absent: the pull request is told
+   * nothing. */
+  comment?: (pr: number, body: string, note: string) => Promise<GateResult>;
+  /** restart-session's own hooks. Without a kill hook nothing is lifted: a
+   * fresh round is never started beside a session that cannot be ended. */
+  recovery?: Pick<OperatorRecoveryDeps, "killSession" | "workerRuns" | "rotateSession">;
+  now?: () => Date;
+  log?: (msg: string) => void;
+}
+
+/** Attempts to say a parked review on its pull request that may throw before
+ * the daemon stops trying for that incident. */
+const PARKED_COMMENT_MAX_FAILURES = 3;
+
+/** The evidence that lifts this parked review now, unspent, or undefined. */
+function parkEvidence(
+  store: StateStore,
+  failure: ReviewFailureRow,
+  row: PrStateRow,
+  maybePosted: boolean,
+): { kind: "new-head" | "new-request"; key: string } | undefined {
+  const found: Array<{ kind: "new-head" | "new-request"; key: string }> = [];
+  if (row.head_sha && failure.head_sha && row.head_sha !== failure.head_sha)
+    found.push({ kind: "new-head", key: `head:${row.head_sha}` });
+  if (!maybePosted) {
+    const request = store.humanRequestSinceFailure(failure.pr, failure.incident_id);
+    if (request !== undefined) found.push({ kind: "new-request", key: `request:${request}` });
+  }
+  return found.find((e) => !store.parkLiftSpent(failure.pr, e.key));
+}
+
+/**
+ * One pass over the reviews parked for the operator, run before the dispatch
+ * pump reads the queue.
+ *
+ * LIFT. A parked review whose PR has a new head, or a person's request newer
+ * than the failure, is recovered as the operator's `restart-session` recovers
+ * it (the worker breaker unparked, the old session ended and rotated away,
+ * the incident closed, the PR queued), recorded as `auto-restart:new-head` or
+ * `auto-restart:new-request`; the pump then dispatches the round on a fresh
+ * session. A request does not lift a failure that may have left a review on
+ * GitHub: that waits for a new head or the operator. Each piece of evidence
+ * is spent by its attempt (`review_park_lifted`), so a review that parks
+ * again on the same head or the same request stays parked. A paused PR, a
+ * draining bot and a session under a takeover or debug lease are left as
+ * they are, with the evidence unspent.
+ *
+ * SAY. A review that stays parked is said once on its open pull request, per
+ * incident (`review_parked_comment`). Dry-run and the posting guards are the
+ * gate's; a post that throws is logged, tried again on a later pass at most
+ * `PARKED_COMMENT_MAX_FAILURES` times, and never reaches the caller.
+ */
+export async function tendParkedReviews(
+  deps: ParkedReviewDeps,
+): Promise<{ lifted: number[]; said: number[] }> {
+  const { store } = deps;
+  const log = deps.log ?? ((): void => {});
+  const lifted: number[] = [];
+  const said: number[] = [];
+  for (const failure of store.openReviewFailures()) {
+    if (failure.next_action !== "operator_unwedge") continue;
+    const row = store.getPr(failure.pr);
+    if (!row || row.state === "closed") continue;
+    const maybePosted = reviewMaybePosted(store, failure);
+
+    const evidence = parkEvidence(store, failure, row, maybePosted);
+    const held =
+      row.paused !== 0 || store.drainState().draining || store.hostLease(failure.pr) !== undefined;
+    if (evidence && deps.recovery?.killSession && !held) {
+      const recovery = `auto-restart:${evidence.kind}`;
+      let reason: string | undefined;
+      try {
+        await recoverPrForOperator(
+          {
+            store,
+            pump: async () => {},
+            ...deps.recovery,
+            recordedAs: recovery,
+            ...(deps.now ? { now: deps.now } : {}),
+          },
+          failure.pr,
+          "restart-session",
+        );
+      } catch (error) {
+        reason = String(error);
+      }
+      const ok = store.openReviewFailure(failure.pr)?.incident_id !== failure.incident_id;
+      store.logEvent("review_park_lifted", failure.pr, {
+        incident_id: failure.incident_id,
+        evidence: evidence.key,
+        recovery,
+        ok,
+        ...(reason !== undefined ? { reason: reason.slice(0, 300) } : {}),
+      });
+      log(
+        `parked review: #${failure.pr} ${ok ? "recovered" : "not recovered"} on ${evidence.key.slice(0, 20)} (${recovery})`,
+      );
+      if (ok) {
+        lifted.push(failure.pr);
+        continue;
+      }
+    }
+
+    if (!deps.comment) continue;
+    const record = store.parkedCommentRecord(failure.pr, failure.incident_id);
+    if (record.said || record.failures >= PARKED_COMMENT_MAX_FAILURES) continue;
+    try {
+      const result = await deps.comment(
+        failure.pr,
+        parkedReviewComment(failure, maybePosted),
+        `tell PR #${failure.pr} its review could not be completed`,
+      );
+      // A guard that could not read the PR sent nothing and decided nothing:
+      // that is a failed attempt, tried again, not the gate's answer.
+      if (result.blocked === "pr-unreadable")
+        throw new Error("the posting guard could not read the pull request");
+      store.logEvent("review_parked_comment", failure.pr, {
+        incident_id: failure.incident_id,
+        head_sha: failure.head_sha,
+        stage: failure.stage,
+        executed: result.executed,
+        ...(result.blocked !== undefined ? { blocked: result.blocked } : {}),
+      });
+      said.push(failure.pr);
+    } catch (error) {
+      store.logEvent("review_parked_comment_failed", failure.pr, {
+        incident_id: failure.incident_id,
+        error: String(error).slice(0, 300),
+      });
+      log(`parked review: could not tell #${failure.pr}: ${String(error)}`);
+    }
+  }
+  return { lifted, said };
 }

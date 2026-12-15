@@ -470,6 +470,24 @@ publishes the state in its ready receipt (`compaction: {state, seq, started_at,
 ended_at, outcome, source}`), which the overseer's rotation reads. The daemon
 never types `/compact` into the pane.
 
+A compacting session is not a hung one. pi also compacts by itself, before the
+turn that would pass its window, and only then starts the turn; the worker
+reports `accepted` on that start. So the worker tells the supervisor when a
+compaction starts and ends (`progress` stages `compaction_running` and
+`compaction_ended` from pi's events, `compacting` and the `compacted` event
+around its own round-end one), and `src/workersupervisor.ts` holds two things
+for it, each for at most `[daemon] session_compaction_max_s` (600 s): the
+`ready`-to-`accepted` window does not count time spent compacting, and a
+session that settled without a verdict is not ended while its worker still
+compacts (`SessionHooks.sessionCompacting`, asked by
+`src/session-command-supervisor.ts` before its kill; the worker's own exit
+then acks the command and the round is requeued from the acked row). The
+round's requeue waits for that tail: one session has one worker, so the
+replacement cannot start beside it. Past the bound the worker is ended as
+before (`stage_accept`, or the supervisor's kill). A worker the supervisor
+ended is counted against the PR's breaker by the stage that ran over, not by
+what the worker said as it went.
+
 ## Prompts and rendering
 
 `packages/pi-plugin/src/templates.ts` renders every piece of prompt text the daemon hands pi. Its

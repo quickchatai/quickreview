@@ -817,6 +817,69 @@ describe("bounded round-stage supervision", () => {
     );
   });
 
+  // MUTATION: drop the `tailCompacting` check from settledWithoutVerdict
+  // (src/session-command-supervisor.ts) — the worker is ended under the
+  // compaction it runs after its turn; this fails.
+  it("does not end a session that settled without a verdict while its host compacts, and ends it once the host says no", async () => {
+    const { id, pr, round } = seedRoundCommand({ status: "running", started: true });
+    const onRoundFailure = vi.fn(async () => "requeued" as const);
+    const runStartedAt = clock.toISOString();
+    const progress = () => ({
+      version: 1 as const,
+      pr,
+      session: `pr-${pr}`,
+      run_started_at: runStartedAt,
+      updated_at: clock.toISOString(),
+      parent_status: "settled" as const,
+      command_id: id,
+      command_sha256: "a".repeat(64),
+      last_activity_at: clock.toISOString(),
+      last_activity: "parent settled",
+      agents: [],
+    });
+    const killed: number[] = [];
+    let compacting = true;
+    const s = supervisor(
+      hooks({
+        killSession: async (n) => {
+          killed.push(n);
+        },
+        sessionCompacting: async () => compacting,
+      }),
+      onRoundFailure,
+      baseCfg,
+      progress,
+    ).supervisor;
+
+    await s.scan();
+    clock = new Date(clock.getTime() + 1_000);
+    await s.scan();
+    clock = new Date(clock.getTime() + 60_000);
+    await s.scan();
+
+    expect(killed).toEqual([]);
+    expect(onRoundFailure).not.toHaveBeenCalled();
+    expect(store.getSessionCommand(id)?.status).toBe("running");
+    expect(
+      store.db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE kind='round_settled_held_compacting'")
+        .get(),
+    ).toEqual({ n: 1 });
+
+    // The compaction ran past the host's bound (or ended with the worker
+    // still there): the host says no, and the session is ended as before.
+    compacting = false;
+    await s.scan();
+
+    expect(killed).toEqual([pr]);
+    expect(onRoundFailure).toHaveBeenCalledWith(
+      pr,
+      round.round_no,
+      "settled_without_verdict",
+      expect.stringContaining(id),
+    );
+  });
+
   it("leaves a settled-running command alone while its verdict file is pending", async () => {
     const { id, pr, round } = seedRoundCommand({ status: "running", started: true });
     writeFileSync(join(verdictDir, `pr-${pr}-round-${round.round_no}.json`), "{}");

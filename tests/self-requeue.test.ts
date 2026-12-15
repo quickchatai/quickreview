@@ -538,6 +538,80 @@ describe("a round whose passes never finish spends a budget its replacement's fa
   });
 });
 
+describe("a session that keeps settling without a verdict spends a budget its replacement's fanout does not renew", () => {
+  /** The replacement round at a head: dispatched, and its passes started. */
+  function replacementRound(pr: number, head: string): void {
+    reviewingRound(pr, head);
+    store.logEvent("round_fanout_started", pr, { head_sha: head });
+  }
+
+  function settleWithoutVerdict(v: VerdictWatcher, pr: number, roundNo: number): Promise<string> {
+    return v.recoverInfrastructureFailure(
+      pr,
+      roundNo,
+      "settled_without_verdict",
+      "parent settled with no verdict",
+    );
+  }
+
+  // MUTATION: return undefined for "settled_without_verdict" in
+  // persistentBudgetOfStage and drop "infrastructure_settled" from selfRequeue's
+  // persistentKey (src/verdicts.ts) — each fanout renews the budget, so the
+  // second round logs attempt 1 again and the third requeues instead of
+  // failing loud; this fails at the second round.
+  it("three in a row at one head are attempts 1, 2 and exhaustion; a new head starts again at 1", async () => {
+    expect(DEFAULT_MAX_SELF_REQUEUES).toBe(2);
+    const { hooks } = hooksWith(true);
+    const v = watcher(hooks);
+
+    replacementRound(310, "abc123");
+    expect(await settleWithoutVerdict(v, 310, 1)).toBe("requeued");
+    expect(events("round_self_requeued").at(-1)!.payload).toMatchObject({
+      attempt: 1,
+      mode: "infrastructure_settled",
+    });
+
+    replacementRound(310, "abc123");
+    expect(await settleWithoutVerdict(v, 310, 2)).toBe("requeued");
+    expect(events("round_self_requeued").at(-1)!.payload).toMatchObject({ attempt: 2, cap: 2 });
+
+    replacementRound(310, "abc123");
+    commandForRound(310, 3);
+    expect(await settleWithoutVerdict(v, 310, 3)).toBe("exhausted");
+    expect(events("round_self_requeued")).toHaveLength(2);
+    expect(store.openReviewFailure(310)).toMatchObject({
+      work_owed: 1,
+      stage: "settled_without_verdict",
+    });
+    expect(events("review_failed_loud")).toHaveLength(1);
+
+    replacementRound(310, "def456");
+    expect(await settleWithoutVerdict(v, 310, 4)).toBe("requeued");
+    expect(events("round_self_requeued").at(-1)!.payload).toMatchObject({
+      attempt: 1,
+      head_sha: "def456",
+    });
+  });
+
+  // MUTATION: stop resetting the count on `verdict_applied` in
+  // StateStore.persistentRequeueCount — a head that was reviewed since keeps
+  // its old failures against it; this fails.
+  it("a verdict applied at the head renews the budget", async () => {
+    const { hooks } = hooksWith(true);
+    const v = watcher(hooks);
+    for (let i = 0; i < DEFAULT_MAX_SELF_REQUEUES; i++)
+      store.logEvent("round_self_requeued", 311, {
+        head_sha: "abc123",
+        mode: "infrastructure_settled",
+      });
+    store.logEvent("verdict_applied", 311, { head_sha: "abc123" });
+
+    replacementRound(311, "abc123");
+    expect(await settleWithoutVerdict(v, 311, 1)).toBe("requeued");
+    expect(events("round_self_requeued").at(-1)!.payload).toMatchObject({ attempt: 1 });
+  });
+});
+
 describe("stuck-round detection + self-requeue", () => {
   it("requeues an overdue round with no verdict and a dead session — no restart needed", async () => {
     const roundId = reviewingRound(300);

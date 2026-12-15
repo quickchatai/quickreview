@@ -1182,12 +1182,14 @@ export interface Config extends CoreConfig {
     session_command_unknown_grace_s?: number;
     session_command_unknown_max_checks?: number;
     session_command_max_start_retries?: number;
-    /** How long a compaction the session's inject bridge reports
-     * running may hold a waiting command's start lease open. pi refuses every
-     * prompt while it compacts, so a command queued behind one is late, not
-     * lost; past this bound a compaction still "running" is no reason to wait,
-     * and the bounded redelivery → kill-and-replay recovery takes over.
-     * Readers default to DEFAULT_SESSION_COMPACTION_MAX_S. */
+    /** How long a compaction a session's worker reports running is waited
+     * for. pi summarises a history near its window before the turn starts,
+     * so a command behind one is late, not lost: the worker's accept window
+     * does not count that time, and a session that settled without a verdict
+     * is not ended under the compaction its worker runs after the turn. Past
+     * this bound a compaction still "running" is no reason to wait, and the
+     * worker is ended as any other that ran over (src/workersupervisor.ts
+     * `compactionMaxMs`). Readers default to DEFAULT_SESSION_COMPACTION_MAX_S. */
     session_compaction_max_s?: number;
     /** The central lens permit ceiling: the most lens sessions alive at
      * once across every worker. Readers default to DEFAULT_LENS_PERMITS (20,

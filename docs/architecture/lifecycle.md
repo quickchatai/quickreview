@@ -453,7 +453,8 @@ Three endings are not ordinary verdicts:
   runs from the newest delivery snapshot queued for the key, a withdrawn one
   included, not from the round's dispatch. These requeues spend a budget of
   their own as well (`persistentRequeueCount`; a required pass's failure spends
-  another the same way): a replacement's fanout does not renew it — starting passes says nothing of whether posting recovered — and
+  another the same way, and so does a session that settles without writing a
+  verdict, which is how a round ends when its required passes time out): a replacement's fanout does not renew it — starting passes says nothing of whether posting recovered — and
   only a verdict applied at the head resets it. A round with posting linkage
   on record (a marker reconcile found its review) is never redone this way.
 
@@ -531,6 +532,28 @@ the command once even when `session_command_max_start_retries` allows no
 immediate replay. A failed wake's
 incident is as loud as a round's: its `review_failed_loud` wake reaches the
 inbox and Slack names it as conversation work.
+
+**A review parked for the operator is not silent, and not final.** Before the
+dispatch pump reads the queue, `tendParkedReviews` (`src/operator-recovery.ts`)
+passes over the open incidents whose next action is `operator_unwedge`. Each
+is said once on its open pull request, per incident, through the gate's
+`create_issue_comment` (`review_parked_comment`): a plain sentence that the
+review could not be completed for the commit, why in the author's terms (a
+sentence per stage, never an id or error text), and what restarts it. And new
+evidence lifts the hold: a head other than the incident's always, and a
+person's request made after the failure (a label, a team request, a manual
+trigger; the reconcile poll's own re-derivation is not one) unless a review
+may already be on GitHub for the head (`posting_receipt`,
+`posted_without_verdict`, or a round with posting linkage), which waits for a
+new head or the operator. A lift is the operator's `restart-session` recovery,
+recorded as `auto-restart:new-head` or `auto-restart:new-request`: the worker
+breaker is unparked, the old session ended and its JSONL rotated away, the
+incident closed and the PR queued, and the pump that follows dispatches the
+round on a fresh session. Each piece of evidence lifts once
+(`review_park_lifted` carries it), so a review that parks again on the same
+head or the same request stays parked until newer evidence or the operator.
+A paused PR, a draining bot and a session under a takeover or debug lease are
+left as they are.
 
 ## 6. CI and withheld approvals
 

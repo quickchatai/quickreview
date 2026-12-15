@@ -1,5 +1,46 @@
 # Release notes
 
+## Unreleased
+
+- **A round that keeps ending without a verdict is retried a bounded number
+  of times.** A session whose required passes fail ends its round without a
+  verdict file, and the daemon requeues the round. Each replacement started
+  its passes, which renewed the retry budget, so the same round was redone
+  for as long as the passes kept failing, every one logged as attempt 1.
+  These requeues now spend a budget that starting passes does not renew:
+  after `[daemon] max_self_requeues` of them (2 by default) at one commit the
+  review fails loud, as it does for a required pass that failed. A verdict
+  applied at the commit, or a new commit, renews it.
+
+- **A session that is compacting is no longer taken for a hung one.** pi
+  summarises a long conversation before the turn that would pass its window,
+  and a worker reports its command accepted only once that turn starts. On a
+  long-running pull request the summary could take longer than the two
+  minutes a worker has to accept: the worker was ended (`stage_accept`), the
+  next one met the same history, and two in a row parked the pull request.
+  A worker now says when a compaction runs, and that time does not count
+  against the accept window. A session that ended its round without a verdict
+  is likewise left to finish the compaction its worker runs after the turn
+  before it is ended; the round's requeue waits for it. Both waits are
+  bounded by `[daemon] session_compaction_max_s` (600), which nothing read
+  before. A worker the daemon ended is now recorded by the stage that ran
+  over (`the worker was ended: stage_accept`) instead of the worker's own
+  last words.
+
+- **A review the daemon gave up on says so on the pull request, and a push or
+  a fresh request restarts it.** A pull request whose review failed for good
+  (its workers failed twice in a row, or its retries ran out with no automatic
+  retry) was held until an operator pressed `u`; nothing on the pull request
+  said so, and a new commit or a new review request was ignored. The daemon
+  now posts one comment per such failure, saying the review could not be
+  completed for the commit and what restarts it. A new commit restarts the
+  review by itself, on a fresh session, as `restart-session` does; so does a
+  review requested again after the failure, except where a review may
+  already have been posted for that commit, which still waits for a new
+  commit or the operator. Each push or request restarts it once: a review
+  that fails again the same way stays held until the next one. In dry-run
+  the comment is written to `state/dryrun/` like every other post.
+
 ## 1.8.0
 
 - **A check GitHub never marked finished no longer holds an approval back for

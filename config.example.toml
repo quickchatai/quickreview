@@ -187,11 +187,12 @@ posting_receipt_grace_s = 120
 session_command_unknown_grace_s = 60
 session_command_unknown_max_checks = 1
 session_command_max_start_retries = 2
-# pi refuses every prompt while it compacts, so a command queued
-# behind a compaction the session's inject bridge reports running is late, not
-# lost — its start lease is held open for up to this long. Past it, the
-# bounded same-session redelivery (max_prompt_redeliveries), and only then the
-# kill-and-replay recovery, take over.
+# pi summarises a session's history when it nears the model's window, before
+# the turn starts, so a command behind a compaction is late, not lost. A worker
+# that reports one running is waited for up to this long: the two minutes it
+# has to accept its command do not count that time, and a session that ended
+# its round without a verdict is not ended under the compaction its worker
+# runs after the turn. Past it the worker is ended as any other that ran over.
 session_compaction_max_s = 600
 # The central lens permit broker (bot workers): the most lens sessions alive at
 # once across EVERY worker, granted first-in first-out. 20 is the VM's ruling

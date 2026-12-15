@@ -3,8 +3,19 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { recoverPrForOperator } from "../src/operator-recovery.js";
-import { StateStore } from "../src/state.js";
+import { MutationGate, type GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
+import type { FetchFn, TokenMinter } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import type { RoundOrder } from "@quickchatai/pi-quickreview/src/types.js";
+import { parseConfig, type Config } from "../src/config.js";
+import { dispatchOnce, type DispatchAdapter } from "../src/dispatch.js";
+import { GitHubAdapter, type PrFileEntry } from "../src/github.js";
+import {
+  recoverPrForOperator,
+  tendParkedReviews,
+  type ParkedReviewDeps,
+} from "../src/operator-recovery.js";
+import { StateStore, type ReviewFailureRow } from "../src/state.js";
+import { applyEvent } from "../src/statemachine.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const T0 = "2026-08-31T08:00:00.000Z";
@@ -989,5 +1000,347 @@ describe("operator PR recovery reads worker liveness", () => {
       "restart-session",
     );
     expect(gone).toMatchObject({ ok: true, cancelled_session_commands: [c.row.id] });
+  });
+});
+
+describe("a review parked for the operator", () => {
+  const cfg: Config = parseConfig(
+    readFileSync(join(process.cwd(), "tests/fixtures/config.toml"), "utf8"),
+  );
+  const HEAD = "a".repeat(40);
+  const NEXT = "b".repeat(40);
+  const at = { now: () => new Date(T0) };
+
+  /** A round of the PR failed, its workers failed twice in a row, and the
+   * incident is the operator's: the PR sits queued behind it. */
+  function parked(
+    store: StateStore,
+    pr: number,
+    o: { stage?: string; head?: string } = {},
+  ): ReviewFailureRow {
+    store.setPrState(pr, "reviewing");
+    const roundId = store.startRound(pr, "first", ["pass-baseline"], 75);
+    const roundNo = store.roundsFor(pr).at(-1)!.round_no;
+    store.markRoundCancelled(roundId, "the worker failed", "infrastructure_failure");
+    for (let i = 0; i < 2; i++)
+      store.recordWorkerFailure(pr, {
+        commandId: `w${roundNo}-${i}`,
+        error: "the worker was ended: stage_accept",
+        at: T0,
+        parkAfter: 2,
+      });
+    store.setPrState(pr, "queued");
+    const failure = store.openReviewFailure({
+      pr,
+      round_id: roundId,
+      round_no: roundNo,
+      head_sha: o.head ?? store.getPr(pr)!.head_sha,
+      stage: o.stage ?? "command_start",
+      detail: `PR #${pr} is parked after 2 consecutive worker failures`,
+      attempts: 2,
+      retry_cap: 2,
+    });
+    expect(failure.next_action).toBe("operator_unwedge");
+    return failure;
+  }
+
+  /** The real adapter over a live gate and a fetch that records: what reaches
+   * GitHub is what went through `create_issue_comment`. */
+  function gated(dir: string) {
+    const posts: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchFn = (async (url: string | URL, init: RequestInit = {}) => {
+      posts.push({
+        url: String(url),
+        method: init.method ?? "GET",
+        body: init.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: 1 }),
+        text: async () => '{"id":1}',
+      } as unknown as Response;
+    }) as unknown as FetchFn;
+    const minter = {
+      appJwt: () => "jwt.fake.token",
+      installationToken: async () => "ghs_installation",
+      invalidate: () => {},
+    } as unknown as TokenMinter;
+    let adapter!: GitHubAdapter;
+    const gate = new MutationGate(false, join(dir, "dryrun"), (intent) =>
+      adapter.executeMutation(intent),
+    );
+    adapter = new GitHubAdapter(cfg, minter, gate, fetchFn, "https://api.github.com", {
+      sleep: async () => {},
+      random: () => 0.5,
+      checkRestartMs: 0,
+    });
+    const comment: NonNullable<ParkedReviewDeps["comment"]> = (pr, body, note) =>
+      adapter.createIssueComment(pr, body, note);
+    return { posts, comment };
+  }
+
+  function recovery() {
+    return {
+      killSession: vi.fn(async () => {}),
+      rotateSession: vi.fn(() => () => {}),
+    };
+  }
+
+  const lifts = (store: StateStore): Array<Record<string, unknown>> =>
+    (
+      store.db
+        .prepare("SELECT payload FROM events WHERE kind='review_park_lifted' ORDER BY id")
+        .all() as Array<{ payload: string }>
+    ).map((r) => JSON.parse(r.payload) as Record<string, unknown>);
+
+  class FakeDispatchAdapter implements DispatchAdapter {
+    async getPr(): Promise<{ base_ref: string }> {
+      return { base_ref: "main" };
+    }
+    async listPrFiles(): Promise<PrFileEntry[]> {
+      return [{ filename: "a.py", additions: 5, deletions: 1, status: "modified" }];
+    }
+    async addLabel(): Promise<GateResult> {
+      return { executed: false, dryRunFile: "x" };
+    }
+    async removeLabel(): Promise<GateResult> {
+      return { executed: false, dryRunFile: "x" };
+    }
+    async deleteTeamReviewRequest(): Promise<GateResult> {
+      return { executed: false, dryRunFile: "x" };
+    }
+    async createReview(): Promise<GateResult> {
+      return { executed: false, dryRunFile: "x" };
+    }
+  }
+
+  const pump = (store: StateStore): Promise<RoundOrder[]> =>
+    dispatchOnce({
+      cfg,
+      store,
+      adapter: new FakeDispatchAdapter(),
+      hooks: { async dispatchRound() {}, async inject() {}, async archiveAndClose() {} },
+      now: at.now,
+    });
+
+  // MUTATION: drop the `record.said` check in tendParkedReviews
+  // (src/operator-recovery.ts) — every pass posts the comment again; this
+  // fails. Call nothing at all — the pull request is told nothing; this fails.
+  it("is said once on its pull request, through the gate's issue comment, in plain words", async () => {
+    const { store, dir, pr } = setup();
+    const failure = parked(store, pr);
+    const g = gated(dir);
+
+    expect(await tendParkedReviews({ store, comment: g.comment })).toEqual({
+      lifted: [],
+      said: [pr],
+    });
+    expect(await tendParkedReviews({ store, comment: g.comment })).toEqual({
+      lifted: [],
+      said: [],
+    });
+
+    expect(g.posts).toEqual([
+      {
+        url: `https://api.github.com/repos/example-org/example-app/issues/${pr}/comments`,
+        method: "POST",
+        body: {
+          body:
+            "The automatic review of this pull request could not be completed, and nothing was " +
+            "posted for commit `aaaaaaa`: the review session did not start. It will be tried " +
+            "again when a new commit is pushed or a review is requested again.",
+        },
+      },
+    ]);
+    const body = (g.posts[0]!.body as { body: string }).body;
+    expect(body).not.toContain(failure.incident_id);
+    expect(body).not.toContain("stage_accept");
+    expect(store.openReviewFailure(pr)?.incident_id).toBe(failure.incident_id);
+  });
+
+  // MUTATION: drop the `row.state === "closed"` skip in tendParkedReviews — a
+  // closed pull request is told its review will be tried again; this fails.
+  it("says nothing on a closed pull request", async () => {
+    const { store, dir, pr } = setup();
+    parked(store, pr);
+    store.setPrState(pr, "closed");
+    const g = gated(dir);
+
+    expect(await tendParkedReviews({ store, comment: g.comment })).toEqual({
+      lifted: [],
+      said: [],
+    });
+    expect(g.posts).toEqual([]);
+  });
+
+  // MUTATION: drop the try/catch around `deps.comment` — the post's failure
+  // throws out of the pass and the dispatch behind it never runs; this fails.
+  // Drop the PARKED_COMMENT_MAX_FAILURES bound — the fourth pass posts again.
+  it("a comment that cannot be posted is logged and tried a bounded number of times, never thrown", async () => {
+    const { store, pr } = setup();
+    parked(store, pr);
+    const comment = vi.fn(async (): Promise<GateResult> => {
+      throw new Error("GitHub 502");
+    });
+
+    for (let i = 0; i < 5; i++)
+      expect(await tendParkedReviews({ store, comment })).toEqual({ lifted: [], said: [] });
+
+    expect(comment).toHaveBeenCalledTimes(3);
+  });
+
+  // MUTATION: drop the new-head evidence from parkEvidence — a push to a
+  // parked pull request is ignored until an operator acts; this fails.
+  it(
+    "is recovered by a new head, as restart-session recovers it, and its round dispatches",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const { store, pr } = setup();
+      const failure = parked(store, pr);
+      const r = recovery();
+      // Parked: the same head, no request. Nothing lifts it and nothing dispatches.
+      expect(await tendParkedReviews({ store, recovery: r })).toEqual({ lifted: [], said: [] });
+      expect(await pump(store)).toEqual([]);
+
+      applyEvent(store, pr, { type: "synchronize" }, { head_sha: NEXT }, at);
+      expect(await tendParkedReviews({ store, recovery: r, now: at.now })).toEqual({
+        lifted: [pr],
+        said: [],
+      });
+
+      expect(r.killSession).toHaveBeenCalledWith(pr);
+      expect(r.rotateSession).toHaveBeenCalledWith(pr);
+      expect(store.openReviewFailure(pr)).toBeUndefined();
+      expect(store.isWorkerParked(pr)).toBe(false);
+      expect(
+        store.db
+          .prepare("SELECT recovery FROM review_failures WHERE incident_id=?")
+          .get(failure.incident_id),
+      ).toEqual({ recovery: "auto-restart:new-head" });
+      expect(lifts(store)).toEqual([
+        {
+          incident_id: failure.incident_id,
+          evidence: `head:${NEXT}`,
+          recovery: "auto-restart:new-head",
+          ok: true,
+        },
+      ]);
+      const orders = await pump(store);
+      expect(orders.map((o) => [o.pr, o.head_sha])).toEqual([[pr, NEXT]]);
+    },
+  );
+
+  // MUTATION: drop the `parkLiftSpent` filter from parkEvidence — a failure
+  // that names an older head than the PR's is lifted on every pass, and the
+  // PR is restarted for ever; this fails.
+  it("a head lifts once: a review that parks again with that head as its only evidence stays parked", async () => {
+    const { store, pr } = setup();
+    parked(store, pr);
+    const r = recovery();
+    applyEvent(store, pr, { type: "synchronize" }, { head_sha: NEXT }, at);
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([pr]);
+
+    // It parks again, the incident names the head before the push, and the
+    // poll reports the PR's own head as it did before.
+    const again = parked(store, pr, { head: HEAD });
+    applyEvent(store, pr, { type: "synchronize" }, { head_sha: NEXT }, at);
+    expect(store.getPr(pr)!.head_sha).not.toBe(again.head_sha);
+
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([]);
+    expect(r.killSession).toHaveBeenCalledTimes(1);
+    expect(store.openReviewFailure(pr)?.incident_id).toBe(again.incident_id);
+    expect(store.isWorkerParked(pr)).toBe(true);
+  });
+
+  // MUTATION: drop the new-request evidence from parkEvidence — asking for
+  // the review again does nothing; this fails.
+  it("a person's fresh request at the same head recovers it once; parked again on that request, it stays parked", async () => {
+    const { store, pr } = setup();
+    const first = parked(store, pr);
+    const r = recovery();
+    applyEvent(store, pr, { type: "trigger", source: "team_request" }, {}, at);
+
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([pr]);
+    expect(lifts(store)).toEqual([
+      expect.objectContaining({
+        incident_id: first.incident_id,
+        evidence: expect.stringMatching(/^request:\d+$/),
+        recovery: "auto-restart:new-request",
+        ok: true,
+      }),
+    ]);
+    expect(store.getPr(pr)).toMatchObject({ state: "queued", head_sha: HEAD });
+
+    const again = parked(store, pr);
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([]);
+    expect(r.killSession).toHaveBeenCalledTimes(1);
+    expect(store.openReviewFailure(pr)?.incident_id).toBe(again.incident_id);
+
+    // A request made after it parked again is new evidence.
+    applyEvent(store, pr, { type: "trigger", source: "label" }, {}, at);
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([pr]);
+  });
+
+  // MUTATION: drop the bound on the incident's `review_failed_loud` row in
+  // StateStore.humanRequestSinceFailure — the request that started the review
+  // lifts the park the moment it is set; this fails. Count the reconcile
+  // poll's own triggers as requests — the second expectation fails.
+  it("only a person's request made after the failure counts", async () => {
+    const { store, pr } = setup();
+    applyEvent(store, pr, { type: "trigger", source: "label" }, {}, at);
+    parked(store, pr);
+    const r = recovery();
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([]);
+
+    applyEvent(store, pr, { type: "trigger", source: "reconcile" }, {}, at);
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([]);
+    expect(r.killSession).not.toHaveBeenCalled();
+  });
+
+  // MUTATION: drop the `!maybePosted` condition on the request evidence — a
+  // round whose review may already be on GitHub is redone at the same head
+  // and can post a second review; this fails.
+  it("a failure that may have posted is not recovered by a request, only by a new head", async () => {
+    const { store, dir, pr } = setup();
+    parked(store, pr, { stage: "posting_receipt" });
+    const r = recovery();
+    const g = gated(dir);
+    applyEvent(store, pr, { type: "trigger", source: "team_request" }, {}, at);
+
+    expect(await tendParkedReviews({ store, recovery: r, comment: g.comment })).toEqual({
+      lifted: [],
+      said: [pr],
+    });
+    expect(r.killSession).not.toHaveBeenCalled();
+    expect(store.isWorkerParked(pr)).toBe(true);
+    // It does not claim that nothing was posted, or that asking again helps.
+    expect((g.posts[0]!.body as { body: string }).body).toBe(
+      "The automatic review of this pull request could not be completed for commit `aaaaaaa`: " +
+        "it could not be confirmed whether the review was posted. It will be tried again when " +
+        "a new commit is pushed.",
+    );
+
+    applyEvent(store, pr, { type: "synchronize" }, { head_sha: NEXT }, at);
+    expect((await tendParkedReviews({ store, recovery: r, comment: g.comment })).lifted).toEqual([
+      pr,
+    ]);
+    expect(lifts(store).at(-1)).toMatchObject({ recovery: "auto-restart:new-head", ok: true });
+  });
+
+  // MUTATION: drop `held` from the lift's condition — a paused PR's session
+  // is restarted and its round queued under the operator's own hold.
+  it("leaves a paused PR parked, with its evidence unspent", async () => {
+    const { store, pr } = setup();
+    parked(store, pr);
+    const r = recovery();
+    applyEvent(store, pr, { type: "synchronize" }, { head_sha: NEXT }, at);
+    store.pausePr(pr, { issuer: "operator", expires_at: null }, "hold");
+
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([]);
+    expect(r.killSession).not.toHaveBeenCalled();
+
+    store.resumePr(pr, "operator");
+    expect((await tendParkedReviews({ store, recovery: r })).lifted).toEqual([pr]);
   });
 });

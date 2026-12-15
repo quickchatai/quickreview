@@ -925,6 +925,23 @@ describe("compaction through ledger-pin", () => {
     );
   });
 
+  // MUTATION: drop the `compaction_start` report from the worker's session
+  // listener (src/botworker.ts) — the daemon is never told pi compacts, and a
+  // compaction before `agent_start` reads as a command never accepted.
+  it("tells the daemon when pi's compaction starts and when it ends", async () => {
+    const filler = "word ".repeat(400);
+    const { code } = await round(
+      `ORDER ${filler}\n`,
+      script([bash("echo reading"), say(`ROUND DONE ${filler}`)]),
+    );
+    expect(code).toBe(EXIT.ok);
+    const kinds = daemon.events.map((e) => `${e.kind}:${stageOf(e)}`);
+    const running = kinds.indexOf("progress:compaction_running");
+    expect(running).toBeGreaterThan(-1);
+    expect(kinds.indexOf("progress:compaction_ended")).toBeGreaterThan(running);
+    expect(kinds.indexOf("compacted:")).toBeGreaterThan(running);
+  });
+
   // The summary is a paid request like a turn: the round's price is every
   // call it made, the summary's included.
   // MUTATION: drop the compaction_end case from EventCostMeter.add — the
