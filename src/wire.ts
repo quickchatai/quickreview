@@ -1034,6 +1034,13 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       log,
     }),
     hooks: botHost,
+    // The lift of a parked review is restart-session's recovery, with the
+    // same hooks the operator's command gets (`restartSession` below).
+    parkedRecovery: {
+      killSession: (pr) => workerWorld.host.killSession(pr),
+      workerRuns: (pr) => workerLive.runs(pr),
+      rotateSession: (pr) => workerWorld.host.rotateSession(pr),
+    },
     writeInbox,
     renderPrompt,
     ecosystem,

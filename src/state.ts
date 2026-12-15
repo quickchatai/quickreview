@@ -8235,6 +8235,63 @@ export class StateStore {
     this.logEvent("self_requeue_backoff_lifted", pr, { by });
   }
 
+  // ---- a review parked for the operator -----------------------------------
+
+  /** The newest request a person made for this PR's review (a label, a team
+   * request, a manual trigger: any `pr_transition` trigger the reconcile poll
+   * did not derive by itself) since the incident was recorded, as its event
+   * id; undefined when there is none. A request on a row already queued keeps
+   * the row's `trigger_ts`, so the lifecycle log is where it is read. */
+  humanRequestSinceFailure(pr: number, incidentId: string): number | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT MAX(id) AS id FROM events
+          WHERE pr=@pr AND kind='pr_transition' AND json_valid(payload)
+            AND json_extract(payload, '$.event')='trigger'
+            AND COALESCE(json_extract(payload, '$.source'), 'reconcile')!='reconcile'
+            AND id > COALESCE((SELECT MAX(id) FROM events
+                                WHERE pr=@pr AND kind='review_failed_loud' AND json_valid(payload)
+                                  AND json_extract(payload, '$.incident_id')=@incident), 0)`,
+      )
+      .get({ pr, incident: incidentId }) as { id: number | null } | undefined;
+    return row?.id ?? undefined;
+  }
+
+  /** Whether this piece of evidence (a head, a person's request) already
+   * lifted a parked review of the PR. Evidence lifts once: a review that
+   * parks again on it waits for newer evidence or the operator. */
+  parkLiftSpent(pr: number, evidence: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM events
+            WHERE pr=? AND kind='review_park_lifted' AND json_valid(payload)
+              AND json_extract(payload, '$.evidence')=? LIMIT 1`,
+        )
+        .get(pr, evidence) !== undefined
+    );
+  }
+
+  /** What the pull request was told of a parked incident: `said` once the
+   * comment went through the gate (posted, written to the dry-run dir, or
+   * refused by a guard: each is the gate's one answer), else how many
+   * attempts threw. */
+  parkedCommentRecord(pr: number, incidentId: string): { said: boolean; failures: number } {
+    const rows = this.db
+      .prepare(
+        `SELECT kind, COUNT(*) AS n FROM events
+          WHERE pr=? AND kind IN ('review_parked_comment','review_parked_comment_failed')
+            AND json_valid(payload) AND json_extract(payload, '$.incident_id')=?
+          GROUP BY kind`,
+      )
+      .all(pr, incidentId) as Array<{ kind: string; n: number }>;
+    const count = (kind: string): number => rows.find((r) => r.kind === kind)?.n ?? 0;
+    return {
+      said: count("review_parked_comment") > 0,
+      failures: count("review_parked_comment_failed"),
+    };
+  }
+
   /**
    * Requeues of one mode that only a finished round's evidence can raise
    * (`round_self_requeued` with mode `posting_unconfirmed`: its review never

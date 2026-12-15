@@ -27,6 +27,20 @@
   over (`the worker was ended: stage_accept`) instead of the worker's own
   last words.
 
+- **A review the daemon gave up on says so on the pull request, and a push or
+  a fresh request restarts it.** A pull request whose review failed for good
+  (its workers failed twice in a row, or its retries ran out with no automatic
+  retry) was held until an operator pressed `u`; nothing on the pull request
+  said so, and a new commit or a new review request was ignored. The daemon
+  now posts one comment per such failure, saying the review could not be
+  completed for the commit and what restarts it. A new commit restarts the
+  review by itself, on a fresh session, as `restart-session` does; so does a
+  review requested again after the failure, except where a review may
+  already have been posted for that commit, which still waits for a new
+  commit or the operator. Each push or request restarts it once: a review
+  that fails again the same way stays held until the next one. In dry-run
+  the comment is written to `state/dryrun/` like every other post.
+
 ## 1.8.0
 
 - **A check GitHub never marked finished no longer holds an approval back for

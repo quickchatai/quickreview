@@ -46,6 +46,7 @@ import { ledgerFilePath } from "./sessionpaths.js";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import type { RepoFactsQuery } from "./lessonselect.js";
 import { bootDrainFate, sweepExpiredLevers } from "./levers.js";
+import { tendParkedReviews, type ParkedReviewDeps } from "./operator-recovery.js";
 import {
   PingPongLedger,
   ThreadDecisionWatcher,
@@ -202,6 +203,12 @@ export interface DaemonDeps {
   prOwnedDelta?: import("./dispatch.js").DispatchDeps["prOwnedDelta"];
   /** Pin a reviewed head against gc — `WorktreeManager.pinReviewedHead`. */
   pinReviewedHead?: (pr: number, sha: string) => Promise<boolean>;
+  /** restart-session's hooks, for the lift of a review parked for the
+   * operator once its PR has a new head or a person's fresh request
+   * (src/operator-recovery.ts `tendParkedReviews`; wire.ts passes the worker
+   * host's kill and rotation). Absent ⇒ a parked review is said on its pull
+   * request and lifted by the operator alone. */
+  parkedRecovery?: ParkedReviewDeps["recovery"];
   /** Base-branch migration paths at a sha, for the collision pre-check.
    * Absent ⇒ no git: the pre-check is skipped and logged. */
   listBaseMigrations?: (baseSha: string) => Promise<string[]>;
@@ -1114,6 +1121,20 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
   };
 
   const pump = async (): Promise<void> => {
+    // A review parked for the operator is said on its pull request, and a new
+    // head or a person's fresh request lifts it, before the queue is read:
+    // the dispatch below starts the lifted review's round.
+    await guard("parked reviews", () =>
+      tendParkedReviews({
+        store,
+        ...(gh.createIssueComment
+          ? { comment: (pr, body, note) => gh.createIssueComment!(pr, body, note) }
+          : {}),
+        ...(deps.parkedRecovery ? { recovery: deps.parkedRecovery } : {}),
+        ...(deps.now ? { now: deps.now } : {}),
+        log: (line) => log(line),
+      }),
+    );
     await guard("dispatch", async () => {
       // Session levers that lapsed since the last tick leave the ledger here;
       // the readers below already treat them as gone. A drain that lapsed (a
