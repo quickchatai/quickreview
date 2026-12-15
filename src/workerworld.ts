@@ -23,7 +23,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AnswerHost, answerCapsOf } from "./answerworker.js";
 import type { ControlCommand } from "./commands.js";
-import type { Config } from "./config.js";
+import { DEFAULT_SESSION_COMPACTION_MAX_S, type Config } from "./config.js";
 import { DebugRoundManager } from "./debuground.js";
 import type { FileOutcome } from "./improvements.js";
 import { identityVars } from "@quickchatai/pi-quickreview/src/include.js";
@@ -370,6 +370,12 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     modelEnv: () => modelEnvFrom(cfg.github.secrets_dir),
     ...(o.nodeBin ? { nodeBin: o.nodeBin } : {}),
     answer: answerCapsOf(cfg.daemon),
+    // How long a compaction a worker reports running is waited for, before
+    // `accepted` and after a turn that settled without a verdict.
+    limits: {
+      compactionMaxMs:
+        (cfg.daemon.session_compaction_max_s ?? DEFAULT_SESSION_COMPACTION_MAX_S) * 1000,
+    },
     settled: (s) => answerRef?.onSettled(s),
     post: {
       root,

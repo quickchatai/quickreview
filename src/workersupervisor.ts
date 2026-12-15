@@ -16,7 +16,9 @@
 //     deadlines tolerate the 0.7-2.5 s a wave's session creation blocks its event
 //     loop (tests/cpu-gate: staggered grants will shorten it, not remove it). A
 //     worker is ended when it stops talking, when a stage runs over, or at its
-//     wall clock: SIGTERM to the group, SIGKILL after the grace.
+//     wall clock: SIGTERM to the group, SIGKILL after the grace. A worker that
+//     says pi is compacting is not one that never accepted: the accept window
+//     does not count that time, up to `compactionMaxMs`.
 //   - LEASE. A file per session (src/workerlease.ts) names the leader's pid, pgid,
 //     start time and the boot/container id, fenced by an owner token. Pids and
 //     pgids repeat in a recreated container, so the daemon's boot signals a
@@ -129,8 +131,17 @@ export interface WorkerLimits {
   /** Spawn to `ready`: the connect, the spec, the login, the session open (a
    * resume parses the whole JSONL). */
   readyMs: number;
-  /** `ready` to `accepted`: the planned wave starts first, then the order. */
+  /** `ready` to `accepted`: the planned wave starts first, then the order.
+   * Time the worker reports spent compacting is not counted
+   * (`compactionMaxMs`). */
   acceptMs: number;
+  /** How long a compaction the worker reports running is waited for
+   * (`[daemon] session_compaction_max_s`). pi summarises a session's history
+   * before the turn that would overflow it, and `accepted` comes only after:
+   * until this much compacting, the accept window does not run, and a session
+   * that settled without a verdict is not ended under its own compaction
+   * (`compacting`). Past it the worker is ended as any other that ran over. */
+  compactionMaxMs: number;
   /** The interval the worker is told to beat at (`heartbeat_ms` in its spec). */
   heartbeatMs: number;
   /** Beats a worker may miss before it counts as silent... */
@@ -161,6 +172,7 @@ export interface WorkerLimits {
 export const DEFAULT_WORKER_LIMITS: WorkerLimits = {
   readyMs: 120_000,
   acceptMs: 120_000,
+  compactionMaxMs: 600_000,
   heartbeatMs: 15_000,
   missedBeats: 4,
   stallAllowanceMs: 5_000,
@@ -364,6 +376,11 @@ interface LiveWorker {
   lastSeen: number;
   readyAt: number | undefined;
   acceptedAt: number | undefined;
+  /** When the compaction the worker reports running began: pi's own before a
+   * turn, or the worker's after its round. Undefined while none runs. */
+  compactingSince: number | undefined;
+  /** What the compactions that ended before `accepted` took. */
+  compactedMs: number;
   verdictWritten: boolean;
   posted: number;
   failedReason: string | undefined;
@@ -577,6 +594,16 @@ export class WorkerSupervisor {
           );
         }
         break;
+      case "progress":
+        // pi's own compaction (`compaction_running`, then `compaction_ended`)
+        // and the worker's after its round (`compacting`, then `compacted`).
+        if (b["stage"] === "compaction_running" || b["stage"] === "compacting")
+          rec.compactingSince ??= t;
+        else if (b["stage"] === "compaction_ended") this.compactionEnded(rec, t);
+        break;
+      case "compacted":
+        this.compactionEnded(rec, t);
+        break;
       case "verdict_written":
         rec.verdictWritten = true;
         break;
@@ -606,6 +633,36 @@ export class WorkerSupervisor {
       this.log(`worker observer failed: ${String(e)}`);
     }
   };
+
+  private compactionEnded(rec: LiveWorker, t: number): void {
+    if (rec.compactingSince === undefined) return;
+    if (rec.acceptedAt === undefined) rec.compactedMs += t - rec.compactingSince;
+    rec.compactingSince = undefined;
+  }
+
+  /** The time the accept window does not count: what the worker has spent
+   * compacting since `ready`, a compaction still running included, up to the
+   * bound a compaction is given. A worker that compacts for longer runs its
+   * accept window out and is ended for it (`stage_accept`). */
+  private compactionHoldMs(rec: LiveWorker, t: number): number {
+    const running = rec.compactingSince === undefined ? 0 : t - rec.compactingSince;
+    return Math.min(rec.compactedMs + running, this.limits.compactionMaxMs);
+  }
+
+  /**
+   * True while the session's worker reports a compaction running that began no
+   * longer than `compactionMaxMs` ago. The stage supervisor asks before it ends
+   * a session that settled without a verdict: the worker compacts after its
+   * turn and exits by itself, and ending it there throws the summary away and
+   * counts a failure against the PR. False for a worker that is ending, and
+   * once the compaction has outlasted its bound.
+   */
+  compacting(session: string): boolean {
+    const rec = this.bySession.get(session);
+    if (!rec || rec.settled || rec.killedFor !== undefined) return false;
+    if (rec.compactingSince === undefined) return false;
+    return this.now() - rec.compactingSince <= this.limits.compactionMaxMs;
+  }
 
   /** The model a worker says its command runs on (`ready`'s `route`). A report
    * that is absent or does not check records nothing, and a store that cannot
@@ -863,6 +920,8 @@ export class WorkerSupervisor {
       lastSeen: t0,
       readyAt: undefined,
       acceptedAt: undefined,
+      compactingSince: undefined,
+      compactedMs: 0,
       verdictWritten: false,
       posted: 0,
       failedReason: undefined,
@@ -1023,7 +1082,10 @@ export class WorkerSupervisor {
       if (t >= rec.wallDeadline) this.end(rec, "wall_clock");
       else if (rec.readyAt === undefined) {
         if (t - rec.spawnedAt > this.limits.readyMs) this.end(rec, "stage_ready");
-      } else if (rec.acceptedAt === undefined && t - rec.readyAt > this.limits.acceptMs)
+      } else if (
+        rec.acceptedAt === undefined &&
+        t - rec.readyAt - this.compactionHoldMs(rec, t) > this.limits.acceptMs
+      )
         this.end(rec, "stage_accept");
       else if (t - rec.lastSeen > rec.staleMs) this.end(rec, "heartbeat_lost");
     }
@@ -1134,11 +1196,16 @@ export class WorkerSupervisor {
       this.breaker.success(pr);
       return;
     }
+    // A worker this supervisor ended is counted by why it was ended (the stage
+    // that ran over, the lost heartbeat, the wall clock): what the dying worker
+    // said of its turn is the kill's effect, not the failure.
     const error =
-      rec.failedReason ??
-      (outcome.kind === "acked"
-        ? `the worker reported a failure and exited ${code}`
-        : outcome.reason);
+      rec.killedFor !== undefined && outcome.kind !== "acked"
+        ? outcome.reason
+        : (rec.failedReason ??
+          (outcome.kind === "acked"
+            ? `the worker reported a failure and exited ${code}`
+            : outcome.reason));
     const res = this.breaker.failure(pr, rec.row.id, error);
     if (res.parked && outcome.kind === "requeue")
       this.deps.store.failPendingSessionCommand(

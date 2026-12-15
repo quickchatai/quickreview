@@ -549,6 +549,12 @@ export class WorkerSessionHost implements SessionHooks {
     return this.supervisor.runs(prSessionName(pr));
   }
 
+  /** SessionHooks: the PR's worker reports a compaction running, inside the
+   * bound the supervisor gives one (`WorkerSupervisor.compacting`). */
+  async sessionCompacting(pr: number): Promise<boolean> {
+    return this.supervisor.compacting(prSessionName(pr));
+  }
+
   /** SessionHooks: end the PR's worker so the requeued round's dispatch starts a
    * fresh one (live-but-stuck recovery, and the operator's restart-session fence).
    * Returns only once the worker is reaped; a worker that outlives the kill throws,

@@ -722,6 +722,11 @@ export interface SessionHooks {
    * checker treats an overdue round as not stuck: the overdue-anomaly path
    * stands, with no self-requeue. */
   sessionAlive?(pr: number): Promise<boolean>;
+  /** True while the PR's session is compacting its history, within the bound
+   * its host gives a compaction. Read before a session that settled without a
+   * verdict is ended: the host compacts after the turn and ends by itself, so
+   * the kill waits for it. Optional: absent ⇒ nothing is waited for. */
+  sessionCompacting?(pr: number): Promise<boolean>;
   /** Kill the PR's tmux session so the next dispatch rebirths it fresh. Read
    * by the live-but-stuck self-requeue: an overdue round whose session is
    * alive but wedged is killed + requeued instead of left to the anomaly

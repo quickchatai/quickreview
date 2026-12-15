@@ -112,6 +112,7 @@ function rig(
     now?: () => number;
     /** The git the rig's worktree manager runs answers for this checkout. */
     checkout?: { head: () => string };
+    daemon?: Partial<Config["daemon"]>;
   } = {},
 ) {
   const root = join(dir, "root");
@@ -128,6 +129,7 @@ function rig(
     models: { ...base.models, model: "local/m", ...models },
     openviking: { ...base.openviking, enabled: true, ...over },
     login_refresh: { ...base.login_refresh, enabled: more.loginRefresh === true },
+    daemon: { ...base.daemon, ...more.daemon },
   };
   const tmuxCalls: string[][] = [];
   let sessionsRef: PiSessionManager | undefined;
@@ -277,6 +279,14 @@ describe("the worker world", () => {
     expect(spec.env["QCR_WORKTREE"]).toBe(r.sessions.worktrees.worktreePath(7));
     expect(spec.session_dir).toBe(r.sessions.sessionDir("pr-7"));
     expect(spec).toMatchObject({ mode: "round", pr: 7, session: "pr-7", round_no: roundNo });
+  });
+
+  // MUTATION: drop `limits` from the WorkerSupervisor built in
+  // src/workerworld.ts — the supervisor keeps its own ten minutes whatever the
+  // config says, and `[daemon] session_compaction_max_s` is read by nothing.
+  it("gives the supervisor the config's bound on a compaction", () => {
+    const r = rig({}, {}, { daemon: { session_compaction_max_s: 45 } });
+    expect(r.world.supervisor.limits.compactionMaxMs).toBe(45_000);
   });
 
   const wake = (r: ReturnType<typeof rig>): WorkerSpec =>

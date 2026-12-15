@@ -444,6 +444,97 @@ describe("ending a worker", () => {
     await until(finished(idle.sup));
   });
 
+  /** A worker past `ready` that says nothing more by itself, on a fake clock,
+   * and a way to speak its events for it. */
+  async function readyWorker(limits: Partial<WorkerLimits>) {
+    const clock = { t: 5_000_000 };
+    const r = await rig({ mode: "silent", wallMs: 100_000_000, now: () => clock.t, limits });
+    const row = r.submit();
+    const info = await r.sup.launch(row.id);
+    await until(() => r.observed.some((o) => o.kind === "ready"));
+    const ctx: RequestContext = {
+      commandId: row.id,
+      role: "worker",
+      pr: PR,
+      generation: info.generation,
+      mayPost: false,
+      answer: false,
+      lease: "none",
+      requirePr: () => {},
+    };
+    const say = (kind: Parameters<WorkerSupervisor["onEvent"]>[1], body: unknown = {}): void =>
+      r.sup.onEvent(ctx, kind, body);
+    /** Time passes, with the worker's heartbeat at the end of it. */
+    const pass = (ms: number): void => {
+      clock.t += ms;
+      say("progress", { stage: "heartbeat" });
+      r.sup.tick();
+    };
+    return { r, row, say, pass };
+  }
+
+  // MUTATION: take `- this.compactionHoldMs(rec, t)` out of the accept check
+  // in WorkerSupervisor.tick (src/workersupervisor.ts) — the worker is ended
+  // `stage_accept` while pi compacts; this fails.
+  it("does not end a worker that reports pi compacting past the accept window, and takes its accept afterwards", async () => {
+    const w = await readyWorker({ acceptMs: 1_000, compactionMaxMs: 60_000 });
+    w.pass(500);
+    w.say("progress", { stage: "compaction_running" });
+    w.pass(30_000);
+    expect(w.r.sup.workers()[0]?.ending).toBeNull();
+    w.say("progress", { stage: "compaction_ended" });
+    // The window ran for 500 ms before the compaction and runs on after it.
+    w.pass(400);
+    expect(w.r.sup.workers()[0]?.ending).toBeNull();
+    w.say("accepted", { command_id: w.row.id });
+    expect(w.r.sup.workers()[0]).toMatchObject({ stage: "running", ending: null });
+    expect(w.r.store.getSessionCommand(w.row.id)!.started_at).not.toBeNull();
+  });
+
+  // MUTATION: drop the `Math.min(…, this.limits.compactionMaxMs)` cap in
+  // compactionHoldMs — a compaction that never ends holds the accept window
+  // open until the wall clock; this fails.
+  it("ends a worker whose compaction outlasts its bound, for the accept window", async () => {
+    const w = await readyWorker({ acceptMs: 1_000, compactionMaxMs: 60_000 });
+    w.say("progress", { stage: "compaction_running" });
+    w.pass(60_000 + 1_000 - 1);
+    expect(w.r.sup.workers()[0]?.ending).toBeNull();
+    w.pass(2);
+    expect(w.r.sup.workers()[0]?.ending).toBe("stage_accept");
+    await until(finished(w.r.sup));
+  });
+
+  // MUTATION: drop the stage `compacting` from the `progress` case of
+  // WorkerSupervisor.onEvent — the stage supervisor is told nothing runs and
+  // ends the worker under its own compaction; this fails. Answer true from
+  // `compacting` whatever the compaction's age — the last expectation fails.
+  it("says a worker compacts after its round, until `compacted` or the bound", async () => {
+    const w = await readyWorker({ compactionMaxMs: 60_000 });
+    w.say("accepted", { command_id: w.row.id });
+    expect(w.r.sup.compacting(SESSION)).toBe(false);
+    w.say("progress", { stage: "compacting" });
+    w.pass(30_000);
+    expect(w.r.sup.compacting(SESSION)).toBe(true);
+    w.say("compacted", { status: "compacted" });
+    expect(w.r.sup.compacting(SESSION)).toBe(false);
+
+    w.say("progress", { stage: "compacting" });
+    w.pass(60_001);
+    expect(w.r.sup.compacting(SESSION)).toBe(false);
+  });
+
+  // MUTATION: read `rec.failedReason` first again in WorkerSupervisor.count —
+  // the breaker records what the dying worker said of its turn, and the park
+  // no longer names the stage that ran over; this fails.
+  it("counts a worker it ended by the stage that ran over, whatever the worker said on its way out", async () => {
+    const w = await readyWorker({ acceptMs: 1_000 });
+    w.pass(1_001);
+    expect(w.r.sup.workers()[0]?.ending).toBe("stage_accept");
+    w.say("failed", { code: 1, reason: "the round: the turn failed" });
+    await until(finished(w.r.sup));
+    expect(w.r.store.workerBreaker(PR)?.last_error).toContain("stage_accept");
+  });
+
   it("an operator's end fails the command; stop() requeues it for the next daemon", async () => {
     const r = await rig({ mode: "term-ok" });
     const row = r.submit();

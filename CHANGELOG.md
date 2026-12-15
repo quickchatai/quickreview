@@ -12,6 +12,21 @@
   review fails loud, as it does for a required pass that failed. A verdict
   applied at the commit, or a new commit, renews it.
 
+- **A session that is compacting is no longer taken for a hung one.** pi
+  summarises a long conversation before the turn that would pass its window,
+  and a worker reports its command accepted only once that turn starts. On a
+  long-running pull request the summary could take longer than the two
+  minutes a worker has to accept: the worker was ended (`stage_accept`), the
+  next one met the same history, and two in a row parked the pull request.
+  A worker now says when a compaction runs, and that time does not count
+  against the accept window. A session that ended its round without a verdict
+  is likewise left to finish the compaction its worker runs after the turn
+  before it is ended; the round's requeue waits for it. Both waits are
+  bounded by `[daemon] session_compaction_max_s` (600), which nothing read
+  before. A worker the daemon ended is now recorded by the stage that ran
+  over (`the worker was ended: stage_accept`) instead of the worker's own
+  last words.
+
 ## 1.8.0
 
 - **A check GitHub never marked finished no longer holds an approval back for
