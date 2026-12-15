@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 1.8.1
 
 - **A lens pass that runs out of time is asked to report, not started
   again.** A pass the deadline ended used to be retried from nothing on a new
