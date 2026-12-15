@@ -345,8 +345,7 @@ interface OpenSession {
  * has nothing to report. */
 function hasAnswer(messages: readonly LensMessage[]): boolean {
   return messages.some(
-    (m) =>
-      m.role === "assistant" && m["stopReason"] !== "error" && m["stopReason"] !== "aborted",
+    (m) => m.role === "assistant" && m["stopReason"] !== "error" && m["stopReason"] !== "aborted",
   );
 }
 
