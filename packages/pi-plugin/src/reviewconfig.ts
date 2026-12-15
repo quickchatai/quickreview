@@ -971,10 +971,12 @@ export const DEFAULT_PASS_TIERS: Readonly<Record<string, PassTier>> = Object.fre
   ...Object.fromEntries(STATE_FAMILY.map((lens) => [lens, RISK_TIER] as const)),
 });
 
-/** `[engine] lens_pass_deadline_min` when the file does not set it: a
- * healthy pass takes 20-100 s and the slowest about 4 min, so 8 min only
- * ever cuts a stalled one. */
-export const DEFAULT_LENS_PASS_DEADLINE_MIN = 8;
+/** `[engine] lens_pass_deadline_min` when the file does not set it. Long
+ * enough that a pass reading a large change on a slow model finishes inside
+ * it, and short enough that a pass that uses both of its attempts, twice
+ * the deadline at most (30 min), still ends inside the daemon's bound on a
+ * round's passes, `[daemon] round_passes_max_min` (35 by default). */
+export const DEFAULT_LENS_PASS_DEADLINE_MIN = 15;
 
 /** `[engine] lens_cache_stagger_ms`'s default — every reader's fallback too
  * (`packages/pi-plugin/src/engine/lens/env.ts` keeps the env reader's copy, pinned equal by a

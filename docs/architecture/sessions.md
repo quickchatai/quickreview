@@ -383,7 +383,7 @@ lens deadline classify the provider's whole message before they bound it
 usage-limit qualifier, is led by words naming it). The worker's own pi
 sessions retry a provider for about 13 minutes per request (`BOT_RETRY`)
 before any of this; an operator's `retry` in the agent dir's settings.json
-wins. A lens pass's shorter per-pass deadline can end it while pi still
+wins. A lens pass's own per-pass deadline can end it while pi still
 retries; its failure then names the provider error pi was retrying, so a
 required pass an outage kept from completing still reads as transient. Any
 answer from the provider since (a replacement attempt's first reply, say)

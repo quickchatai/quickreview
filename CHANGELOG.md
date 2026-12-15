@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A lens pass gets 15 minutes by default, up from 8.** On a large change
+  with a slower model a required pass could still be reading when
+  `[engine] lens_pass_deadline_min` ended it, twice, and the round never
+  posted. The default is now 15: a pass that uses both of its attempts ends
+  inside 30 minutes, under `[daemon] round_passes_max_min` (35). A config
+  that sets the key keeps its own value.
+
 - **A round that keeps ending without a verdict is retried a bounded number
   of times.** A session whose required passes fail ends its round without a
   verdict file, and the daemon requeues the round. Each replacement started
