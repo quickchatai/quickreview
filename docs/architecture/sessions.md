@@ -383,10 +383,19 @@ lens deadline classify the provider's whole message before they bound it
 usage-limit qualifier, is led by words naming it). The worker's own pi
 sessions retry a provider for about 13 minutes per request (`BOT_RETRY`)
 before any of this; an operator's `retry` in the agent dir's settings.json
-wins. A lens pass's shorter per-pass deadline can end it while pi still
+wins. A lens pass has a deadline of its own (`[engine]
+lens_pass_deadline_min`) and two attempts under it. A first attempt the
+deadline ends is not started again: the second attempt continues the same
+session, which is told its time is up and asked to report the findings it
+has and name the changed files it did not get to (`PASS_REPORT_MESSAGE`,
+`packages/pi-plugin/src/engine/lens/deadline.ts`), so what the pass read is
+not read twice. The second attempt is a fresh session with the task sent
+again only when the first left nothing to continue: no session, a prompt pi
+refused, or a model that never answered. A second timeout fails the pass.
+The deadline can end a pass while pi still
 retries; its failure then names the provider error pi was retrying, so a
 required pass an outage kept from completing still reads as transient. Any
-answer from the provider since (a replacement attempt's first reply, say)
+answer from the provider since (a second attempt's first reply, say)
 forgets that error, so a pass that recovered and then timed out on its own
 reads as a bare timeout. A
 login the worker's own check refused fails in words that keep the incident

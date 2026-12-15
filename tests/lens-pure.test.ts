@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_LENS_PASS_DEADLINE_MIN,
+  DEFAULT_ROUND_PASSES_MAX_MIN,
   ENGINE_DEFAULTS,
   LENS_RUNTIME_KINDS,
   parseConfig,
@@ -198,7 +199,7 @@ describe("config.toml [engine] lens_* (the retired [pi] subagent_* keys)", () =>
 
   // The cache group is larger than a round has lenses: one key, and one
   // warm-up, for each model, tool list and thinking level of a round.
-  it("defaults: width 4, cache group 32, stagger 2500 ms, deadline 8 minutes", () => {
+  it("defaults: width 4, cache group 32, stagger 2500 ms, deadline 15 minutes", () => {
     const e = parseConfig(toml).engine;
     expect(e).toEqual(ENGINE_DEFAULTS);
     expect(e).toMatchObject({
@@ -207,7 +208,15 @@ describe("config.toml [engine] lens_* (the retired [pi] subagent_* keys)", () =>
       lens_cache_stagger_ms: 2500,
       lens_pass_deadline_min: DEFAULT_LENS_PASS_DEADLINE_MIN,
     });
-    expect(DEFAULT_LENS_PASS_DEADLINE_MIN).toBe(8);
+    expect(DEFAULT_LENS_PASS_DEADLINE_MIN).toBe(15);
+  });
+
+  // A pass that uses both of its attempts takes twice the deadline at most,
+  // and the daemon ends a round whose passes are not done by its passes bound.
+  // MUTATION: set DEFAULT_LENS_PASS_DEADLINE_MIN to 18 in
+  // packages/pi-plugin/src/reviewconfig.ts — this fails.
+  it("a pass's two attempts at the default deadline fit inside the round's passes bound", () => {
+    expect(2 * DEFAULT_LENS_PASS_DEADLINE_MIN).toBeLessThan(DEFAULT_ROUND_PASSES_MAX_MIN);
   });
 
   it("reads each key; 0 switches the deadline and the cache off", () => {

@@ -42,8 +42,15 @@
 //     pack file its task names.
 //   - Staggered. Sessions are created sessionGapMs apart, per host: building a
 //     wave at once blocks the event loop for seconds (docs/cpu-gate.md, finding 4).
-//   - Bounded in time. With a deadline, an attempt the timer ends is aborted and
-//     retried once on a FRESH session; a second timeout answers timedOut.
+//   - Bounded in time. With a deadline, an attempt the timer ends is aborted,
+//     and the pass gets one more attempt under a fresh deadline. That attempt
+//     continues the SAME session, which is told its time is up and asked to
+//     report what it has (deadline.ts PASS_REPORT_MESSAGE): what the pass read
+//     is not read again. It starts on a fresh session only when the first
+//     attempt left none to continue (no session, a task never sent, a prompt
+//     that threw, a model that never answered). A second timeout answers
+//     timedOut. A session that serves both attempts is read for its spend and
+//     disposed once.
 //   - On the host's route, unless its agent names a model. An agent file with
 //     no `model:` (an unpinned tier's) runs on the model the host resolved for
 //     the run (PiHost.route): asked once per runner, that model's spec keys the
@@ -95,7 +102,12 @@ import {
   type CacheLease,
 } from "./cache-run.js";
 import { LensActivityTracker, type LensActivity } from "./activity.js";
-import { ProviderRetryWatch, passTimeoutMessage, runUnderDeadline } from "./deadline.js";
+import {
+  PASS_REPORT_MESSAGE,
+  ProviderRetryWatch,
+  passTimeoutMessage,
+  runUnderDeadline,
+} from "./deadline.js";
 import { isPackFirstApi, leafCache, renderPrefixDigest, type PrefixDigest } from "./leaf-cache.js";
 import type { AgentRegistry, LensAgent } from "./registry.js";
 import { localPermits, type Permit, type Permits } from "./permits.js";
@@ -174,12 +186,13 @@ export interface LensRunConfig {
   sessionGapMs?: number;
   progress?: LensProgressSink;
   /** Keep each pass's session JSONL under `<sessionsDir>/<run id>/`, so a
-   * finished lens opens in pi (`qcr open --lens`). A retried pass writes a second
-   * file beside the first. Omitted: the passes stay in memory. */
+   * finished lens opens in pi (`qcr open --lens`). A pass whose second attempt
+   * started on a fresh session writes a second file beside the first. Omitted:
+   * the passes stay in memory. */
   sessionsDir?: string;
   /** The lens session's LiveEvent log (`lens-<id>.jsonl`): given the run's id
-   * and agent, returns the sink the session's events are fed to. Closed when
-   * the attempt ends. A sink that cannot be made is a warning, never a failure. */
+   * and agent, returns the sink the session's events are fed to. Closed with
+   * the session. A sink that cannot be made is a warning, never a failure. */
   live?: (id: string, agent: string) => LiveSink;
   /** Hears every extension error pi reports instead of throwing. */
   onExtensionError?: (agent: string, id: string, error: ExtensionError) => void;
@@ -313,6 +326,27 @@ interface Reading {
   errorMessage: string | undefined;
   /** Set when the turn threw instead of settling. */
   failure: string | undefined;
+}
+
+/** A session of a pass and what is attached to it, from the moment the host
+ * made it until the pass closes it. */
+interface OpenSession {
+  session: AgentSession;
+  sessionId: string;
+  /** Counted among the runner's live sessions. */
+  entered: boolean;
+  sink?: LiveSink;
+  unhear?: () => void;
+  unsubscribe?: () => void;
+}
+
+/** Whether the model answered at least once in these messages: an assistant
+ * message the provider finished. A session without one has read nothing and
+ * has nothing to report. */
+function hasAnswer(messages: readonly LensMessage[]): boolean {
+  return messages.some(
+    (m) => m.role === "assistant" && m["stopReason"] !== "error" && m["stopReason"] !== "aborted",
+  );
 }
 
 /** Whether a session event is an assistant answer that asks for a tool: the
@@ -886,102 +920,163 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
       else s.dispose();
     };
 
-    const attempt = async (signal: AbortSignal): Promise<Reading> => {
-      let session: AgentSession | undefined;
-      let sessionId: string | undefined;
-      let entered = false;
-      let sink: LiveSink | undefined;
-      let unsubscribe: (() => void) | undefined;
-      let unhear: (() => void) | undefined;
+    /** The end of a session, once: its spend joins the pass's here and nowhere
+     * else, so a session that served both attempts is counted once, and it is
+     * disposed here and nowhere else. */
+    const close = (o: OpenSession): void => {
       try {
-        const spec: HostSessionSpec = {
-          ...baseSpec(agent, on, [
-            config.bashGuard,
-            ...config.leafTools(agent),
-            // The rewrite hook is a packed group's alone.
-            ...(lease !== undefined && pack !== undefined
-              ? [
-                  leafCache({
-                    pack,
-                    cacheKey: lease.key,
-                    body: agent.body,
-                    onUnexpected: () =>
+        spent = addUsage(spent, readSession(o.session).usage);
+      } catch {
+        // nothing readable: the spend is unknown, not guessed
+      }
+      try {
+        retire(o.session);
+      } catch {
+        // already disposed
+      }
+      if (o.entered) leave(o.sessionId);
+      o.unhear?.();
+      o.unsubscribe?.();
+      o.sink?.close();
+    };
+
+    /** A fresh session for the pass, with its listeners on. One that could not
+     * be set up whole is closed before this throws. */
+    const open = async (signal: AbortSignal): Promise<OpenSession> => {
+      const spec: HostSessionSpec = {
+        ...baseSpec(agent, on, [
+          config.bashGuard,
+          ...config.leafTools(agent),
+          // The rewrite hook is a packed group's alone.
+          ...(lease !== undefined && pack !== undefined
+            ? [
+                leafCache({
+                  pack,
+                  cacheKey: lease.key,
+                  body: agent.body,
+                  onUnexpected: () =>
+                    warn(`lens ${agent.name} ${id}: request shape not as expected; sent unchanged`),
+                  onFirstRequest: (digest) => {
+                    seen.prefix ??= renderPrefixDigest(digest);
+                    const part = lease.differenceFromWarmup(digest);
+                    if (part !== undefined)
                       warn(
-                        `lens ${agent.name} ${id}: request shape not as expected; sent unchanged`,
-                      ),
-                    onFirstRequest: (digest) => {
-                      seen.prefix ??= renderPrefixDigest(digest);
-                      const part = lease.differenceFromWarmup(digest);
-                      if (part !== undefined)
-                        warn(
-                          `cache group ${lease.key}: the request of ${agent.name} does not extend its warm-up's (it differs in ${part}), so its lenses read nothing of the warm-up from cache`,
-                        );
-                    },
-                  }),
-                ]
-              : []),
-          ]),
-          appendSystemPrompt: [agent.body],
-          ...(config.sessionsDir !== undefined
-            ? { persist: { sessionDir: join(config.sessionsDir, id) } }
-            : {}),
-          ...(lease !== undefined ? { sessionId: lease.key } : {}),
-          onExtensionError: (e) => config.onExtensionError?.(agent.name, id, e),
-        };
-        await awaitCreationSlot(config.host, sessionGapMs, signal);
-        signal.throwIfAborted();
-        session = await config.host.makeSession(spec);
-        sessionId = session.sessionId;
-        unhear = session.subscribe((event) => {
+                        `cache group ${lease.key}: the request of ${agent.name} does not extend its warm-up's (it differs in ${part}), so its lenses read nothing of the warm-up from cache`,
+                      );
+                  },
+                }),
+              ]
+            : []),
+        ]),
+        appendSystemPrompt: [agent.body],
+        ...(config.sessionsDir !== undefined
+          ? { persist: { sessionDir: join(config.sessionsDir, id) } }
+          : {}),
+        ...(lease !== undefined ? { sessionId: lease.key } : {}),
+        onExtensionError: (e) => config.onExtensionError?.(agent.name, id, e),
+      };
+      await awaitCreationSlot(config.host, sessionGapMs, signal);
+      signal.throwIfAborted();
+      const session = await config.host.makeSession(spec);
+      const o: OpenSession = { session, sessionId: session.sessionId, entered: false };
+      try {
+        o.unhear = session.subscribe((event) => {
           providerRetry.feed(event);
           if (activity.feed(event)) tell();
         });
         if (config.live !== undefined) {
           try {
             const made = config.live(id, agent.name);
-            sink = made;
-            unsubscribe = session.subscribe((event) => made.feed(event));
+            o.sink = made;
+            o.unsubscribe = session.subscribe((event) => made.feed(event));
           } catch (e) {
             warn(`live log for ${id} not started: ${String(e)}`);
           }
         }
-        if (lease === undefined && live.has(sessionId))
-          throw new Error(`session id ${sessionId} is already live: lens sessions need unique ids`);
-        if (lease !== undefined && sessionId !== lease.key)
-          throw new Error(`session id ${sessionId} is not its cache group's ${lease.key}`);
-        enter(sessionId);
-        entered = true;
-        signal.throwIfAborted();
-        const turn = session.prompt(`Task: ${request.task}`).then(
-          () => undefined,
-          (e: unknown) => (e instanceof Error ? e.message : String(e)),
-        );
-        let settled = false;
-        void turn.then(() => {
-          settled = true;
-        });
-        // An abort that lands before pi's agent is running is a no-op there, so
-        // it is repeated until the turn has settled.
-        const s = session;
-        let repeat: ReturnType<typeof setInterval> | undefined;
-        const onAbort = (): void => {
-          const stop = (): void => {
-            if (settled) {
-              if (repeat !== undefined) clearInterval(repeat);
-              return;
-            }
-            void s.abort().catch(() => {});
-          };
-          stop();
-          repeat = setInterval(stop, 100);
+        if (lease === undefined && live.has(o.sessionId))
+          throw new Error(
+            `session id ${o.sessionId} is already live: lens sessions need unique ids`,
+          );
+        if (lease !== undefined && o.sessionId !== lease.key)
+          throw new Error(`session id ${o.sessionId} is not its cache group's ${lease.key}`);
+        enter(o.sessionId);
+        o.entered = true;
+        return o;
+      } catch (e) {
+        close(o);
+        throw e;
+      }
+    };
+
+    /** One turn of a session: `text` is prompted, and the turn is cut when
+     * `signal` aborts. Resolves once the turn has settled, so the session is
+     * idle again: with undefined, or with the reason the prompt threw. */
+    const turnOf = async (
+      s: AgentSession,
+      text: string,
+      signal: AbortSignal,
+    ): Promise<string | undefined> => {
+      const turn = s.prompt(text).then(
+        () => undefined,
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      );
+      let settled = false;
+      void turn.then(() => {
+        settled = true;
+      });
+      // An abort that lands before pi's agent is running is a no-op there, so
+      // it is repeated until the turn has settled.
+      let repeat: ReturnType<typeof setInterval> | undefined;
+      const onAbort = (): void => {
+        const stop = (): void => {
+          if (settled) {
+            if (repeat !== undefined) clearInterval(repeat);
+            return;
+          }
+          void s.abort().catch(() => {});
         };
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-        const failure = await turn;
-        signal.removeEventListener("abort", onAbort);
-        if (repeat !== undefined) clearInterval(repeat);
-        const { reading, usage, turn1 } = readSession(session);
-        spent = addUsage(spent, usage);
+        stop();
+        repeat = setInterval(stop, 100);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      const failure = await turn;
+      signal.removeEventListener("abort", onAbort);
+      if (repeat !== undefined) clearInterval(repeat);
+      return failure;
+    };
+
+    /** The session the first attempt left for the second to continue: the
+     * timer ended it after the model had answered at least once and its turn
+     * had settled. An aborted turn leaves a session pi prompts again: the cut
+     * answer is not replayed and every tool call it had made has a result. */
+    const kept: { session: OpenSession | undefined } = { session: undefined };
+    let attemptNo = 0;
+
+    const attempt = async (signal: AbortSignal): Promise<Reading> => {
+      attemptNo += 1;
+      let o = kept.session;
+      kept.session = undefined;
+      try {
+        let failure: string | undefined;
+        if (o !== undefined) {
+          // The pass is out of time: it is asked for what it has, on the
+          // session that holds what it read.
+          signal.throwIfAborted();
+          failure = await turnOf(o.session, PASS_REPORT_MESSAGE, signal);
+          // A session that would not take the prompt cannot be continued:
+          // the attempt starts again on a fresh one.
+          if (failure !== undefined && !signal.aborted) {
+            close(o);
+            o = undefined;
+          }
+        }
+        if (o === undefined) {
+          o = await open(signal);
+          signal.throwIfAborted();
+          failure = await turnOf(o.session, `Task: ${request.task}`, signal);
+        }
+        const { reading, turn1 } = readSession(o.session);
         // The pass's first turn is its first attempt's, or unknown: a later
         // attempt may read what the first one left in the cache, and that
         // says nothing of the warm-up.
@@ -990,32 +1085,28 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
           seen.turn1 = turn1;
           if (pack !== undefined) lease?.firstTurn(turn1);
         }
-        retire(session);
-        leave(sessionId);
-        entered = false;
-        session = undefined;
+        // Only the timer's end of the first attempt keeps the session: the
+        // caller's abort ends the pass, and there is no third attempt. A
+        // session the model never answered in (a provider that failed for
+        // the whole attempt) is not kept: asked to report, it would answer
+        // a review it never did, so the task is sent again on a fresh one.
+        if (
+          attemptNo === 1 &&
+          failure === undefined &&
+          signal.aborted &&
+          request.signal?.aborted !== true &&
+          hasAnswer(reading.messages)
+        ) {
+          kept.session = o;
+          o = undefined;
+        }
         // Ended by a signal, not by the model: the deadline decides what that means.
         signal.throwIfAborted();
         return { ...reading, failure };
       } finally {
-        unhear?.();
         // A call the attempt left open (an abort, a deadline) is over with it.
         activity.settle();
-        unsubscribe?.();
-        sink?.close();
-        if (session !== undefined) {
-          try {
-            spent = addUsage(spent, readSession(session).usage);
-          } catch {
-            // nothing readable: the spend is unknown, not guessed
-          }
-          try {
-            retire(session);
-          } catch {
-            // already disposed
-          }
-          if (sessionId !== undefined && entered) leave(sessionId);
-        }
+        if (o !== undefined) close(o);
       }
     };
 
@@ -1028,6 +1119,10 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
           ? await runUnderDeadline(attempt, request.signal, config.deadlineMs)
           : await attempt(request.signal ?? new AbortController().signal);
     } catch (e) {
+      // A session kept for a second attempt that never ran ends here, before
+      // the failure reads the pass's spend.
+      if (kept.session !== undefined) close(kept.session);
+      kept.session = undefined;
       if (request.signal?.aborted) return fail("lens aborted", { stopReason: "aborted" });
       return fail(`lens session failed: ${e instanceof Error ? e.message : String(e)}`);
     }

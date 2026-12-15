@@ -197,8 +197,8 @@ export const EXIT = {
  * off, as there: they would hide quota and usage-limit errors from pi. An
  * operator's `retry` in the agent dir's settings.json still wins.
  *
- * A lens pass runs under the shorter per-pass deadline (`[engine]
- * lens_pass_deadline_min`, 8 by default), which can end it while pi is still
+ * A lens pass runs under its own per-pass deadline (`[engine]
+ * lens_pass_deadline_min`, 15 by default), which can end it while pi is still
  * waiting out this policy. Its failure then names the provider error pi was
  * retrying (packages/pi-plugin/src/engine/lens/deadline.ts
  * `passTimeoutMessage`), so a required pass the outage kept from completing

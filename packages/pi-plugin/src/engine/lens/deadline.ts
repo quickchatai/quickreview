@@ -1,6 +1,6 @@
-// The per-pass deadline: its env knob, the retry-once runner and the result a
-// pass that timed out twice answers with. Pure — no pi, no filesystem. Lifted
-// from the retired extensions/subagents.ts.
+// The per-pass deadline: its env knob, the two-attempt runner, what a pass out
+// of time is told and the result a pass that timed out twice answers with.
+// Pure — no pi, no filesystem. Lifted from the retired extensions/subagents.ts.
 import { boundedProviderError } from "../../modelerrors.js";
 
 /** The shape of a native subagent tool result, as far as the glue reads it. */
@@ -52,6 +52,11 @@ export function passTimeoutMessage(
   return error ? `${base} while the provider was failing: ${error}` : base;
 }
 
+/** What a pass is told when the deadline ends its first attempt and its
+ * session goes on: the whole prompt of its second attempt. */
+export const PASS_REPORT_MESSAGE =
+  "Your time for this pass is up. Do not start anything new. Report now, in your usual output format, the findings you have evidence for. Then list the changed files you did not get to.";
+
 /**
  * The provider error a session is retrying, read off pi's session events:
  * `auto_retry_start` names the error pi is about to retry, and the provider
@@ -94,8 +99,9 @@ export class ProviderRetryWatch {
  * Run one pass under the per-pass deadline: each attempt gets its own
  * AbortSignal composed of the caller's signal OR a fresh timer, which native
  * honours by killing its child (SIGTERM, then SIGKILL). An attempt the TIMER
- * ended is retried once with a fresh deadline; a second timeout answers
- * "timed_out". The caller's abort always wins and is never retried: it
+ * ended is followed by one more with a fresh deadline (what the second runs
+ * on, the same session or a new one, is `attempt`'s to decide); a second
+ * timeout answers "timed_out". The caller's abort always wins and is never retried: it
  * rethrows exactly as before. A result native returns after the timer fired
  * (the child finished as it was being killed) is a result, not a timeout.
  */
