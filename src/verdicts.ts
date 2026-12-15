@@ -4827,11 +4827,7 @@ export class VerdictWatcher {
 
   /** Attempts already spent against the per-head self-requeue budget: the
    * ordinary count, or the persistent stage's own when it is larger. */
-  private selfRequeueAttempts(
-    pr: number,
-    head: string,
-    persistent?: PersistentRequeueKey,
-  ): number {
+  private selfRequeueAttempts(pr: number, head: string, persistent?: PersistentRequeueKey): number {
     const { store } = this.deps;
     return Math.max(
       store.selfRequeueCount(pr, head),

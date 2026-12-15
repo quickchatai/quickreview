@@ -396,9 +396,7 @@ export async function tendParkedReviews(
 
     const evidence = parkEvidence(store, failure, row, maybePosted);
     const held =
-      row.paused !== 0 ||
-      store.drainState().draining ||
-      store.hostLease(failure.pr) !== undefined;
+      row.paused !== 0 || store.drainState().draining || store.hostLease(failure.pr) !== undefined;
     if (evidence && deps.recovery?.killSession && !held) {
       const recovery = `auto-restart:${evidence.kind}`;
       let reason: string | undefined;
