@@ -483,8 +483,8 @@ export class PiSessionManager {
       QCR_SUBAGENT_MAX_CONCURRENCY: String(this.cfg.engine.lens_max_concurrency),
       QCR_SUBAGENT_CACHE_GROUP: String(this.cfg.engine.lens_cache_group),
       QCR_SUBAGENT_CACHE_STAGGER_MS: String(this.cfg.engine.lens_cache_stagger_ms),
-      // A stalled lens pass is aborted and retried once instead of holding the
-      // round. "0" switches it off.
+      // A lens pass that runs out of time is stopped and given one more
+      // attempt instead of holding the round. "0" switches it off.
       QCR_SUBAGENT_PASS_DEADLINE_MIN: String(this.cfg.engine.lens_pass_deadline_min),
       // The daemon's own resolved config, so the posting scripts read the
       // file the daemon read. Set by the daemon — the bash guard

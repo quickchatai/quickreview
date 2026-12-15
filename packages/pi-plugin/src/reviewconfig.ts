@@ -1026,8 +1026,9 @@ export interface EngineConfig {
    * the cache is written before they ask. */
   lens_cache_stagger_ms: number;
   /** Per-pass deadline in minutes: a pass still running at the deadline is
-   * aborted and retried ONCE with a fresh deadline, and a second timeout fails
-   * that pass alone. 0 ⇒ no deadline. */
+   * stopped and gets ONE more attempt with a fresh deadline, in which it is
+   * asked to report what it has (it starts again only when it has read
+   * nothing); a second timeout fails that pass alone. 0 ⇒ no deadline. */
   lens_pass_deadline_min: number;
 }
 

@@ -429,10 +429,12 @@ session_dir = "state/pi-sessions"
 #   lens_cache_stagger_ms  how long a group's later sessions wait after its
 #                          first, so the cache is written first (default 2500)
 #   lens_pass_deadline_min per-pass deadline in minutes: a pass still running
-#                          is aborted and retried ONCE, and a second timeout
-#                          fails that pass alone; 0 = no deadline (default 15:
-#                          two attempts fit inside [daemon]
-#                          round_passes_max_min)
+#                          is stopped and asked, ONCE, to report what it has
+#                          on the same session, under a fresh deadline (a
+#                          pass the model never answered starts again
+#                          instead); a second timeout fails that pass alone;
+#                          0 = no deadline (default 15: two attempts fit
+#                          inside [daemon] round_passes_max_min)
 # [engine]
 # runtime = "sdk"
 # lens_max_concurrency = 4

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **A lens pass that runs out of time is asked to report, not started
+  again.** A pass the deadline ended used to be retried from nothing on a new
+  session: on a large change it read the same files a second time and was
+  ended again, and the round could not post. The second attempt now continues
+  the same session, which is told its time is up and asked for the findings
+  it has and the changed files it did not get to. It still starts again on a
+  fresh session when there is nothing to continue (the model never answered,
+  as in a provider outage). A second timeout fails the pass as before, with
+  the same `timed out after N min (retried once)` text.
+
 - **A lens pass gets 15 minutes by default, up from 8.** On a large change
   with a slower model a required pass could still be reading when
   `[engine] lens_pass_deadline_min` ended it, twice, and the round never

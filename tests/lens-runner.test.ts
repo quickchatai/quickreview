@@ -1,7 +1,7 @@
 // RunLens, the lens pass as an in-process SDK session. Everything here runs
 // the real pi SDK on pi-ai's faux provider (no model, no network): the cap, the
-// abort, the deadline and its one retry, a dispose that leaves a sibling alone,
-// the leaf guarantee and the containment of a throwing extension.
+// abort, the deadline and its second attempt, a dispose that leaves a sibling
+// alone, the leaf guarantee and the containment of a throwing extension.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +22,7 @@ import {
   lensSemaphoreFor,
   type LensRunConfig,
 } from "@quickchatai/pi-quickreview/src/engine/lens/runlens.js";
+import { PASS_REPORT_MESSAGE } from "@quickchatai/pi-quickreview/src/engine/lens/deadline.js";
 import { loadBuiltAgents } from "@quickchatai/pi-quickreview/src/engine/lens/registry.js";
 import {
   LENS_LEAVES_LOAD_MEMORY,
@@ -119,6 +120,26 @@ const hang =
     });
     return fauxAssistantMessage("late");
   };
+
+/** A first attempt that reads a file, then never answers again: the model has
+ * answered once when the deadline ends it. */
+const readsThenHangs = (seen?: (o: SimpleStreamOptions | undefined) => void) => [
+  () =>
+    fauxAssistantMessage([fauxToolCall("read", { path: join(dir, "absent.txt") })], {
+      stopReason: "toolUse",
+    }),
+  hang(seen),
+];
+
+/** The text of the last user message of a request: what the session was just
+ * sent. */
+const lastUserText = (c: TranscriptContext): string => {
+  const users = c.messages.filter((m) => m.role === "user");
+  const content = (users[users.length - 1]?.content ?? []) as unknown;
+  return Array.isArray(content)
+    ? content.map((part: { text?: string }) => part.text ?? "").join("")
+    : String(content);
+};
 
 describe("[runLens] the cap", () => {
   it("never has more passes in flight than the host's permits, and frees every permit", async () => {
@@ -531,12 +552,20 @@ describe("[runLens] abort and deadline", () => {
     expect(sessions).toHaveLength(0);
   });
 
-  it("the deadline aborts, retries ONCE on a fresh session, and the retry's answer stands", async () => {
-    const ids: (string | undefined)[] = [];
+  // A session the model never answered in has read nothing: asked to report,
+  // it would answer for a review it never did.
+  // MUTATION: drop `hasAnswer(reading.messages)` from the condition that keeps
+  // the session in runlens.ts — the session that read nothing is asked to
+  // report, one session is made and both requests carry its id; this fails.
+  it("a first attempt the model never answered is retried ONCE on a fresh session, and the retry's answer stands", async () => {
+    const asked: { id: string | undefined; text: string }[] = [];
     rig.faux.setResponses([
-      hang((o) => ids.push(o?.sessionId)),
-      async (_c, o) => {
-        ids.push(o?.sessionId);
+      async (c, o) => {
+        asked.push({ id: o?.sessionId, text: lastUserText(c) });
+        return hang()(c, o);
+      },
+      async (c, o) => {
+        asked.push({ id: o?.sessionId, text: lastUserText(c) });
         return fauxAssistantMessage("second time lucky");
       },
     ]);
@@ -545,10 +574,186 @@ describe("[runLens] abort and deadline", () => {
     expect(text).toBe("second time lucky");
     expect(result.exitCode).toBe(0);
     expect(result.timedOut).toBeUndefined();
-    expect(ids).toHaveLength(2);
-    expect(ids[0]).not.toBe(ids[1]);
+    expect(asked.map((a) => a.text)).toEqual(["Task: go", "Task: go"]);
+    expect(asked[0]!.id).not.toBe(asked[1]!.id);
     expect(sessions).toHaveLength(2);
     expect(ledger()).toHaveLength(1);
+  });
+
+  // MUTATION: make a fresh session on the second attempt (never assign
+  // `kept.session` in runlens.ts's attempt) — two sessions are made and the
+  // second is sent the task again, not the report message; this fails.
+  // MUTATION: add a session's spend at the end of each attempt as well as in
+  // `close` — the pass reports more than its one session spent; this fails.
+  it(
+    "a pass out of time is asked to report on the session it has, and that answer stands",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const transport = new FakeTransport();
+      transport.attach();
+      try {
+        const asked: { id: string | undefined; text: string }[] = [];
+        rig.faux.setResponses([
+          ...readsThenHangs(),
+          async (c, o) => {
+            asked.push({ id: o?.sessionId, text: lastUserText(c) });
+            return fauxAssistantMessage("what I have so far");
+          },
+        ]);
+        const runner = createLensRunner(config({ deadlineMs: 250 }));
+        const { result, text } = await runner.run({ agent: "pass-a", task: "go" });
+        expect(text).toBe("what I have so far");
+        expect(result.exitCode).toBe(0);
+        expect(result.timedOut).toBeUndefined();
+        expect(rig.host.makeSession).toHaveBeenCalledTimes(1);
+        const [only] = sessions as [AgentSession];
+        expect(asked).toEqual([{ id: only.sessionId, text: PASS_REPORT_MESSAGE }]);
+        // One session served both attempts: its spend is the pass's, once,
+        // and it was disposed once.
+        expect(result.usage.output).toBeGreaterThan(0);
+        expect(result.usage.output).toBe(only.getSessionStats().tokens.output);
+        expect(transport.cleanups).toEqual([only.sessionId]);
+        expect(runner.liveSessions()).toBe(0);
+        expect(ledger()).toHaveLength(1);
+      } finally {
+        transport.detach();
+      }
+    },
+  );
+
+  // MUTATION: close the kept session at the end of the first attempt too
+  // (drop `o = undefined` after `kept.session = o` in runlens.ts) — the
+  // session is disposed twice; this fails.
+  it(
+    "a pass asked to report that runs out of time again has timed out, and its one session is disposed once",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const transport = new FakeTransport();
+      transport.attach();
+      try {
+        const asked: string[] = [];
+        rig.faux.setResponses([
+          ...readsThenHangs(),
+          async (c, o) => {
+            asked.push(lastUserText(c));
+            return hang()(c, o);
+          },
+          fauxAssistantMessage("never asked for"),
+        ]);
+        const runner = createLensRunner(config({ permits: 1, deadlineMs: 250 }));
+        const { result } = await runner.run({ agent: "pass-a", task: "go" });
+        expect(result).toMatchObject({ exitCode: 1, timedOut: true });
+        expect(result.errorMessage).toMatch(
+          /^pass pass-a timed out after .* min \(retried once\)$/,
+        );
+        expect(asked).toEqual([PASS_REPORT_MESSAGE]);
+        expect(rig.host.makeSession).toHaveBeenCalledTimes(1);
+        const [only] = sessions as [AgentSession];
+        expect(transport.cleanups).toEqual([only.sessionId]);
+        expect(lensSemaphoreFor(rig.host, 1).held).toBe(0);
+        expect(runner.liveSessions()).toBe(0);
+        expect(ledger()[0]).toMatchObject({ timedOut: true, exitCode: 1 });
+      } finally {
+        transport.detach();
+      }
+    },
+  );
+
+  // MUTATION: return the refused prompt's failure as the pass's (drop the
+  // `close(o); o = undefined` fallback in runlens.ts's attempt) — the pass
+  // fails with "the session is gone" and no second session is made; this fails.
+  it(
+    "a session that refuses the report prompt is closed, and ONE fresh session's answer stands",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const transport = new FakeTransport();
+      transport.attach();
+      try {
+        const asked: string[] = [];
+        const refused: unknown[][] = [];
+        rig.faux.setResponses([
+          // From its second request on, the first session takes no new prompt.
+          ...readsThenHangs(() => {
+            vi.spyOn(sessions[0]!, "prompt").mockImplementation(async (...args) => {
+              refused.push(args);
+              throw new Error("the session is gone");
+            });
+          }),
+          async (c) => {
+            asked.push(lastUserText(c));
+            return fauxAssistantMessage("fresh answer");
+          },
+        ]);
+        const runner = createLensRunner(config({ deadlineMs: 250 }));
+        const { result, text } = await runner.run({ agent: "pass-a", task: "go" });
+        expect(text).toBe("fresh answer");
+        expect(result.exitCode).toBe(0);
+        expect(result.timedOut).toBeUndefined();
+        expect(refused).toEqual([[PASS_REPORT_MESSAGE]]);
+        expect(asked).toEqual(["Task: go"]);
+        expect(rig.host.makeSession).toHaveBeenCalledTimes(2);
+        const [first, second] = sessions as [AgentSession, AgentSession];
+        expect(transport.cleanups).toEqual([first.sessionId, second.sessionId]);
+        expect(result.usage.output).toBe(
+          first.getSessionStats().tokens.output + second.getSessionStats().tokens.output,
+        );
+        expect(runner.liveSessions()).toBe(0);
+      } finally {
+        transport.detach();
+      }
+    },
+  );
+
+  // MUTATION: retry an attempt that threw before the timer fired (drop
+  // `|| !timer.signal.aborted` from the rethrow in runUnderDeadline's catch) —
+  // a second session is made and answers; this fails.
+  it("a host that cannot make the first attempt's session fails the pass: no second attempt", async () => {
+    vi.mocked(rig.host.makeSession).mockRejectedValueOnce(new Error("extension factory exploded"));
+    rig.faux.setResponses([fauxAssistantMessage("never asked for")]);
+    const runner = createLensRunner(config({ deadlineMs: 60_000 }));
+    const { result } = await runner.run({ agent: "pass-a", task: "go" });
+    expect(result).toMatchObject({ exitCode: 1, stopReason: "error" });
+    expect(result.errorMessage).toBe("lens session failed: extension factory exploded");
+    expect(result.timedOut).toBeUndefined();
+    expect(rig.host.makeSession).toHaveBeenCalledTimes(1);
+    expect(runner.liveSessions()).toBe(0);
+  });
+
+  // MUTATION: in runUnderDeadline, drop both checks of the caller's signal (the
+  // `callerSignal?.throwIfAborted()` at the top of the loop and
+  // `callerSignal?.aborted ||` in the catch) — the pass its caller ended gets a
+  // second attempt and answers as timed out; this fails.
+  it("a caller's abort under a deadline ends the pass: no report is asked for, no second attempt", async () => {
+    const transport = new FakeTransport();
+    transport.attach();
+    try {
+      let started!: () => void;
+      const running = new Promise<void>((r) => (started = r));
+      const asked: string[] = [];
+      rig.faux.setResponses([
+        ...readsThenHangs(() => started()),
+        async (c) => {
+          asked.push(lastUserText(c));
+          return fauxAssistantMessage("never asked for");
+        },
+      ]);
+      const runner = createLensRunner(config({ permits: 1, deadlineMs: 60_000 }));
+      const ac = new AbortController();
+      const run = runner.run({ agent: "pass-a", task: "go", signal: ac.signal });
+      await running;
+      ac.abort();
+      const { result } = await run;
+      expect(result).toMatchObject({ exitCode: 1, stopReason: "aborted" });
+      expect(result.timedOut).toBeUndefined();
+      expect(asked).toEqual([]);
+      expect(rig.host.makeSession).toHaveBeenCalledTimes(1);
+      const [only] = sessions as [AgentSession];
+      expect(transport.cleanups).toEqual([only.sessionId]);
+      expect(lensSemaphoreFor(rig.host, 1).held).toBe(0);
+      expect(runner.liveSessions()).toBe(0);
+    } finally {
+      transport.detach();
+    }
   });
 
   // A pass's first turn is its first request's. The attempt the deadline cut
