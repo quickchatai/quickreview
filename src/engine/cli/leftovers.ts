@@ -1,0 +1,224 @@
+// What a run has on disk while its sessions are open, on record, so that a run that was
+// killed leaves nothing behind for good: the next run on that engine, or a look at its
+// status, clears what the dead one could not. That is what the CLI keeps of a session,
+// and the run's own folders, which hold instructions and tool results.
+//
+// One small file per session, in `openDir`, written before the CLI starts and removed
+// once nothing of the session is left, and one for the run itself, whose folders are
+// there before the first session and after the last. The file's name begins with the pid of the
+// process it belongs to, so that even one cut short by a crash says whose it was.
+import { createHash, randomUUID } from "node:crypto";
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative } from "node:path";
+import type { Env } from "./contract.js";
+import { realPath } from "./path.js";
+import { ONCE_DIR } from "./process.js";
+
+/** Facts about processes, and this one's own: the caller has them already, for the
+ * runs it keeps in the background. */
+export interface ProcessFacts {
+  readonly pid: number;
+  /** When this process started, as the system records it; null when it cannot be read. */
+  readonly start: string | null;
+  /** Is the process with this pid alive and, when `start` is given, the one that started then? */
+  alive(pid: number, start?: string): boolean;
+}
+
+export interface Leftovers {
+  /** On disk before the CLI starts in `work`. `kept`: the CLI keeps something of the
+   * session, and deletes it when asked. */
+  add(work: string, kept: boolean): void;
+  /** The session is over, and the CLI keeps nothing of it. */
+  drop(work: string): void;
+}
+
+interface OpenRecord {
+  start: string | null;
+  scratch: string;
+  work: string;
+  /** The CLI is to be asked to forget it. */
+  kept: boolean;
+  /** Where the CLI kept it: `varsOf` at the time, null for one that was not set. */
+  vars: Readonly<Record<string, string | null>>;
+}
+
+/** The variables that name the folder a CLI keeps its sessions in, as `env` has them. */
+export const varsOf = (names: readonly string[] = [], env: Env): Env =>
+  Object.fromEntries(names.map((name) => [name, env[name]]));
+
+/** `command` for a person's own shell, which has `shell`'s variables at best: with `vars`
+ * in front, since it looks in another folder without them. */
+export function commandWith(vars: Env, shell: Env, command: string): string {
+  const all = Object.entries(vars);
+  const off = all.filter(([name, v]) => v === undefined && shell[name] !== undefined);
+  return [
+    ...(off.length > 0 ? ["env", ...off.map(([name]) => `-u ${name}`)] : []),
+    ...all.flatMap(([name, v]) =>
+      v === undefined ? [] : [`${name}='${v.replaceAll("'", `'\\''`)}'`],
+    ),
+    command,
+  ].join(" ");
+}
+
+/** A record's file name: the pid, and something of its own. */
+const RECORD = /^(\d+)-[0-9a-f-]+\.json$/;
+
+/** Longest path a unix socket may have, on the system that allows least. */
+const SOCKET_PATH_BYTES = 100;
+
+/** Where a run's tool sockets are: a folder of its own under the system's temporary
+ * one, since a socket's path must be short and a run's folder seldom is. Its name
+ * follows from the run's folder, so whoever clears that knows this one too, and
+ * nobody can guess it who does not. */
+export function socketDirFor(scratch: string): string {
+  const name = `qcr-${createHash("sha256").update(scratch).digest("hex").slice(0, 16)}`;
+  const at = join(realPath(tmpdir()), name);
+  return Buffer.byteLength(join(at, "00000000.sock")) < SOCKET_PATH_BYTES ? at : join("/tmp", name);
+}
+
+/** Take a run's socket folder away: the sockets in it and then the folder, never a tree. */
+export function removeSocketDir(dir: string): void {
+  try {
+    for (const name of readdirSync(dir)) if (name.endsWith(".sock")) unlinkSync(join(dir, name));
+    rmdirSync(dir);
+  } catch {
+    // not there, or not ours
+  }
+}
+
+/** The record of the process `proc`, whose run's private folder is `scratch`. */
+export function recordLeftovers(o: {
+  openDir: string;
+  scratch: string;
+  proc: ProcessFacts;
+  /** `varsOf` this run's environment. */
+  vars?: Env;
+}): Leftovers {
+  const files = new Map<string, string>();
+  return {
+    add(work, kept) {
+      if (files.has(work)) return;
+      mkdirSync(o.openDir, { recursive: true, mode: 0o700 });
+      const file = join(o.openDir, `${o.proc.pid}-${randomUUID()}.json`);
+      const record: OpenRecord = {
+        start: o.proc.start,
+        scratch: realPath(o.scratch),
+        work,
+        kept,
+        vars: Object.fromEntries(Object.entries(o.vars ?? {}).map(([n, v]) => [n, v ?? null])),
+      };
+      writeFileSync(file, JSON.stringify(record), { mode: 0o600, flag: "wx" });
+      files.set(work, file);
+    },
+    drop(work) {
+      const file = files.get(work);
+      if (file === undefined) return;
+      files.delete(work);
+      rmSync(file, { force: true });
+    },
+  };
+}
+
+function readRecord(file: string): OpenRecord | null {
+  try {
+    const r = JSON.parse(readFileSync(file, "utf8")) as Partial<OpenRecord>;
+    if (typeof r.scratch !== "string" || typeof r.work !== "string") return null;
+    return {
+      start: typeof r.start === "string" ? r.start : null,
+      scratch: r.scratch,
+      work: r.work,
+      kept: r.kept !== false,
+      vars: Object.fromEntries(
+        Object.entries(r.vars ?? {}).filter(([, v]) => v === null || typeof v === "string"),
+      ),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const list = (dir: string): string[] => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/** Are these the folders of a run? What a record names is lost: the run's folder here,
+ * and all the CLI has of the session's, which for any other folder is a person's own
+ * work. And a record is a file that whoever runs as this person can write, the
+ * reviewer's shell too. So it is believed only of a folder that lies where runs get
+ * theirs, under a name they get there, and of a session's folder in it. Both with links
+ * followed, since a link may stand there that leads anywhere. */
+function ofARun(r: OpenRecord, tmpDir: string): boolean {
+  const scratch = realPath(r.scratch);
+  return (
+    dirname(scratch) === realPath(tmpDir) &&
+    /^(?:review|scan)-/.test(basename(scratch)) &&
+    /^cli[\\/]\d+[\\/]work$/.test(relative(scratch, realPath(r.work)))
+  );
+}
+
+/**
+ * Clear what dead processes left: ask the CLI to `forget` each session it kept, then
+ * remove the run's folders and the record. Resolves with the lines a person must act
+ * on; what could not be forgotten stays on record and is tried again. A record that
+ * names no folders of a run is only removed. The folders of single calls go as well.
+ * Where nothing ever ran it is two looks for a folder.
+ */
+export async function sweepLeftovers(o: {
+  openDir: string;
+  /** Where every run's private folder is made. */
+  tmpDir: string;
+  proc: ProcessFacts;
+  /** `vars`: what the record says of the variables that name the CLI's folder. */
+  forget: (work: string, vars: OpenRecord["vars"]) => Promise<string | null>;
+}): Promise<readonly string[]> {
+  const lines: string[] = [];
+  /** Runs with a session the CLI still keeps something of: their folder stays. */
+  const held = new Set<string>();
+  const cleared = new Set<string>();
+  for (const name of list(o.openDir)) {
+    const pid = Number(RECORD.exec(name)?.[1]);
+    if (!Number.isSafeInteger(pid)) continue;
+    const file = join(o.openDir, name);
+    const r = readRecord(file);
+    if (o.proc.alive(pid, r?.start ?? undefined)) continue;
+    if (r !== null && ofARun(r, o.tmpDir)) {
+      let left: string | null;
+      try {
+        left = r.kept ? await o.forget(r.work, r.vars) : null;
+      } catch (e) {
+        left = `could not clear ${r.work}: ${e instanceof Error ? e.message : String(e)}`;
+      }
+      if (left !== null) {
+        lines.push(left);
+        held.add(r.scratch);
+        continue;
+      }
+      cleared.add(r.scratch);
+    }
+    // One that cannot be read: the process died while it wrote it, before any start.
+    rmSync(file, { force: true });
+  }
+  for (const scratch of cleared) {
+    removeSocketDir(socketDirFor(scratch));
+    if (!held.has(scratch)) rmSync(scratch, { recursive: true, force: true });
+  }
+  for (const name of list(o.tmpDir)) {
+    const pid = Number(ONCE_DIR.exec(name)?.[1]);
+    if (Number.isSafeInteger(pid) && !o.proc.alive(pid))
+      rmSync(join(o.tmpDir, name), { recursive: true, force: true });
+  }
+  return lines;
+}
