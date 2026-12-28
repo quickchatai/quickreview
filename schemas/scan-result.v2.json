@@ -1,0 +1,717 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "scan-result.v2.json",
+  "title": "qcr scan --json, version 2",
+  "description": "One JSON object per `qcr scan <verb> --json`. schema_version leads every payload; ok says whether the call succeeded. Fields beyond those named may appear without a version change; a caller ignores what it does not know and refuses a schema_version it does not know. A refusal is {ok:false, errors:[…]}. Verbs not named here (stage2, units, doctor, dismiss, match, suggestions) carry their own fields beside ok and schema_version. Version 2 differs from version 1 in one thing: a scan may run with no dollar limit, so the cap_usd of a started run and of the threat-model stage may be null.",
+  "type": "object",
+  "required": ["schema_version", "ok"],
+  "properties": {
+    "schema_version": {
+      "const": 2,
+      "description": "This schema's version."
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "repo": {
+      "type": "string",
+      "description": "preview, start: the checkout the scan reads, so a price is approved for the repository it is for."
+    },
+    "preview": {
+      "description": "preview: the scan it would run. threat-model propose: the stage-0 draft it would run (threatModelPreview).",
+      "anyOf": [{ "$ref": "#/$defs/preview" }, { "$ref": "#/$defs/threatModelPreview" }]
+    },
+    "start": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "string"
+      },
+      "description": "preview: the arguments that start this exact scan; null when a blocker stands in the way."
+    },
+    "run": {
+      "description": "status, start --foreground: the run, or null when none has run. A detached start: a summary {id, mode, sha, cases (a count), cap_usd}. stop: the stopped run's id.",
+      "anyOf": [
+        { "type": "null" },
+        { "type": "string" },
+        { "$ref": "#/$defs/runStatus" },
+        { "$ref": "#/$defs/runStarted" }
+      ]
+    },
+    "problems": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "active": {
+      "type": "boolean"
+    },
+    "history": {
+      "type": "array",
+      "description": "The runs before `run`, newest first.",
+      "items": {
+        "$ref": "#/$defs/earlier_run"
+      }
+    },
+    "ledger": {
+      "type": ["object", "null"],
+      "description": "status: what every scan of this repository has read so far; null when its record cannot be read.",
+      "required": ["files", "deep_files", "cost_usd"],
+      "properties": {
+        "files": { "type": "integer", "description": "Files that stage 1 read." },
+        "deep_files": {
+          "type": "integer",
+          "description": "Files that stage 2 read, counted once for each lens."
+        },
+        "cost_usd": {
+          "type": ["number", "null"],
+          "description": "What the finished cases cost together. Null: nobody told the cost of any of them."
+        },
+        "unpriced_cases": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Finished cases whose cost nobody told, which cost_usd leaves out. Absent: none."
+        }
+      }
+    },
+    "timed_out": {
+      "type": "boolean",
+      "description": "status --wait gave up after --timeout; the scan is still going."
+    },
+    "total": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "findings: how many match, before --limit."
+    },
+    "validity": {
+      "type": "object",
+      "description": "findings: the matching findings counted by validity."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "question": {
+      "type": ["object", "null"]
+    },
+    "log": {
+      "type": "string"
+    },
+    "container": {
+      "type": "string"
+    },
+    "image": {
+      "type": "string"
+    },
+    "stamp": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "earlier_run": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "spent_usd": {
+          "type": ["number", "null"],
+          "description": "What the run spent. Null: not known, since a run with no dollar limit had a case whose cost nobody told."
+        },
+        "cost_unknown": {
+          "const": true,
+          "description": "Nobody told the cost of a case of this run. Beside a number in spent_usd, that case counts there at all it was handed of the dollar limit, so the number is not what it cost."
+        },
+        "spend_limit": {
+          "const": "none",
+          "description": "The run had no dollar limit. Absent: it had one."
+        }
+      }
+    },
+    "runStatus": {
+      "type": "object",
+      "required": [
+        "id",
+        "mode",
+        "sha",
+        "state",
+        "display",
+        "started_at",
+        "cases_total",
+        "cases_done",
+        "cases_failed",
+        "findings",
+        "doubted",
+        "cases"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "path": {
+          "type": ["string", "null"],
+          "description": "A folder scan's folder (--path), relative to the repo root; null for the whole repo."
+        },
+        "state": {
+          "type": "string"
+        },
+        "display": {
+          "type": "string"
+        },
+        "depth": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "finished_at": {
+          "type": ["string", "null"]
+        },
+        "cap_usd": {
+          "type": ["number", "null"],
+          "description": "The spend at which the run stops; null: it has no dollar limit."
+        },
+        "estimate_usd": {
+          "type": ["number", "null"]
+        },
+        "spent_usd": {
+          "type": ["number", "null"],
+          "description": "What the run spent so far. Null: not known, since a run with no dollar limit had a case whose cost nobody told."
+        },
+        "unpriced_cases": {
+          "type": "integer",
+          "description": "Cases that ended without telling what they cost."
+        },
+        "cases_total": {
+          "type": "integer"
+        },
+        "cases_done": {
+          "type": "integer"
+        },
+        "cases_failed": {
+          "type": "integer"
+        },
+        "findings": {
+          "type": "integer"
+        },
+        "doubted": {
+          "type": "integer"
+        },
+        "matching": {
+          "type": ["object", "null"]
+        },
+        "tickets_closed": {
+          "type": "integer"
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "unit", "status", "findings", "doubted", "cost_usd", "error"],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "unit": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "findings": {
+                "type": "integer"
+              },
+              "doubted": {
+                "type": "integer"
+              },
+              "cost_usd": {
+                "type": ["number", "null"]
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "lens": {
+                "type": "string"
+              },
+              "tier": {
+                "type": ["string", "null"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "runStarted": {
+      "type": "object",
+      "required": ["id", "mode", "sha", "cases", "cap_usd"],
+      "properties": {
+        "id": { "type": "string" },
+        "mode": { "type": "string" },
+        "sha": { "type": "string" },
+        "path": { "type": ["string", "null"] },
+        "cases": { "type": "integer" },
+        "cap_usd": {
+          "type": ["number", "null"],
+          "description": "The spend at which the run stops; null: it has no dollar limit."
+        }
+      }
+    },
+    "seen": {
+      "type": "object",
+      "required": ["run", "sha"],
+      "properties": {
+        "run": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "fingerprint",
+        "file",
+        "range",
+        "lens",
+        "lenses",
+        "unit",
+        "kind",
+        "severity",
+        "validity",
+        "state",
+        "claim",
+        "doubted",
+        "doubt",
+        "looks_like_dismissed",
+        "dismissal_reason",
+        "ticket",
+        "first_seen",
+        "last_seen"
+      ],
+      "properties": {
+        "fingerprint": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "range": {
+          "type": "object",
+          "required": ["start", "end"],
+          "properties": {
+            "start": {
+              "type": "integer"
+            },
+            "end": {
+              "type": "integer"
+            }
+          }
+        },
+        "lens": {
+          "type": "string"
+        },
+        "lenses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unit": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "validity": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "claim": {
+          "type": "string"
+        },
+        "doubted": {
+          "type": "boolean"
+        },
+        "doubt": {
+          "type": ["object", "null"],
+          "properties": {
+            "word": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "class": {
+              "type": ["string", "null"]
+            }
+          }
+        },
+        "looks_like_dismissed": {
+          "type": ["object", "null"],
+          "properties": {
+            "fingerprint": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          }
+        },
+        "dismissal_reason": {
+          "type": ["string", "null"]
+        },
+        "ticket": {
+          "type": ["string", "null"]
+        },
+        "first_seen": {
+          "$ref": "#/$defs/seen"
+        },
+        "last_seen": {
+          "$ref": "#/$defs/seen"
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "required": [
+        "key",
+        "mode",
+        "sha",
+        "cases",
+        "files",
+        "lines",
+        "estimate_usd",
+        "cap_usd",
+        "depth",
+        "blockers"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Quote it with start --key to confirm exactly this scan."
+        },
+        "mode": {
+          "type": "string"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "path": {
+          "type": ["string", "null"],
+          "description": "A folder scan's folder (--path), relative to the repo root; null for the whole repo."
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "files", "lines", "estimate_usd"],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "lines": {
+                "type": "integer"
+              },
+              "estimate_usd": {
+                "type": ["number", "null"]
+              }
+            }
+          }
+        },
+        "files": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "estimate_usd": {
+          "type": ["number", "null"],
+          "description": "Null when no price is measured at these settings yet."
+        },
+        "cap_usd": {
+          "type": ["number", "null"],
+          "description": "The spend at which the run would stop; null: it has no dollar limit. On an engine it can be above estimate_usd: one case may cost up to twice what it is priced at."
+        },
+        "depth": {
+          "type": "string"
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "settings": {
+          "type": "object"
+        },
+        "delta": {
+          "type": ["object", "null"]
+        },
+        "threat_model_stage": {
+          "$ref": "#/$defs/threatModelPreview",
+          "description": "Present when stage 0 must draft the threat model first: start that with --key <its key> before this scan."
+        },
+        "model": {
+          "description": "The model every case runs on and why; null when none resolves or it is unknown (a start is refused). Absent when the host named none.",
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/model" }]
+        },
+        "engine": {
+          "$ref": "#/$defs/engine",
+          "description": "What the cases run on, when it is not pi. Absent: pi."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only with engine: what is different on it, what of the config does not apply there, and what an earlier run left behind, a sentence each. Absent: nothing."
+        },
+        "spend_limit": {
+          "const": "none",
+          "description": "The run has no dollar limit: nothing stops it at a price. cap_usd is null then. Absent: it has one."
+        },
+        "when_billed": {
+          "enum": ["stop", "go"],
+          "description": "On a login that is a flat plan: what the run does when the plan starts to bill for more use. stop: it ends there. go: it goes on and is billed, up to cap_usd where there is one. The key of a preview that says stop starts no run that would go on where it is billed, on this login or another. Absent: no such plan, or pi."
+        },
+        "cap_note": {
+          "type": "string",
+          "description": "How the engine holds the limit in cap_usd, when it is not to the cent. Show it beside the limit."
+        }
+      }
+    },
+    "threatModelPreview": {
+      "type": "object",
+      "required": [
+        "key",
+        "mode",
+        "sha",
+        "why",
+        "existing",
+        "estimate_usd",
+        "cap_usd",
+        "tier",
+        "inventory",
+        "blockers"
+      ],
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Quote it with threat-model start --key to confirm exactly this draft."
+        },
+        "mode": {
+          "const": "threat-model"
+        },
+        "sha": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string",
+          "description": "Why stage 0 runs, or why not."
+        },
+        "existing": {
+          "description": "The repository's or the profile's model it would revise; null when none exists.",
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["source", "hash"],
+              "properties": {
+                "source": { "type": "string" },
+                "hash": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "estimate_usd": {
+          "type": ["number", "null"]
+        },
+        "cap_usd": {
+          "type": ["number", "null"],
+          "description": "The spend at which this stage stops; null: it has no dollar limit."
+        },
+        "tier": {
+          "type": "string"
+        },
+        "inventory": {
+          "type": "string"
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "model": {
+          "description": "The model every case runs on and why; null when none resolves or it is unknown (a start is refused). Absent when the host named none.",
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/model" }]
+        },
+        "engine": {
+          "$ref": "#/$defs/engine",
+          "description": "What the cases run on, when it is not pi. Absent: pi."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only with engine: what is different on it, what of the config does not apply there, and what an earlier run left behind, a sentence each. Absent: nothing."
+        },
+        "spend_limit": {
+          "const": "none",
+          "description": "The run has no dollar limit: nothing stops it at a price. cap_usd is null then. Absent: it has one."
+        },
+        "when_billed": {
+          "enum": ["stop", "go"],
+          "description": "On a login that is a flat plan: what the run does when the plan starts to bill for more use. stop: it ends there. go: it goes on and is billed, up to cap_usd where there is one. The key of a preview that says stop starts no run that would go on where it is billed, on this login or another. Absent: no such plan, or pi."
+        },
+        "cap_note": {
+          "type": "string",
+          "description": "How the engine holds the limit in cap_usd, when it is not to the cent. Show it beside the limit."
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "required": [
+        "spec",
+        "provider",
+        "id",
+        "provider_name",
+        "source",
+        "pick",
+        "pi_default",
+        "custom",
+        "moved_from",
+        "priced",
+        "ask",
+        "credential"
+      ],
+      "properties": {
+        "spec": {
+          "type": "string",
+          "description": "`provider/id`, never a level."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "provider_name": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "flag",
+            "config",
+            "choice",
+            "remembered",
+            "only-credential",
+            "pi-provider",
+            "credential-order"
+          ],
+          "description": "What decided the route: --model, the config's pin, a stated or remembered choice, the only credential, the provider pi itself is on, or the credential order."
+        },
+        "pick": {
+          "enum": ["pinned", "newest", "pi-default", "engine-default"],
+          "description": "How the model was picked: a pin named it, it is the newest version, pi's own default, or the default of the engine the scan runs on."
+        },
+        "pi_default": {
+          "type": ["string", "null"],
+          "description": "pi's own default on the provider when the pick differs from it."
+        },
+        "custom": {
+          "type": "boolean",
+          "description": "The id is not in pi's catalog and is sent as written."
+        },
+        "moved_from": {
+          "type": ["string", "null"],
+          "description": "The provider a pin named, when the run moved off it for want of a credential."
+        },
+        "priced": {
+          "type": "boolean",
+          "description": "pi has a non-zero list price for the model."
+        },
+        "ask": {
+          "type": "boolean",
+          "description": "Two or more providers tie and nothing decided: show the person the alternatives, and keep their answer with `qcr model use <provider>`."
+        },
+        "credential": {
+          "$ref": "#/$defs/credential"
+        }
+      }
+    },
+    "credential": {
+      "type": "object",
+      "required": ["kind", "origin", "subscription"],
+      "properties": {
+        "kind": {
+          "enum": ["oauth", "api_key"]
+        },
+        "origin": {
+          "enum": ["stored", "runtime", "models-json", "env-key", "ambient"],
+          "description": "Where pi found it: its own login store, a key handed to it for the run, the person's models.json, an environment key, or a cloud identity the environment carries."
+        },
+        "subscription": {
+          "type": "boolean",
+          "description": "A login backed by a provider subscription: list prices are not what the person is billed."
+        }
+      },
+      "description": "Whose credential a provider runs on. Never a value."
+    },
+    "engine": {
+      "type": "object",
+      "required": ["id", "name", "version"],
+      "description": "A coding agent's own command that runs the sessions, on the login the person has there.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "As --engine takes it."
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sign_in": {
+          "type": "string",
+          "description": "How it is signed in, in words that follow its name: the plan, key or account the work is paid with. Never a value."
+        }
+      }
+    }
+  }
+}

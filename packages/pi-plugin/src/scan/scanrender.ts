@@ -4,7 +4,16 @@
 // Each surface names its own next step (`ScanVerbs`); none carries a rule of
 // its own.
 import { usd, findingLocation } from "./presentation.js";
-import { hardStopWords, NO_PRICE_NO_STOP, scanRanUnpriced } from "../pricing.js";
+import {
+  hardStopWords,
+  NO_DOLLAR_LIMIT,
+  NO_PRICE_NO_STOP,
+  scanRanUnpriced,
+  scanSpentWords,
+  spendText,
+  unpricedCounted,
+  whenBilledWords,
+} from "../pricing.js";
 import { FINDING_STATES } from "./findings.js";
 import type {
   FindingsFilter,
@@ -24,8 +33,13 @@ import {
 } from "./scanreport.js";
 import { type FindingsStore, dismissedLookalike, lookalikeRank } from "./findings.js";
 import { SEVERITIES, type ScanSeverity } from "./scan.js";
-import { lensTiers, rowLensKey, stage2Lenses, MAX_STAGE2_ROWS } from "./stage2.js";
-import { priceIsMeasured, priceLabel, type StoredStage2Proposal } from "./stage2request.js";
+import { lensTiers, rowLensKey, stage2Lenses, MAX_STAGE2_ROWS, type Stage2Row } from "./stage2.js";
+import {
+  isHandedOut,
+  priceIsMeasured,
+  priceLabel,
+  type StoredStage2Proposal,
+} from "./stage2request.js";
 import { escapeControls } from "./textsniff.js";
 import {
   SCAN_TRANSCRIPTS_DIR,
@@ -62,8 +76,10 @@ export interface ScanVerbs {
   /** How to answer the match question `key`: what precedes "that are the
    * SAME finding". */
   match(key: string): string;
-  /** How to start the stored stage-2 proposal `key`, and only some of its rows. */
-  stage2Start(key: string): string;
+  /** How to start the stored stage-2 proposal `key`, and only some of its
+   * rows; `notThere`: their total would not be the run's stop. It has none, or
+   * one with room above it (handout.ts). */
+  stage2Start(key: string, notThere?: boolean): string;
   /** The progress and stop verbs a start names. */
   status: string;
   stop: string;
@@ -72,14 +88,21 @@ export interface ScanVerbs {
   threatModelStart?(p: Pick<ThreatModelPreview, "key" | "sha">): string;
 }
 
+/** What a start line says of running only some rows: they are the run, and
+ * their total its stop, where it has one. */
+export const onlyRunnable = (noLimit: boolean | undefined): string =>
+  noLimit === true
+    ? "only runnable rows."
+    : "only runnable rows, and the run stops hard at their total.";
+
 export const TOOL_VERBS: ScanVerbs = {
   start: (p) =>
     `scan_start with key ${p.key} and sha ${p.sha}${p.mode === "delta" ? " and delta true" : ""}`,
   matches: "scan_matches",
   match: (key) => `scan_match: key ${key} and the pairs`,
-  stage2Start: (key) =>
+  stage2Start: (key, noLimit) =>
     `scan_stage2_start with key ${key} — only after the operator agreed to the cost ("do it"); the TUI's start click starts the same proposal. ` +
-    `To run only some rows: add rows (their ids, e.g. ["row-1"]) — only runnable rows, and the run stops hard at their total.`,
+    `To run only some rows: add rows (their ids, e.g. ["row-1"]) — ${onlyRunnable(noLimit)}`,
   status: "scan_status",
   stop: "scan_stop",
   // scan_start starts stage 0 when handed stage 0's key.
@@ -101,9 +124,9 @@ export const CLI_VERBS: ScanVerbs = {
     `qcr scan start --key ${p.key} --sha ${p.sha}${p.mode === "delta" ? " --delta" : ""}${pathFlag(p.path)}`,
   matches: "qcr scan matches",
   match: (key) => `qcr scan match --key ${key} OLD=NEW… — the pairs`,
-  stage2Start: (key) =>
+  stage2Start: (key, noLimit) =>
     `qcr scan stage2 start --key ${key} — only after the operator agreed to the cost. ` +
-    "To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — only runnable rows, and the run stops hard at their total.",
+    `To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — ${onlyRunnable(noLimit)}`,
   status: "qcr scan status",
   stop: "qcr scan stop",
   threatModelStart: (p) => `qcr scan threat-model start --key ${p.key} --sha ${p.sha}`,
@@ -127,9 +150,16 @@ function owedClause(d: ScanPreview["delta"]): string {
 
 /** The scan's model in a plan, as one block: the model line (which model,
  * why, and how to change it) and what the host added under it. Nothing when
- * the plan's host named no model. */
-function modelBlock(p: ScanModelView): string[] {
-  const lines = p.model_lines ?? [];
+ * the plan's host named no model. On an engine's flat plan the dollars of the plan
+ * are no bill, which is said here, as a review says it, with what the run does when the
+ * plan starts to bill; `cap` is its dollar stop. */
+function modelBlock(p: ScanModelView, cap: number | null): string[] {
+  const lines = [...(p.model_lines ?? [])];
+  if (p.engine !== undefined && p.model?.credential.subscription === true)
+    lines.push(
+      `list prices: your ${p.model.provider_name} plan is not billed per scan` +
+        whenBilledWords("scan", p.when_billed, cap),
+    );
   return lines.length > 0 ? [lines.join("\n")] : [];
 }
 
@@ -141,7 +171,7 @@ const tierName = (tier: string): string => foldTier(tier) ?? tier;
  * stamps every call of such a model at exactly 0, so the finished cases the
  * rate stands on cost "nothing" and the estimate, and the stop at it, come
  * out as zero. That zero is not a price: the preview says there is none. */
-const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
+export const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
   p.rate !== null && p.rate.cases > 0 && p.rate.usd_per_kline === 0 && (p.estimate_usd ?? 0) === 0;
 
 /** The estimate of the rows that will run: the one inclusion policy (only
@@ -158,6 +188,14 @@ const runEstimate = (rows: readonly { estimate_usd: number }[]): string => {
   return rows.length > 0 && !(sum > 0) ? "no price" : `~${usd(sum)}`;
 };
 
+/** ` (<how the engine holds a dollar limit>)`, beside a stop; nothing for one
+ * held to the cent. */
+const heldHow = (p: Pick<ScanModelView, "cap_note">): string =>
+  p.cap_note === undefined ? "" : ` (${p.cap_note})`;
+
+/** What a preview says where another names its stop. */
+const NOTHING_STOPS_IT = `There is ${NO_DOLLAR_LIMIT}: nothing stops this run at a price.`;
+
 /** One case's cost in a status row: a finished case pi stamped at exactly 0
  * has no price, which is not "$0.00". */
 const caseCostWords = (c: { status: string; cost_usd: number | null }): string =>
@@ -168,13 +206,25 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
   // MUTATION: make unpricedEstimate return false - a zero-rate preview says
   // "Estimate $0.00" again and tests/scan-run.test.ts fails.
   const noPrice = unpricedEstimate(p);
-  const noPriceWords = `${NO_PRICE_NO_STOP} (pi priced the ${p.rate?.cases ?? 0} finished case(s) an estimate would be measured on at zero, which is not a price).`;
+  const noPriceWords = `${NO_PRICE_NO_STOP} (${p.engine?.name ?? "pi"} priced the ${p.rate?.cases ?? 0} finished case(s) an estimate would be measured on at zero, which is not a price).`;
   const deep = p.depth === "deep";
   const head = `${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${p.settings.tier} at ${p.settings.effort} effort, skeptic ${p.settings.validator ? `on (at the lens's tier, ${p.settings.validate_tier}; its cost is in the price)` : "off (findings stay unjudged — validity unknown)"}`;
   // A rate measured at the other depth stands in until this depth is priced.
   const across = p.rate_across_depth
     ? ` — from readings at the other depth: nothing at ${p.depth} depth is priced at these settings yet`
     : "";
+  const noLimit = p.cap_usd === null;
+  // Where the limit is handed out, a short case is not priced by its lines, and
+  // the stop may be above the estimate (handout.ts).
+  const least = p.rate?.usd_per_case ?? 0;
+  const perCase = least > 0 ? `, no case under ${usd(least)}, what one cost on average` : "";
+  const stopsAt =
+    p.cap_usd !== null && p.cap_usd > (p.estimate_usd ?? 0) ? usd(p.cap_usd) : "the estimate";
+  // The estimate's sentence, and what a run on it does at that price.
+  const measuredAt =
+    `measured at ${usd(p.rate?.usd_per_kline ?? null)}/kline over ${p.rate?.cases ?? 0} finished case(s)${perCase}${across}. ` +
+    (noLimit ? NOTHING_STOPS_IT : `The run stops hard at ${stopsAt}${heldHow(p)}.`);
+  const unmeasured = `No estimate: no price is measured at these settings yet. ${NOTHING_STOPS_IT}`;
   if (p.mode === "delta") {
     out.push(
       `DELTA re-scan ${head}, against the last scan at ${p.delta?.since.slice(0, 12) ?? "?"}.`,
@@ -183,8 +233,9 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
         owedClause(p.delta) +
         (noPrice
           ? `. No estimate: ${noPriceWords} `
-          : `. Estimate ${usd(p.estimate_usd)}, measured at ` +
-            `${usd(p.rate?.usd_per_kline ?? null)}/kline over ${p.rate?.cases ?? 0} finished case(s)${across}. The run stops hard at the estimate. `) +
+          : noLimit && p.estimate_usd === null
+            ? `. ${unmeasured} `
+            : `. Estimate ${usd(p.estimate_usd)}, ${measuredAt} `) +
         "No deep pass runs on a delta.",
     );
   } else if (p.mode === "calibration") {
@@ -192,7 +243,7 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
       `CALIBRATION run ${head}.`,
       `No measured price for stage 1 at these settings yet (${p.calibration.measured} of ${p.calibration.wanted} priced cases). ` +
         `This run reads ${p.cases.length} case(s) from units spread across the size range and measures what they cost; ` +
-        `it stops hard at ${usd(p.cap_usd)}. Its findings are real stage-1 findings. Preview again afterwards for the full estimate` +
+        `it stops hard at ${usd(p.cap_usd)}${heldHow(p)}. Its findings are real stage-1 findings. Preview again afterwards for the full estimate` +
         (p.remaining_cases > 0 ? ` (${p.remaining_cases} more case(s) after it).` : "."),
     );
   } else {
@@ -200,11 +251,12 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
       `STAGE 1 ${head}.`,
       noPrice
         ? `${p.cases.length} case(s), ${p.files} files, ${p.lines} lines. No estimate: ${noPriceWords}`
-        : `Estimate ${usd(p.estimate_usd)} for ${p.cases.length} case(s), ${p.files} files, ${p.lines} lines — measured at ` +
-            `${usd(p.rate?.usd_per_kline ?? null)}/kline over ${p.rate?.cases ?? 0} finished case(s)${across}. The run stops hard at the estimate.`,
+        : noLimit && p.estimate_usd === null
+          ? `${p.cases.length} case(s), ${p.files} files, ${p.lines} lines. ${unmeasured}`
+          : `Estimate ${usd(p.estimate_usd)} for ${p.cases.length} case(s), ${p.files} files, ${p.lines} lines — ${measuredAt}`,
     );
   }
-  out.push(...modelBlock(p));
+  out.push(...modelBlock(p, p.cap_usd));
   if (deep) {
     out.push(
       "DEEP: pass-scan names a deep lens for every focus file, and a file the ledger holds only a standard reading of is read again. " +
@@ -276,8 +328,12 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
     out.push(
       "FIRST, before this scan reads anything: the threat model ([scan] threat_model). " +
         `Start stage 0 below; ${reads} ${off}`,
-      // Stage 0 runs on the scan's model, which is said above.
-      renderThreatModelPreview(stage0, verbs),
+      // Stage 0 runs on the scan's model, which is said above: what is left to
+      // say is how a stop holds there.
+      renderThreatModelPreview(stage0, verbs, {
+        ...(p.engine !== undefined ? { engine: p.engine } : {}),
+        ...(p.cap_note !== undefined ? { cap_note: p.cap_note } : {}),
+      }),
     );
   } else if (p.blockers.length === 0) {
     out.push(`To run it: ${verbs.start(p)} — only after the operator agreed to the cost.`);
@@ -334,14 +390,25 @@ export function renderThreatModelPreview(
   model: ScanModelView = {},
 ): string {
   const out: string[] = [];
+  const stop =
+    p.cap_usd === null
+      ? `this one has ${NO_DOLLAR_LIMIT}`
+      : `this one stops hard at ${usd(p.cap_usd)}`;
+  const held = heldHow(model);
   out.push(
     `THREAT MODEL (stage 0) at ${p.sha.slice(0, 12)} — ${p.tier}, one case: ${p.why}.`,
     p.estimate_usd === null
-      ? `No threat-model run has finished here, so there is no estimate: it stops hard at ${usd(p.cap_usd)}.`
+      ? p.cap_usd === null
+        ? `No threat-model run has finished here, so there is no estimate. ${NOTHING_STOPS_IT}`
+        : `No threat-model run has finished here, so there is no estimate: it stops hard at ${usd(p.cap_usd)}${held}.`
       : p.estimate_usd === 0
-        ? // The last run's total is pi's zero stamp, not a price.
-          `What the last one cost is not known (${NO_PRICE_NO_STOP}); this one stops hard at ${usd(p.cap_usd)}, which only a priced model can reach.`
-        : `The last one cost ${usd(p.estimate_usd)}; this one stops hard at ${usd(p.cap_usd)}.`,
+        ? // The last run's total is no price. On pi it is the zero of a model
+          // without one, whose spending no stop can see. An engine only did not
+          // tell, and is handed its limit before it starts: that stop holds.
+          p.cap_usd === null || model.engine !== undefined
+          ? `What the last one cost is not known; ${stop}${held}.`
+          : `What the last one cost is not known (${NO_PRICE_NO_STOP}); ${stop}, which only a priced model can reach.`
+        : `The last one cost ${usd(p.estimate_usd)}; ${stop}${held}.`,
     p.existing === null
       ? `It writes a DRAFT to ${THREAT_MODEL_DRAFT_FILE} in the state home — never to the repository. Later scans read it, labelled DRAFT, ` +
           `until a person copies it to ${REPO_THREAT_MODEL_PATH} (or the profile's threat-model.md).`
@@ -349,7 +416,7 @@ export function renderThreatModelPreview(
           `It revises ${existingName(p.existing.source)} (sha256 ${p.existing.hash.slice(0, 12)}): scans keep reading that model, ` +
           `and the draft takes effect only once a person copies it over ${p.existing.source === "repo" ? REPO_THREAT_MODEL_PATH : "the profile's threat-model.md"}.`,
   );
-  out.push(...modelBlock(model));
+  out.push(...modelBlock(model, p.cap_usd));
   out.push(
     p.inventory !== ""
       ? `What it starts from — the route inventory, read by line parsers:\n${p.inventory}`
@@ -373,14 +440,19 @@ export function renderStatus(s: ScanStatus, verbs: ScanVerbs = TOOL_VERBS): stri
     const done = r.cases.filter((c) => c.status === "done").length;
     const findings = r.cases.reduce((n, c) => n + c.findings, 0);
     const doubted = r.cases.reduce((n, c) => n + c.doubted, 0);
-    const unpriced = r.unpriced_cases
-      ? ` (${r.unpriced_cases} unpriced case(s) counted at their estimate)`
-      : "";
+    // A case that is not in the sum at all is said beside it (`scanSpentWords`).
+    const counted = unpricedCounted(r);
+    const unpriced =
+      counted.cases > 0
+        ? ` (${counted.cases} unpriced case(s) counted at ${counted.handed ? "all they were handed" : "their estimate"})`
+        : "";
     // A run whose cases pi stamped at zero spent an unknown amount, and no
     // dollar stop held it: never "spent $0.00 of $0.00".
     const spent = scanRanUnpriced(r)
       ? NO_PRICE_NO_STOP
-      : `spent ${usd(r.spent_usd)} of ${usd(r.cap_usd)}${unpriced}`;
+      : r.cap_usd === null
+        ? `spent ${scanSpentWords(r)}, ${NO_DOLLAR_LIMIT}${unpriced}`
+        : `spent ${usd(r.spent_usd)} of ${usd(r.cap_usd)}${unpriced}`;
     if (r.mode === "threat-model") {
       // Stage 0 reads no findings: what it leaves is the draft.
       out.push(
@@ -462,7 +534,7 @@ export function renderStatus(s: ScanStatus, verbs: ScanVerbs = TOOL_VERBS): stri
     out.push(
       `Ledger: ${s.ledger.files} file(s) read by stage 1` +
         (s.ledger.deep_files ? `, ${s.ledger.deep_files} file × lens read by stage 2` : "") +
-        `, ${usd(s.ledger.cost_usd)} recorded.`,
+        `, ${spendText(s.ledger.cost_usd, s.ledger.unpriced_cases, "", "case")} recorded.`,
     );
   }
   return out.join("\n");
@@ -634,17 +706,24 @@ export function renderProposal(
   const out: string[] = [];
   const run = p.rows.filter((r) => r.status === "run");
   const deep = p.depth === "deep";
+  const total = runnableUsd(p.rows);
+  // Where the limit is handed out, a short row is not priced by its lines, and the
+  // stop may be above the total (handout.ts).
+  const handed = isHandedOut(p);
+  const stopsAt = p.cap_usd !== null && p.cap_usd > total + 1e-9 ? `at ${usd(p.cap_usd)}` : "there";
   out.push(
     `STAGE 2 proposal ${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${run.length} row(s) to run, ` +
       // Rows to run priced at zero were measured on readings pi stamped at 0:
       // no estimate, and no dollar stop (pricing.ts `hardStopWords`).
-      (run.length > 0 && !(p.cap_usd > 0)
+      (run.length > 0 && !(total > 0)
         ? `no estimate: ${NO_PRICE_NO_STOP}`
-        : `estimate ${usd(p.cap_usd)} (the run stops hard there)`) +
+        : p.cap_usd === null
+          ? `estimate ${usd(total)}, and ${NO_DOLLAR_LIMIT}: nothing stops the run there`
+          : `estimate ${usd(total)} (the run stops hard ${stopsAt}${model.cap_note !== undefined ? `: ${model.cap_note}` : ""})`) +
       (p.budget_usd !== null ? `, fitted to a ${usd(p.budget_usd)} budget` : "") +
       `; validator ${p.validator ? "on" : "off"}.`,
   );
-  out.push(...modelBlock(model));
+  out.push(...modelBlock(model, p.cap_usd));
   if (deep) {
     const own = run.filter((r) => !r.floor);
     const floor = run.filter((r) => r.floor);
@@ -653,6 +732,9 @@ export function renderProposal(
         "Every lens is told to dig past its row's files; a standard reading covers nothing here, and the floor runs after your rows (the budget fits them first).",
     );
   }
+  // What such a row costs is not known, only that the budget did not reach.
+  const usedUpBudget = (r: Stage2Row): boolean =>
+    p.budget_usd !== null && (r.cut_off_usd ?? 0) >= p.budget_usd - 1e-9;
   const rows = p.rows
     .filter((r) => !r.floor)
     .map((r) => {
@@ -661,7 +743,7 @@ export function renderProposal(
           ? ""
           : r.status === "covered"
             ? " — COVERED (already read at this content, free)"
-            : ` — OVER BUDGET (${usd(r.estimate_usd)}, left out)`;
+            : ` — OVER BUDGET (${usedUpBudget(r) ? `it used up ${usd(r.estimate_usd)} before it finished` : usd(r.estimate_usd)}, left out)`;
       const price = priceLabel(r.price);
       return [
         `  ${r.id}: ${rowLensKey(r.lens, r.strategy)} at ${tierName(r.tier)} over ${r.units.join(" + ")}${r.units.length > 1 ? " (cross-module)" : ""} — ${r.files.length} file(s)` +
@@ -682,14 +764,15 @@ export function renderProposal(
       `Priced by measurement: ${measured} row(s); by estimate: ${priced.length - measured} row(s).` +
         (measured < priced.length
           ? " An estimate stands for this run once approved; the next proposal is priced from what the run measures."
-          : ""),
+          : "") +
+        (handed ? " No case is priced under what one of its kind cost on average." : ""),
     );
   }
   if (p.over_budget_usd > 0) out.push(`Left out by the budget: ${usd(p.over_budget_usd)} of rows.`);
   if (p.runnable > 0 && model.model === null) {
     out.push("✗ nothing starts without a model: see the model line above, then propose again.");
   } else if (p.runnable > 0) {
-    out.push(`To run it: ${verbs.stage2Start(p.key)}`);
+    out.push(`To run it: ${verbs.stage2Start(p.key, p.cap_usd === null || handed)}`);
   } else out.push("✗ nothing to run: every row is covered or over the budget.");
   return out.join("\n\n");
 }
@@ -708,6 +791,11 @@ export function modelDetails(p: ScanModelView): Omit<ScanModelView, "model_lines
     ...(p.model_unknown !== undefined ? { model_unknown: p.model_unknown } : {}),
     ...(p.alternatives !== undefined ? { alternatives: p.alternatives } : {}),
     ...(p.tiers !== undefined ? { tiers: p.tiers } : {}),
+    ...(p.engine !== undefined ? { engine: p.engine } : {}),
+    ...(p.notes !== undefined ? { notes: p.notes } : {}),
+    ...(p.spend_limit !== undefined ? { spend_limit: p.spend_limit } : {}),
+    ...(p.when_billed !== undefined ? { when_billed: p.when_billed } : {}),
+    ...(p.cap_note !== undefined ? { cap_note: p.cap_note } : {}),
   };
 }
 
@@ -731,7 +819,8 @@ export function startedDetails(run: ScanRun): {
   sha: string;
   path: string | null;
   cases: number;
-  cap_usd: number;
+  /** Null: the run has no dollar limit. */
+  cap_usd: number | null;
 } {
   return {
     id: run.id,
@@ -828,7 +917,10 @@ export async function answerMatch(
 export function proposalDetails(p: StoredStage2Proposal): {
   key: string;
   sha: string;
-  cap_usd: number;
+  /** Null: a run of it has no dollar limit. `estimate_usd` is there then, and
+   * where the stop is above it. */
+  cap_usd: number | null;
+  estimate_usd?: number;
   runnable: number;
   rows: number;
   depth: "standard" | "deep";
@@ -837,11 +929,13 @@ export function proposalDetails(p: StoredStage2Proposal): {
   path: string | null;
 } {
   const floor = p.rows.filter((x) => x.floor);
+  const total = runnableUsd(p.rows);
   return {
     key: p.key,
     sha: p.sha,
     path: p.path ?? null,
     cap_usd: p.cap_usd,
+    ...(p.cap_usd === null || p.cap_usd > total + 1e-9 ? { estimate_usd: total } : {}),
     runnable: p.runnable,
     rows: p.rows.length,
     depth: p.depth ?? "standard",

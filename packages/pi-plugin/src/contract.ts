@@ -5,8 +5,9 @@
 // version it does not know before it reads another field. The versions move
 // independently: schemas/review-result.v<N>.json describes the review verbs
 // (`qcr review`, `start`, `status`, `stop`), schemas/scan-result.v<N>.json the
-// scan verbs. Adding a field keeps the version; renaming, removing or
-// re-typing one bumps it, and the old schema file stays beside the new one.
+// scan verbs, schemas/setup-result.v<N>.json `qcr setup check` and `profile`.
+// Adding a field keeps the version; renaming, removing or re-typing one bumps
+// it, and the old schema file stays beside the new one.
 //
 // A host plugin asks for its whole set at once: `qcr --schema N <verb>`
 // (src/schemaflag.ts) names a contract, one fixed version per family, listed
@@ -26,10 +27,20 @@
 // its preview carries what version 2 added (`toReviewNative`); one an older
 // qcr wrote does not, and its version-2 reader is refused in words too.
 //
+// The scan family is at version 2 as well: a scan may run with no dollar
+// limit, so a started run's `cap_usd` and the threat-model preview's may be
+// null there, which version 1 promised never to be. Nothing else moved, so a
+// payload under version 1 is the same object with the older number on it. The
+// two it cannot state never reach it: a run with no dollar limit, and one on
+// an engine other than pi, need ENGINE_CONTRACT, and a caller on an older
+// contract is refused before anything starts (`engineContractRefusal`).
+//
 // A leaf: no imports, so every CLI and `qcr version` read the same numbers.
 
 export const REVIEW_SCHEMA_VERSION = 2;
-export const SCAN_SCHEMA_VERSION = 1;
+export const SCAN_SCHEMA_VERSION = 2;
+/** The setup family: `qcr setup check` and `qcr setup profile`. */
+export const SETUP_SCHEMA_VERSION = 1;
 /** The shape of `qcr version --json` itself. */
 export const VERSION_SCHEMA_VERSION = 1;
 
@@ -40,18 +51,34 @@ export const REVIEW_PRINTABLE_VERSIONS: readonly number[] = Object.freeze([
   REVIEW_SCHEMA_VERSION,
 ]);
 
+/** The scan family versions the code can print: the same payload under
+ * either number, but for the null dollar limit only version 2 can state. */
+export const SCAN_PRINTABLE_VERSIONS: readonly number[] = Object.freeze([1, SCAN_SCHEMA_VERSION]);
+
 /** One family version per payload family: what a host plugin's contract fixes. */
 export interface Contract {
   readonly review: number;
   readonly scan: number;
   readonly version: number;
+  /** Absent: the contract is older than the family, and its caller never
+   * asks for one. */
+  readonly setup?: number;
 }
+
+/** The first contract that can state an engine and a run with no limit. */
+export const ENGINE_CONTRACT = 3;
+
+/** The engines there are, for a help text. The app has the list of them
+ * (src/engine/cli/adapters/), which nothing here can see and a call that names no
+ * engine never loads: a test holds the two together. */
+export const ENGINES_THERE = "pi (the default) or claude (Claude Code)";
 
 /** The host-plugin contracts, by number. A contract's versions never change;
  * a bumped family version is a new entry. */
 export const CONTRACTS: Readonly<Record<number, Contract>> = Object.freeze({
   1: Object.freeze({ review: 1, scan: 1, version: 1 }),
   2: Object.freeze({ review: 2, scan: 1, version: 1 }),
+  [ENGINE_CONTRACT]: Object.freeze({ review: 2, scan: 2, version: 1, setup: 1 }),
 });
 
 /** The contract numbers this build prints payloads for: those whose every
@@ -61,8 +88,9 @@ export function supportedContracts(): number[] {
     .filter(
       ([, c]) =>
         REVIEW_PRINTABLE_VERSIONS.includes(c.review) &&
-        c.scan === SCAN_SCHEMA_VERSION &&
-        c.version === VERSION_SCHEMA_VERSION,
+        SCAN_PRINTABLE_VERSIONS.includes(c.scan) &&
+        c.version === VERSION_SCHEMA_VERSION &&
+        (c.setup === undefined || c.setup === SETUP_SCHEMA_VERSION),
     )
     .map(([n]) => Number(n))
     .sort((a, b) => a - b);
@@ -76,6 +104,32 @@ export function reviewVersionFor(contract: number | undefined): number {
   return fixed !== undefined && REVIEW_PRINTABLE_VERSIONS.includes(fixed)
     ? fixed
     : REVIEW_SCHEMA_VERSION;
+}
+
+/** The scan family version a caller reads, by the same rule. */
+export function scanVersionFor(contract: number | undefined): number {
+  const fixed = contract === undefined ? undefined : CONTRACTS[contract]?.scan;
+  return fixed !== undefined && SCAN_PRINTABLE_VERSIONS.includes(fixed)
+    ? fixed
+    : SCAN_SCHEMA_VERSION;
+}
+
+/** Why a caller on an older contract gets no answer about this run, in the
+ * words it prints: an engine other than pi, and a run with no dollar limit,
+ * are things that contract has no way to say, and its reader would take the
+ * silence for pi and for a stop. Null: the contract can state the run, or the
+ * caller named none. */
+export function engineContractRefusal(
+  contract: number | undefined,
+  what: "review" | "scan",
+  run: { engine?: { readonly name: string } | undefined; noLimit: boolean },
+): string | null {
+  if (contract === undefined || contract >= ENGINE_CONTRACT) return null;
+  if (run.engine === undefined && !run.noLimit) return null;
+  const update = "Update the QuickReview skills (qcr plugin update)";
+  return run.engine !== undefined
+    ? `this ${what} would run on ${run.engine.name}, and contract ${contract} cannot say so. ${update}, or leave out --engine.`
+    : `this ${what} would run with no dollar limit, and contract ${contract} cannot say so. ${update}, or run it with --spend-limit on.`;
 }
 
 /** `data` with `schema_version` first. A payload that already names its

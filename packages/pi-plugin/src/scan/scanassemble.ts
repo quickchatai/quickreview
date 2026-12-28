@@ -42,11 +42,12 @@ export interface ScanHostPorts {
   unitCut: UnitCutStatusPort;
   /** The case runner over the agent build in `agentsDir`, keeping each case's
    * event stream under `transcriptDir`; `stop` stops the run (a login a case
-   * would not outlive, say) and says why. */
+   * would not outlive, say) and says why: in the log, and with `record` on the
+   * run too, where a person looks for why it ended. */
   cases: (o: {
     agentsDir: string;
     transcriptDir: string;
-    stop: (reason: string) => void;
+    stop: (reason: string, o?: { record?: boolean }) => void;
   }) => CaseRunner;
   /** The driver lease. Omitted: the state home's file lease, shared with
    * every other runner over it. */
@@ -94,9 +95,9 @@ export function assembleScan(p: ScanHostPorts): AssembledScan {
   const findings = new FindingsStore(state);
   const transcriptDir = join(home, SCAN_TRANSCRIPTS_DIR);
   // A token a case would not outlive stops the run, on any host.
-  const stop = (reason: string): void => {
+  const stop = (reason: string, o: { record?: boolean } = {}): void => {
     p.log(`scan: stopping — ${reason}`);
-    scan.stop();
+    scan.stop(o.record === true ? reason : undefined);
   };
   const scan: ScanRunner = new ScanRunner({
     state,

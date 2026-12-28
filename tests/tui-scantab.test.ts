@@ -1070,6 +1070,101 @@ describe("an unpriced proposal: a zero estimate is no dollar stop", () => {
   });
 });
 
+describe("a scan with no dollar limit", () => {
+  /** Rewrite the stored run. */
+  const rerun = (home: string, change: (run: Record<string, unknown>) => void): void => {
+    const file = join(home, "scan", "run.json");
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { current: Record<string, unknown> };
+    change(raw.current);
+    writeFileSync(file, JSON.stringify(raw));
+  };
+
+  // A cap of null is a choice: neither "$0.00", nor the words for a model
+  // with no price, nor a stop.
+  // MUTATION: drop the null branch of the header's spend line — it reads
+  // "$41.20 / — hard stop", and this fails.
+  it("the header says what was spent, and that nothing holds it", () => {
+    const { s, screen } = rig();
+    rerun(s.home, (run) => {
+      run.cap_usd = null;
+      run.estimate_usd = null;
+    });
+    s.store.reload();
+    expect(screen()).toContain("spend $41.20 · no dollar limit  ·  7 findings");
+    // a case nobody told the cost of is said beside the sum, never left out of it silently
+    rerun(s.home, (run) => {
+      const [first] = run.cases as Array<Record<string, unknown>>;
+      Object.assign(first!, {
+        cost_usd: null,
+        estimate_usd: null,
+        started_at: "2026-09-29T10:00:00Z",
+        finished_at: "2026-09-29T10:01:00Z",
+      });
+      run.unpriced_cases = 1;
+    });
+    s.store.reload();
+    expect(screen()).toContain("spend $41.20 + 1 case unknown · no dollar limit  ·");
+  });
+
+  // An engine that is handed its limit: a case whose cost nobody told counts
+  // as all it was handed, not at its estimate.
+  it("a run whose limit was handed out says what its unpriced cases count at", () => {
+    const { s, screen } = rig();
+    rerun(s.home, (run) => {
+      (run.cases as Array<Record<string, unknown>>)[0]!.handed_usd = 2;
+      run.unpriced_cases = 1;
+    });
+    s.store.reload();
+    expect(screen()).toContain(
+      "spend $41.20 / $55.00 hard stop (1 unpriced, counted at all they were handed)",
+    );
+  });
+
+  // MUTATION: drop the null branch of the plan's kept line — the total is
+  // offered as the hard stop it is not, and this fails.
+  it("the plan names its total as an estimate, and the click's notice names no stop", async () => {
+    const { app, s, type, screen } = rig({ running: false });
+    reproposed(s.home, (p) => {
+      p.cap_usd = null;
+    });
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      expect(screen()).toContain(
+        "2/2 row(s) · about $10.90 — an estimate: no dollar limit, nothing stops the run there",
+      );
+      expect(screen()).not.toContain("the hard stop: the run ends there");
+      type(" ");
+      expect(screen()).toContain("1/2 row(s) · about $4.80 — an estimate");
+      type("\r");
+      expect(app.view.noticeLine).toContain("1 row(s), no dollar limit");
+    });
+  });
+
+  // Where the limit is handed out, some rows can stop above their total.
+  // MUTATION: drop the `isHandedOut` branch of the plan's kept line — the total of
+  // the kept rows is offered as the stop it is not, and this fails.
+  it("some rows of a plan whose limit is handed out show an estimate, and the most they stop at", async () => {
+    const { app, s, type, screen } = rig({ running: false });
+    reproposed(s.home, (p) => {
+      const rows = p.rows as Array<{ price: { rate: { usd_per_case?: number } } }>;
+      for (const r of rows) r.price.rate.usd_per_case = 0.5;
+      p.cap_usd = 12.2;
+    });
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      expect(screen()).toContain("2/2 row(s) · $12.20 — the hard stop: the run ends there");
+      type(" ");
+      expect(screen()).toContain(
+        "1/2 row(s) · about $4.80 — an estimate: the run stops hard at $12.20 at most",
+      );
+      type("\r");
+      expect(app.view.noticeLine).toContain("1 row(s), about $4.80, hard stop $12.20 at most;");
+    });
+  });
+});
+
 describe("the plan pane prints repository paths as text", () => {
   // A row's files and units come from the reviewed repository's tree: a
   // tracked file name may carry terminal controls.

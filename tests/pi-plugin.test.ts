@@ -1020,6 +1020,19 @@ function pinnedTierConfig(dir: string, spec: string): string {
   return file;
 }
 
+/** The shipped config with `[engine] spend_limit` set, written under `dir`. */
+function spendLimitConfig(dir: string, value: string): string {
+  const shipped = readFileSync(join(ROOT, "config.example.toml"), "utf8");
+  const set = shipped
+    .replace(/^# \[engine\]$/m, "[engine]")
+    .replace(/^# spend_limit = "auto"$/m, `spend_limit = "${value}"`);
+  if (!set.includes(`\n[engine]\n`) || !set.includes(`\nspend_limit = "${value}"\n`))
+    throw new Error("config.example.toml has no [engine] spend_limit line to set");
+  const file = join(dir, `qcr-config-limit-${value}.toml`);
+  writeFileSync(file, set);
+  return file;
+}
+
 let hostN = 0;
 /** A plugin host over a scratch repo and a pi that holds `providers` (one
  * stored key, by default). `pi` is that pi's session model and how its
@@ -1240,6 +1253,24 @@ describe("/qcr-review's work, waited for (runReviewCommand)", () => {
       expect(ui.notes.filter(([, m]) => m.startsWith("model: "))).toEqual([
         ["info", `model: ${provider}/m-2 (the provider pi has a credential for)`],
       ]);
+    }
+  });
+
+  // The person's own word in their config. `auto` and `on` are today's stops
+  // on pi, so the route says nothing for them.
+  // MUTATION: drop `spendLimit` from the route's answer in reviewJob - the
+  // setting is read and changes nothing, and this fails.
+  it("[engine] spend_limit = none takes the dollar limit off a review; auto and on leave it", async () => {
+    for (const [value, limit] of [
+      ["auto", undefined],
+      ["on", undefined],
+      ["none", "none"],
+    ] as const) {
+      const host = fakeHost();
+      host.env["QCR_CONFIG"] = spendLimitConfig(host.home, value);
+      const deps = fakeReview();
+      await runReviewCommand("", host, fakeUi(), deps);
+      expect(deps.calls[0]!.routed!.spendLimit, value).toBe(limit);
     }
   });
 
@@ -2434,6 +2465,34 @@ describe("/qcr-scan (the plugin's own engine)", () => {
     expect(sessions.engine(host, deps).scan.status().run?.settings.model).toBe("alpha/m-2");
   });
 
+  // MUTATION: drop `...limit` from what scanRouteOn answers - the plan keeps its
+  // calibration run and its stop, and this fails.
+  it("[engine] spend_limit = none: the first scan reads everything, and says that nothing stops it", async () => {
+    const host = scanHost();
+    host.env["QCR_CONFIG"] = spendLimitConfig(host.home, "none");
+    const deps = fakeScan(host);
+    const sessions = new ScanSessions();
+    const questions: string[] = [];
+    const ui = fakeUi({ confirm: async (_title, q) => (questions.push(q), true) });
+    await runScanCommand("", host, ui, { sessions, deps });
+    await sessions.idle();
+    // the unit cut is asked for first, then the scan itself
+    expect(questions.at(-1)).toMatch(
+      /Scan 3 files of .* with no estimate, since no price is measured yet, and with no dollar limit: nothing stops it at a price\./,
+    );
+    expect(ui.notes.map((n) => n[1]).join("\n")).toMatch(
+      /in the background \(\d+ cases?, no dollar limit\)/,
+    );
+    const run = sessions.engine(host, deps).scan.status().run!;
+    expect(run).toMatchObject({ mode: "stage1", display: "complete", cap_usd: null });
+    // the verbs say it too, on the surface's own lines
+    const verb = fakeUi();
+    await runScanCommand("status", host, verb, { sessions, deps });
+    expect(verb.shown.at(-1)).toMatch(/spent \$0\.\d\d, no dollar limit/);
+    expect(PLUGIN_SCAN_VERBS.stage2Start("k", true)).toMatch(/only runnable rows\.$/);
+    expect(PLUGIN_SCAN_VERBS.stage2Start("k")).toMatch(/the run stops hard at their total\.$/);
+  });
+
   // --model is the whole scan's model, and a plan made under it is started
   // under it.
   // MUTATION: drop `slashModelFlag(o.model)` from guidedScanLine — the line a
@@ -2686,6 +2745,33 @@ describe("/qcr-scan (the plugin's own engine)", () => {
       /sandbox is the app's/,
     );
     expect((parseScanCommand("--wat") as { error: string }).error).toMatch(/usage: \/qcr-scan/);
+  });
+
+  // The usage text a wrong argument gets is the app's too, and names these flags:
+  // typed as it says, they got that same text again.
+  // MUTATION: drop the APP_FLAGS check from passThrough, or from parseScanCommand
+  // (packages/pi-plugin/src/plugin/scan.ts) — this fails.
+  it("says why a flag of the app's is not here, and what is", async () => {
+    const host = scanHost();
+    const deps = fakeScan(host);
+    for (const [flag, says] of [
+      [
+        "--engine claude",
+        /^--engine is the app's: here the scan runs in this pi\. `qcr scan --engine/,
+      ],
+      [
+        "--spend-limit none",
+        /^--spend-limit is the app's .*`\[engine\] spend_limit` in the config/,
+      ],
+      ["--sandbox host", /^the scan sandbox is the app's/],
+    ] as const)
+      for (const line of [flag, `preview ${flag}`, `stage2 propose ${flag}`]) {
+        const ui = fakeUi();
+        await runScanCommand(line, host, ui, { sessions: new ScanSessions(), deps });
+        expect(ui.notes, line).toHaveLength(1);
+        expect(ui.notes[0]![1], line).toMatch(says);
+        expect(ui.notes[0]![1], line).not.toContain("usage: qcr scan");
+      }
   });
 });
 

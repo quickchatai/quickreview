@@ -20,12 +20,22 @@
 //     each case goes, not only when a case ends — every case still in flight
 //     is aborted and the run ends `capped`. A case that failed or was aborted
 //     counts what it spent (its estimate when the runner cannot say), so
-//     failures can never carry a run past the cap. What it did not read stays
+//     failures can never carry a run past the cap. A case runner that learns a
+//     case's cost only when it ends (`CaseRunner.holdsCap`) cannot be watched:
+//     there the cap is HANDED OUT before a case starts, so the parts never add
+//     up to more than it, and what a case did not spend comes back when it
+//     ends. A part holds one case, not the pool, so such a run has its own
+//     prices and its own stop (handout.ts). What was not read stays
 //     out of the ledger, so the next preview prices exactly the rest — and
 //     runs it first: stage-1 and delta cases are ordered coverage-first
 //     (scan.ts readTier: never read or cut short, then changed — stalest
 //     reading first — then the rest), so the stop never starves the same
 //     tail run after run. Stage-2 rows keep the proposal's order.
+//     A person may take the stop away (`ScanRouted.spendLimit`): the run's
+//     cap is then null, never a number that stands for "none". Nothing stops
+//     it at a price, so the first scan needs no calibration run and reads its
+//     whole plan, with an estimate once something is measured. The key covers
+//     that too: a key shown under a stop never starts a run without one.
 //   * STOP AND RESUME BY THE LEDGER. `stop` aborts in-flight cases and starts
 //     no more. A run the companion was not there to finish (a TUI quit, an
 //     expired login) reads as `interrupted` — unless another process sharing
@@ -169,12 +179,14 @@ import type { ScanConfig, ScanDepth } from "../reviewconfig.js";
 import {
   RouteRefused,
   routeNoticeLines,
+  type EngineName,
   type ModelRoute,
   type ProviderCredential,
   type RouteResult,
   type RouteSurface,
 } from "../modelroute.js";
-import { usd } from "../pricing.js";
+import { billedKey } from "../plankey.js";
+import { NO_DOLLAR_LIMIT, scanSpentUsd, usd } from "../pricing.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./scanports.js";
 import {
   FindingsStore,
@@ -185,6 +197,18 @@ import {
   type Validity,
 } from "./findings.js";
 import {
+  cutOffFiles,
+  hadSpent,
+  hadSpentBefore,
+  handedPrice,
+  handedStop,
+  LEAST_USD,
+  partOf,
+  perCase,
+  type CutOffFile,
+  type HadSpent,
+} from "./handout.js";
+import {
   casesFor,
   coveredBy,
   lastScanned,
@@ -194,13 +218,13 @@ import {
   newestRead,
   partialRanges,
   readings,
+  untoldInLedger,
   type LedgerEntry,
   type RateKey,
 } from "./ledger.js";
 import {
   anchoredLines,
   calibrationCases,
-  caseEstimate,
   changedSince,
   coverKey,
   evidenceQuotesAnchor,
@@ -412,6 +436,23 @@ export interface ScanRouted {
   tiers?: Readonly<Record<PassTier, string>>;
   /** Lines for the plan under the model line. */
   notes?: readonly string[];
+  /** The engine the cases run on when it is not pi: named in the lines that
+   * say "pi" otherwise. */
+  engine?: EngineName;
+  /** The model's lines in the host's own words, in place of the route's
+   * (`routeNoticeLines` speaks of pi's credentials), or of the line that says
+   * there is none. */
+  modelLines?: readonly string[];
+  /** How the engine is signed in, which says who pays, in its own words. */
+  signIn?: string;
+  /** No dollar limit: nothing stops a run at a price. */
+  spendLimit?: "none";
+  /** On an engine's flat plan: what a run does when the plan starts to bill. It ends
+   * there ("stop"), or goes on and is billed ("go"). */
+  whenBilled?: "stop" | "go";
+  /** How the engine holds a dollar limit, when it is not to the cent: said
+   * beside every stop. */
+  capNote?: string;
 }
 
 /** A credential as a plan carries it: what kind it is and where pi found it.
@@ -463,6 +504,17 @@ export interface ScanModelView {
   /** The model in words: which, why, and how to change it; then the host's
    * notes. Text for a person, left out of the structured result. */
   model_lines?: string[];
+  /** The engine the cases run on, and how it is signed in. Absent: pi. */
+  engine?: EngineName & { sign_in?: string };
+  /** On an engine: the host's notes, which `model_lines` ends with, for a reader of the
+   * structured result. Absent: there are none. */
+  notes?: readonly string[];
+  /** The run has no dollar limit (its `cap_usd` is null). Absent: it has. */
+  spend_limit?: "none";
+  /** On an engine's flat plan (`ScanRouted.whenBilled`). */
+  when_billed?: "stop" | "go";
+  /** How the engine holds the limit. Absent: to the cent, or there is none. */
+  cap_note?: string;
 }
 
 const credentialOf = (c: ProviderCredential): ScanModelCredential => ({
@@ -479,15 +531,45 @@ interface PlannedModel {
   spec: string | null;
   /** The model's part of a plan key: empty when no route was given, so a
    * scan whose host names no model keys exactly as before. */
-  key: { model?: string; tiers?: Readonly<Record<PassTier, string>> };
+  key: {
+    model?: string;
+    tiers?: Readonly<Record<PassTier, string>>;
+    /** `billedKey` (plankey.ts). */
+    when_billed?: "go";
+  };
   /** Why nothing may start: a route was asked for and there is none. */
   blocker: string | null;
+  /** The run is started with no dollar limit. */
+  noLimit: boolean;
 }
+
+/** A cap as a plan key covers it: in millionths, or null where there is none. */
+const capKey = (cap: number | null): number | null => (cap === null ? null : Math.round(cap * 1e6));
 
 /** Read the host's answer about the model into what a plan shows and keys. */
 function plannedModel(routed: ScanRouted | undefined): PlannedModel {
-  if (routed === undefined) return { view: {}, spec: null, key: {}, blocker: null };
+  if (routed === undefined) return { view: {}, spec: null, key: {}, blocker: null, noLimit: false };
   const notes = routed.notes ?? [];
+  const noLimit = routed.spendLimit === "none";
+  const run: ScanModelView = {
+    ...(routed.engine !== undefined
+      ? {
+          engine: {
+            id: routed.engine.id,
+            name: routed.engine.name,
+            version: routed.engine.version,
+            ...(routed.signIn !== undefined ? { sign_in: routed.signIn } : {}),
+          },
+          ...(notes.length > 0 ? { notes } : {}),
+          ...(routed.whenBilled !== undefined ? { when_billed: routed.whenBilled } : {}),
+        }
+      : {}),
+    ...(noLimit
+      ? { spend_limit: "none" as const }
+      : routed.capNote !== undefined
+        ? { cap_note: routed.capNote }
+        : {}),
+  };
   const r = routed.result;
   if (r !== null && r.ok) {
     const route = r.route;
@@ -516,11 +598,17 @@ function plannedModel(routed: ScanRouted | undefined): PlannedModel {
           credential: credentialOf(a.credential),
         })),
         ...tiers,
-        model_lines: [...routeNoticeLines(route, routed.surface), ...notes],
+        ...run,
+        model_lines: [...(routed.modelLines ?? routeNoticeLines(route, routed.surface)), ...notes],
       },
       spec: route.spec,
-      key: { model: route.spec, ...tiers },
+      key: {
+        model: route.spec,
+        ...tiers,
+        ...billedKey(routed, noLimit),
+      },
       blocker: null,
+      noLimit,
     };
   }
   // An unknown route: the plan is still shown, and nothing starts. Nothing
@@ -531,11 +619,13 @@ function plannedModel(routed: ScanRouted | undefined): PlannedModel {
       view: {
         model: null,
         model_unknown: true,
-        model_lines: [`model: unknown (${why})`, ...notes],
+        ...run,
+        model_lines: [...(routed.modelLines ?? [`model: unknown (${why})`]), ...notes],
       },
       spec: null,
       key: {},
       blocker: `the scan's model is unknown (${why}): nothing starts until it is known`,
+      noLimit,
     };
   }
   // No route: the same, in the route's words.
@@ -545,10 +635,16 @@ function plannedModel(routed: ScanRouted | undefined): PlannedModel {
     r.refusal.code === "no-credential" ? `no model credential: ${login}` : plain
   })`;
   return {
-    view: { model: null, alternatives: [], model_lines: [head, ...notes] },
+    view: {
+      model: null,
+      alternatives: [],
+      ...run,
+      model_lines: [...(routed.modelLines ?? [head]), ...notes],
+    },
     spec: null,
     key: {},
     blocker: routed.refusal ?? plain,
+    noLimit,
   };
 }
 
@@ -615,6 +711,13 @@ export interface ScanCaseState {
   status: ScanCaseStatus;
   /** Stage 1 plus the validator; null when the runner could not price it. */
   cost_usd: number | null;
+  /** Set when a limit was handed out to the case before it started and nobody
+   * told what it spent: what it was handed, all of which counts as spent. */
+  handed_usd?: number;
+  /** Set when the case used up its part of a limit that was handed out: that part,
+   * or what it had spent by then where that is more. It costs more than that, so
+   * the next plan that reads it prices it at no less (handout.ts). */
+  cut_usd?: number;
   findings: number;
   /** Findings the validator doubted — kept, marked "may not be valid". */
   doubted: number;
@@ -661,10 +764,13 @@ export interface ScanRun {
   started_at: string;
   finished_at: string | null;
   state: ScanRunState;
-  /** The hard stop: the approved estimate, or the calibration cap. */
-  cap_usd: number;
+  /** The hard stop: the approved estimate, or the calibration cap. A limit that is
+   * handed out can stop above the estimate (handout.ts), as its preview said.
+   * Null: the run was started with no dollar limit. */
+  cap_usd: number | null;
   estimate_usd: number | null;
-  /** Priced cost, plus the estimate of every case that finished unpriced. */
+  /** Priced cost, plus the estimate of every case that finished unpriced (or
+   * what it was handed, `handed_usd`). */
   spent_usd: number;
   unpriced_cases: number;
   settings: {
@@ -679,6 +785,9 @@ export interface ScanRun {
     model?: string;
   };
   cases: ScanCaseState[];
+  /** What earlier runs' cases had spent when they used up their part, over files no
+   * case has finished since (handout.ts). Absent: there are none. */
+  cut_off_before?: CutOffFile[];
   problems: string[];
   /** What the run's end did to the stored findings; null until it
    * ran, or when it could not. */
@@ -701,6 +810,12 @@ export interface ScanRunSummary {
   cases: number;
   findings: number;
   spent_usd: number;
+  /** What the run spent is not known, since nobody told the cost of a case.
+   * Under a limit that was handed out, `spent_usd` counts such a case at all it
+   * was handed; with no limit it leaves the case out, and is no figure to show. */
+  cost_unknown?: true;
+  /** The run had no dollar limit. Absent: it had one. */
+  spend_limit?: "none";
 }
 
 export interface RunFile {
@@ -727,10 +842,11 @@ export interface ScanPreview extends ScanModelView {
   cases: Array<ScanCasePlan & { estimate_usd: number | null }>;
   files: number;
   lines: number;
-  /** Null for a calibration run: that is what it measures. */
+  /** Null for a calibration run: that is what it measures. Null too for a run
+   * with no dollar limit while nothing is measured. */
   estimate_usd: number | null;
-  /** The run would stop hard here. */
-  cap_usd: number;
+  /** The run would stop hard here. Null: it has no dollar limit. */
+  cap_usd: number | null;
   rate: ScanRate | null;
   /** The run's depth (`[scan] depth`). */
   depth: ScanDepth;
@@ -791,8 +907,8 @@ export interface ThreatModelPreview {
    * run, so there is no estimate. */
   estimate_usd: number | null;
   /** The hard stop: `[scan] calibration_max_usd`, or the estimate when
-   * the last run cost more. */
-  cap_usd: number;
+   * the last run cost more. Null: the run has no dollar limit. */
+  cap_usd: number | null;
   tier: PassTier;
   /** The route inventory the lens is handed (secfacts.ts), rendered. */
   inventory: string;
@@ -817,8 +933,14 @@ export interface ScanStatus {
   active: boolean;
   history: ScanRunSummary[];
   /** `files`: distinct paths stage 1 read; `deep_files`: distinct file × lens
-   * pairs stage 2 read. */
-  ledger: { files: number; deep_files: number; cost_usd: number } | null;
+   * pairs stage 2 read; `unpriced_cases`: cases whose cost nobody told, which
+   * `cost_usd` leaves out. Absent: none. */
+  ledger: {
+    files: number;
+    deep_files: number;
+    cost_usd: number;
+    unpriced_cases?: number;
+  } | null;
 }
 
 /** What `proposeStage2` answers. */
@@ -913,6 +1035,9 @@ interface CaseJob {
   /** Stage 2: why the row, and every unit it spans. */
   reason?: string;
   units?: string[];
+  /** Stage 2: the budget its rows were fitted to. No plan under it hands the case
+   * more. Absent: none was named. */
+  budgetUsd?: number;
   /** Where the case's ledger rows are kept (scan.ts `readingKey`): the
    * lens, a chain row's `<lens>:<strategy>`, either with the `:kinds=…`
    * scope of a `[scan] kinds` filter that dropped anything the lens could
@@ -920,6 +1045,14 @@ interface CaseJob {
   ledgerLens?: string;
   /** Stage 0: the case writes the threat-model draft, never findings. */
   threatModel?: true;
+}
+
+/** What one case was handed of the run's dollar limit, when its runner holds
+ * the limit itself (`CaseRunner.holdsCap`). */
+interface CasePart {
+  readonly usd: number;
+  /** The case ended because it had nothing left of it. */
+  used: boolean;
 }
 
 type Stage2Planned =
@@ -931,6 +1064,8 @@ type Stage2Planned =
       cut: UnitCut;
       threatModel: ThreatModel | null;
       model: PlannedModel;
+      /** What each case of these rows is priced at. */
+      prices: (rows: readonly Stage2Row[]) => Map<string, number>;
     }
   | Refusal;
 
@@ -991,6 +1126,10 @@ export function runSummary(run: ScanRun, state: ScanRunSummary["state"]): ScanRu
     cases: run.cases.length,
     findings: run.cases.reduce((n, c) => n + c.findings, 0),
     spent_usd: run.spent_usd,
+    ...(scanSpentUsd(run) === null || run.cases.some((c) => c.handed_usd !== undefined)
+      ? { cost_unknown: true as const }
+      : {}),
+    ...(run.cap_usd === null ? { spend_limit: "none" as const } : {}),
   };
 }
 
@@ -1118,8 +1257,14 @@ function draftFileText(text: string, run: Pick<ScanRun, "id" | "sha">, at: strin
 }
 
 export class ScanRunner {
-  private active: { id: string; sha: string; abort: AbortController; done: Promise<void> } | null =
-    null;
+  private active: {
+    id: string;
+    sha: string;
+    abort: AbortController;
+    done: Promise<void>;
+    /** Put why it is stopped on its record. */
+    note: (reason: string) => void;
+  } | null = null;
   private starting = false;
   /** The commit a start still planning has opened: its tree is kept, like
    * the active run's, from a preview or proposal planned meanwhile. */
@@ -1154,6 +1299,18 @@ export class ScanRunner {
 
   private summary(run: ScanRun, state: ScanRunSummary["state"]): ScanRunSummary {
     return runSummary(run, state);
+  }
+
+  /** A run's limit is handed out before its cases start (handout.ts). */
+  private get handsOut(): boolean {
+    return this.ports.cases.holdsCap === true;
+  }
+
+  /** What a case at these settings had spent when it used up its part of a limit
+   * that was handed out. A runner that is watched hands out none. */
+  private hadSpent(model: PlannedModel, validator: boolean, depth: ScanDepth): HadSpent {
+    const cut = this.handsOut ? cutOffFiles(this.load().file.current) : [];
+    return hadSpent(cut, { model: model.spec, validator, depth });
   }
 
   // -- the plan --
@@ -1271,7 +1428,9 @@ export class ScanRunner {
     // estimate and a hard cap for a model that never ran.
     const priced = pricedUnder(entries, model.spec);
     const own = measuredRate(priced, { ...key, depth });
-    const rate = own ?? measuredRate(priced, key);
+    const measuredAt = own ?? measuredRate(priced, key);
+    const rate = measuredAt !== null && this.handsOut ? perCase(measuredAt) : measuredAt;
+    const casePrice = handedPrice(this.hadSpent(model, cfg.validator, depth));
     const tally = casesFor(priced, key);
     const measured = rate?.cases ?? 0;
     // A scan whose host named a route and found none shows its plan and
@@ -1283,33 +1442,56 @@ export class ScanRunner {
       rate !== null && measured >= Math.min(cfg.calibration_units, measured + plan.cases.length);
     let mode: ScanMode;
     let cases: Array<ScanCasePlan & { estimate_usd: number | null }>;
-    let cap: number;
+    let cap: number | null;
     let estimate: number | null;
+    // Each case at the measured rate, and their sum: nothing where nothing is
+    // measured yet.
+    const atRate = (): typeof cases =>
+      plan.cases.map((c) => ({
+        ...c,
+        estimate_usd:
+          rate === null
+            ? null
+            : casePrice({ lines: c.lines, rate, lens: SCAN_PASS, tier: cfg.tier, files: c.files }),
+      }));
+    const sumOf = (cs: typeof cases): number | null =>
+      rate === null ? null : cs.reduce((n, c) => n + (c.estimate_usd ?? 0), 0);
+    // Where a run of them stops: at the estimate.
+    const stopOf = (cs: typeof cases): number | null => {
+      if (model.noLimit) return null;
+      const sum = sumOf(cs) ?? 0;
+      return this.handsOut
+        ? handedStop(
+            sum,
+            cs.map((c) => c.estimate_usd ?? 0),
+          )
+        : sum;
+    };
     if (delta) {
       // Priced like stage 1 — a delta never calibrates, and never guesses.
       mode = "delta";
-      if (rate === null) {
+      // With no dollar limit there is no stop to size, so none is missing.
+      if (rate === null && !model.noLimit) {
         blockers.push(
           "no measured price for stage 1 at these settings — run the calibration (an ordinary preview) before a delta re-scan",
         );
       }
-      cases = plan.cases.map((c) => ({
-        ...c,
-        estimate_usd: rate === null ? null : caseEstimate(c.lines, rate),
-      }));
-      estimate = rate === null ? null : cases.reduce((n, c) => n + (c.estimate_usd ?? 0), 0);
-      cap = estimate ?? 0;
-    } else if (calibrated) {
+      cases = atRate();
+      estimate = sumOf(cases);
+      cap = stopOf(cases);
+    } else if (calibrated || model.noLimit) {
+      // A calibration run measures the price a stop is set from. With no stop
+      // to set, the whole plan is read at once; its cost prices the next scan.
       mode = "stage1";
-      cases = plan.cases.map((c) => ({ ...c, estimate_usd: caseEstimate(c.lines, rate) }));
-      estimate = cases.reduce((n, c) => n + (c.estimate_usd ?? 0), 0);
-      cap = estimate;
+      cases = atRate();
+      estimate = sumOf(cases);
+      cap = stopOf(cases);
     } else {
       mode = "calibration";
       if (tally.cases > 0 && tally.priced === 0) {
         blockers.push(
           `${tally.cases} stage-1 case(s) finished at these settings but the case runner priced none of them — ` +
-            "a scan cannot be estimated, so none is started (check that the companion's pi reports usage cost)",
+            `a scan cannot be estimated, so none is started (check that ${routed?.engine !== undefined ? `${routed.engine.name} says what a case costs, or scan without a dollar limit: --spend-limit none` : "the companion's pi reports usage cost"})`,
         );
       }
       cases = calibrationCases(plan.cases, Math.max(1, cfg.calibration_units - measured)).map(
@@ -1369,7 +1551,8 @@ export class ScanRunner {
         settings: runSettings,
         // So does a tier the config moved to another model, or level.
         ...(model.key.tiers !== undefined ? { tiers: model.key.tiers } : {}),
-        cap: Math.round(cap * 1e6),
+        ...(model.key.when_billed !== undefined ? { when_billed: model.key.when_billed } : {}),
+        cap: capKey(cap),
         // Editing the threat model the cases quote re-plans.
         ...modelKey(threatModel),
         // So does changing what the reading keeps: its rows land under
@@ -1724,7 +1907,7 @@ export class ScanRunner {
         ok: false,
         errors: [
           `the threat model is drafted first (stage 0 — ${stage0.why}): start it with key ${stage0.key}, ` +
-            `stopped hard at ${usd(stage0.cap_usd)}, then preview again; [scan] threat_model = "off" scans without one`,
+            `${stage0.cap_usd === null ? `with ${NO_DOLLAR_LIMIT}` : `stopped hard at ${usd(stage0.cap_usd)}`}, then preview again; [scan] threat_model = "off" scans without one`,
         ],
       };
     }
@@ -1856,6 +2039,8 @@ export class ScanRunner {
       problems: [],
       matching: null,
     };
+    const cut = cutOffFiles(file.current);
+    if (cut.length > 0) run.cut_off_before = cut;
     // A run left `running` by a companion that is gone was interrupted.
     if (file.current !== null) {
       const prev = file.current;
@@ -1901,7 +2086,12 @@ export class ScanRunner {
       .finally(() => {
         if (this.active?.id === run.id) this.active = null;
       });
-    this.active = { id: run.id, sha: run.sha, abort, done };
+    const note = (reason: string): void => {
+      if (run.problems.includes(reason)) return;
+      run.problems.push(reason);
+      this.store(file);
+    };
+    this.active = { id: run.id, sha: run.sha, abort, done, note };
     this.holdLease(run.id);
     return run;
   }
@@ -1927,6 +2117,7 @@ export class ScanRunner {
     const ledger = this.ledger.load();
     if (ledger.error !== null) problems.push(ledger.error);
     const run = file.current;
+    const untold = untoldInLedger(ledger.entries);
     return {
       ok: problems.length === 0,
       problems,
@@ -1958,16 +2149,32 @@ export class ScanRunner {
                   .map((e) => `${e.lens}\0${e.path}`),
               ).size,
               cost_usd: ledger.entries.reduce((n, e) => n + (e.cost_usd ?? 0), 0),
+              ...(untold > 0 ? { unpriced_cases: untold } : {}),
             },
     };
   }
 
   /** Stop the running scan: in-flight cases are aborted, pending ones never
-   * start; what finished stays in the ledger, so a later start resumes. */
-  stop(): { ok: true; id: string } | Refusal {
-    if (!this.active) return { ok: false, errors: ["no scan is running in this companion"] };
-    this.active.abort.abort();
-    return { ok: true, id: this.active.id };
+   * start; what finished stays in the ledger, so a later start resumes.
+   * `reason`, when nobody asked for the stop: it joins the run's problems, so
+   * whoever reads the run finds why it ended. */
+  stop(reason?: string): { ok: true; id: string } | Refusal {
+    const active = this.active;
+    if (!active) return { ok: false, errors: ["no scan is running in this companion"] };
+    // A record that cannot be written now is no reason to run on.
+    if (reason !== undefined) this.note(reason);
+    active.abort.abort();
+    return { ok: true, id: active.id };
+  }
+
+  /** Put a line on the running scan's record, once, where whoever reads the run
+   * finds it. Nothing when none runs. */
+  note(line: string): void {
+    try {
+      this.active?.note(line);
+    } catch (err) {
+      this.ports.log?.(`setup: this could not be recorded (${clean(err)}): ${line}`);
+    }
   }
 
   /** Resolves when no scan is running (tests; a clean shutdown). */
@@ -2054,6 +2261,8 @@ export class ScanRunner {
       threatModel === null
         ? []
         : threatModel.entryPoints.map(threatModelEntryGlob).filter((g): g is string => g !== null);
+    const had = this.hadSpent(model, cfg.validator, depth);
+    const casePrice = handedPrice(had);
     const plan = planStage2({
       rows: request,
       cut: pre.cut,
@@ -2069,8 +2278,12 @@ export class ScanRunner {
       covered: (lens) => coveredBy(entries, lens, depth),
       partial: (lens) => partialRanges(entries, lens, depth),
       kinds: cfg.kinds,
-      price: (lens, tier, effort) =>
-        priceStage2Row(pricedUnder(entries, model.spec), cfg, lens, tier, effort, depth),
+      price: (lens, tier, effort) => {
+        const p = priceStage2Row(pricedUnder(entries, model.spec), cfg, lens, tier, effort, depth);
+        return p !== null && this.handsOut ? { ...p, rate: perCase(p.rate) } : p;
+      },
+      casePrice,
+      hadSpent: had,
       budgetUsd,
       ...(depth === "deep" ? { floor: cfg.deep_lenses } : {}),
       path,
@@ -2080,6 +2293,27 @@ export class ScanRunner {
     });
     if (!plan.ok) return { ok: false, errors: plan.errors };
     const runnable = plan.rows.filter((r) => r.status === "run");
+    const prices = (rows: readonly Stage2Row[]): Map<string, number> =>
+      new Map(
+        rows.flatMap((row) =>
+          stage2Cases(row).map((c) => [
+            c.id,
+            casePrice({
+              lines: c.lines,
+              rate: row.price.rate,
+              lens: readingKey(row.lens, cfg.kinds, row.strategy),
+              tier: row.tier,
+              files: c.files,
+            }),
+          ]),
+        ),
+      );
+    // The rows' total is the stop; with no dollar limit it is an estimate only.
+    const cap = model.noLimit
+      ? null
+      : this.handsOut
+        ? handedStop(plan.total_usd, [...prices(runnable).values()], budgetUsd ?? undefined)
+        : plan.total_usd;
     const key = stage2Key({
       sha,
       // Absent for the whole repo, so a whole-repo key is what it was.
@@ -2096,7 +2330,7 @@ export class ScanRunner {
         ...(r.ranges ? [r.ranges.map((x) => `${x.start}-${x.end}`)] : []),
       ]),
       validator: cfg.validator,
-      cap: Math.round(plan.total_usd * 1e6),
+      cap: capKey(cap),
       ...(depth === "deep" ? { depth } : {}),
       // Editing the threat model the security rows quote re-plans.
       ...modelKey(threatModel),
@@ -2112,7 +2346,7 @@ export class ScanRunner {
       request,
       budget_usd: budgetUsd,
       rows: plan.rows,
-      cap_usd: plan.total_usd,
+      cap_usd: cap,
       runnable: plan.runnable,
       over_budget_usd: plan.over_budget_usd,
       validator: cfg.validator,
@@ -2121,7 +2355,7 @@ export class ScanRunner {
       ...(path !== null ? { path } : {}),
       ...(model.key.model !== undefined ? { model: model.key.model } : {}),
     };
-    return { ok: true, proposal, tree, settings, cut: pre.cut, threatModel, model };
+    return { ok: true, proposal, tree, settings, cut: pre.cut, threatModel, model, prices };
   }
 
   /**
@@ -2142,6 +2376,8 @@ export class ScanRunner {
     /** The scan's model, when its host resolved one. It is part of the key,
      * never of the stored proposal: a start resolves it again. */
     model?: ScanRouted;
+    /** What a start has to repeat (`StoredStage2Proposal.start_flags`). */
+    startFlags?: string;
   }): Promise<({ ok: true; proposal: Stage2Proposal } & ScanModelView) | Refusal> {
     const rows = args.rows ?? [];
     if (!Array.isArray(rows))
@@ -2184,6 +2420,7 @@ export class ScanRunner {
     }
     const p = await this.planStage2(request, budget, args.sha, deep, false, args.path, args.model);
     if (!p.ok) return p;
+    if (args.startFlags !== undefined) p.proposal.start_flags = args.startFlags;
     try {
       this.ports.state.write(
         STAGE2_FILE,
@@ -2201,7 +2438,8 @@ export class ScanRunner {
    * `consumeStage2Request`). Re-planned first: a proposal that moved since it
    * was shown is refused. Hard stop at its estimate — or, when `rows` keeps
    * only some of its runnable rows (the TUI's plan pane), exactly
-   * those rows, stopped hard at their total.
+   * those rows, stopped hard at their total. A limit that is handed out can stop
+   * above that total, never above the proposal's own stop (handout.ts).
    */
   async startStage2(
     args: {
@@ -2263,11 +2501,14 @@ export class ScanRunner {
     }
     // Its key covers a model: a start that names none cannot hold it.
     if (routed === undefined && stored.proposal.model !== undefined) {
+      // The app's flags are not there in pi, so only `qcr` can repeat them.
+      const flags =
+        stored.proposal.start_flags ?? ` (or /qcr-scan stage2 start --key ${key} in pi)`;
       return {
         ok: false,
         errors: [
           `${key} was proposed under ${stored.proposal.model}, and this start names no model — start it where it was proposed, ` +
-            `under the same model: qcr scan stage2 start --key ${key} (or /qcr-scan stage2 start --key ${key} in pi)`,
+            `under the same model: qcr scan stage2 start --key ${key}${flags}`,
         ],
       };
     }
@@ -2299,7 +2540,14 @@ export class ScanRunner {
     const kept = keptRows(p.proposal.rows, keep);
     if (!kept.ok) return kept;
     const rows = kept.rows;
-    const cap = kept.cap_usd ?? p.proposal.cap_usd;
+    const total = rows.reduce((n, r) => n + r.estimate_usd, 0);
+    const handed = this.handsOut ? p.prices(rows) : null;
+    const cap =
+      p.proposal.cap_usd === null || kept.cap_usd === null
+        ? p.proposal.cap_usd
+        : handed !== null
+          ? handedStop(total, [...handed.values()], p.proposal.budget_usd ?? undefined)
+          : kept.cap_usd;
     const { file, error } = this.load();
     if (error !== null) return { ok: false, errors: [error] };
     const built = this.ports.buildAgents(p.settings);
@@ -2330,7 +2578,9 @@ export class ScanRunner {
           parts: c.parts,
           files: c.files,
           lines: c.lines,
-          estimate_usd: row.lines > 0 ? (row.estimate_usd * c.lines) / row.lines : row.estimate_usd,
+          estimate_usd:
+            handed?.get(c.id) ??
+            (row.lines > 0 ? (row.estimate_usd * c.lines) / row.lines : row.estimate_usd),
         },
         lens: row.lens,
         tier: row.tier,
@@ -2342,6 +2592,7 @@ export class ScanRunner {
         suggestions: false,
         reason: row.reason,
         units: row.units,
+        ...(p.proposal.budget_usd !== null ? { budgetUsd: p.proposal.budget_usd } : {}),
         // The plan's own coverage key (stage2.ts planStage2): the chain
         // strategy's, and the `[scan] kinds` scope's when it dropped
         // anything the lens could report — so a filtered reading's silence
@@ -2360,7 +2611,8 @@ export class ScanRunner {
         sha: p.proposal.sha,
         plan_key: key,
         cap_usd: cap,
-        estimate_usd: cap,
+        // The stop is the rows' total, and the total is there without a stop.
+        estimate_usd: handed !== null || cap === null ? total : cap,
         settings: {
           tier: top,
           effort: "per row",
@@ -2557,15 +2809,17 @@ export class ScanRunner {
       ...file.history,
     ];
     const last = runs.find((r) => r.mode === "threat-model" && r.state === "complete");
-    const estimate = last?.spent_usd ?? null;
+    // One whose cost nobody told is no price: a zero, which every surface says
+    // is not known.
+    const estimate = last === undefined ? null : last.cost_unknown ? 0 : last.spent_usd;
     // Never stopped below what the last one cost.
-    const cap = Math.max(cfg.calibration_max_usd, estimate ?? 0);
+    const cap = model.noLimit ? null : Math.max(cfg.calibration_max_usd, estimate ?? 0);
     const preview: ThreatModelPreview = {
       key: planKey({
         stage: 0,
         sha,
         tier: cfg.tier,
-        cap: Math.round(cap * 1e6),
+        cap: capKey(cap),
         existing: existing?.hash ?? null,
         inventory: createHash("sha256").update(inventory).digest("hex"),
         // The draft on record: a stage 0 that ran writes a new one, so the
@@ -2712,6 +2966,7 @@ export class ScanRunner {
     tree: ScanTree,
     signal: AbortSignal,
     onCost: (spentSoFar: number) => void,
+    part?: CasePart,
   ): Promise<number> {
     const plan = job.plan;
     const c = run.cases.find((x) => x.id === plan.id)!;
@@ -2731,6 +2986,7 @@ export class ScanRunner {
         agent: `${job.lens}--${job.tier}`,
         files: [],
         prompt: job.prompt(ctx),
+        ...(part !== undefined ? { budget_usd: part.usd } : {}),
       },
       signal,
       (v) => {
@@ -2746,10 +3002,16 @@ export class ScanRunner {
       c.error = err;
       c.cost_usd = cost;
       c.finished_at = this.ports.clock().toISOString();
-      if (cost === null) run.unpriced_cases++;
-      return cost ?? Math.max(seen, plan.estimate_usd ?? 0);
+      if (cost === null) {
+        run.unpriced_cases++;
+        if (part !== undefined) c.handed_usd = part.usd;
+      }
+      return cost ?? Math.max(seen, part?.usd ?? plan.estimate_usd ?? 0);
     };
-    if (!outcome.ok) return finish(signal.aborted ? "stopped" : "failed", outcome.reason);
+    if (!outcome.ok) {
+      if (outcome.capped === true && part !== undefined) this.usedUp(run, job, part, cost);
+      return finish(signal.aborted ? "stopped" : "failed", outcome.reason);
+    }
     const draft = parseThreatModelAnswer(outcome.output);
     if (!draft.ok) return finish("failed", draft.reason);
     if (!this.fenced.has(run.id)) this.renewTick();
@@ -2768,6 +3030,24 @@ export class ScanRunner {
       return finish("failed", `the draft could not be stored: ${clean(err)}`);
     }
     return finish("done", null);
+  }
+
+  /** A case spent all it was handed of the run's limit: said on the run, once,
+   * since the run then ends at its stop however much of the limit is left. A case
+   * with no estimate was handed all there was, and is so again. One that was handed
+   * a whole budget gets no more under it, and no later plan offers it there. */
+  private usedUp(run: ScanRun, job: CaseJob, part: CasePart, cost: number | null): void {
+    if (part.used) return;
+    part.used = true;
+    const noLimit = "; --spend-limit none runs without a limit";
+    run.problems.push(
+      `case ${job.plan.id} used up its part of the dollar limit (${usd(part.usd)}) before it finished. ` +
+        (job.plan.estimate_usd === null || job.threatModel === true
+          ? `[scan] calibration_max_usd sets that limit${noLimit}`
+          : job.budgetUsd !== undefined && Math.max(cost ?? 0, part.usd) >= job.budgetUsd - EPS
+            ? `The budget of ${usd(job.budgetUsd)} hands it no more: propose it again with a larger budget, or with none`
+            : `The next plan that reads it prices it at no less, and hands it more${noLimit}`),
+    );
   }
 
   /** The last stop answered, kept so a redelivered request whose result
@@ -2855,13 +3135,19 @@ export class ScanRunner {
     // because it has not finished yet.
     const live = new Map<string, number>();
     const liveTotal = (): number => [...live.values()].reduce((n, v) => n + v, 0);
+    // Null: the run was started with no dollar limit, and nothing below stops
+    // it at a price.
+    const cap = run.cap_usd;
+    // A runner that learns a case's cost only when it ends holds the limit
+    // itself: each case is told beforehand what it may spend, and there is
+    // nothing to read live.
+    const handsOut = cap !== null && cap > EPS && this.handsOut;
     const onCost = (caseId: string, spentSoFar: number): void => {
       live.set(caseId, spentSoFar);
+      if (cap === null || handsOut) return;
       if (
         !signal.aborted &&
-        (run.cap_usd > EPS
-          ? run.spent_usd + liveTotal() >= run.cap_usd - EPS
-          : run.spent_usd + liveTotal() > EPS)
+        (cap > EPS ? run.spent_usd + liveTotal() >= cap - EPS : run.spent_usd + liveTotal() > EPS)
       ) {
         capHit = true;
         abort.abort();
@@ -2876,38 +3162,98 @@ export class ScanRunner {
     // and stops on the first real spending.
     let unknownSpend = false;
     const within = (extra: number): boolean =>
-      !unknownSpend &&
-      ((run.cap_usd <= EPS && run.spent_usd + reserved <= EPS) ||
-        (run.cap_usd > EPS &&
-          (extra > 0
-            ? run.spent_usd + reserved + extra <= run.cap_usd + EPS
-            : run.spent_usd + reserved < run.cap_usd - EPS)));
+      cap === null ||
+      (!unknownSpend &&
+        ((cap <= EPS && run.spent_usd + reserved <= EPS) ||
+          (cap > EPS &&
+            (extra > 0
+              ? run.spent_usd + reserved + extra <= cap + EPS
+              : run.spent_usd + reserved < cap - EPS))));
+    // What a case is handed before it starts, or null: too little is free now.
+    // What is spent and what is handed out never add up to more than the cap.
+    // A case with an estimate gets a whole part (`partOf`). It is not started on
+    // less while another runs, which may give some back: cut off at what was free
+    // just then, it would be paid for and thrown away. When none runs it gets
+    // what is left, as long as that is what it is priced at, and more than it used
+    // up before.
+    // One without could spend anything, so it gets all there is and runs alone,
+    // while that is enough to start a session on.
+    // So does the threat model, whatever the last one cost: it is the only case
+    // of its run, so a smaller part would stop it below the stop its preview
+    // named and leave the rest to nobody.
+    let running = 0;
+    const cutBefore = hadSpentBefore(run);
+    const handOut = (limit: number, job: CaseJob): number | null => {
+      const free = limit - run.spent_usd - reserved;
+      const estimate = job.threatModel ? null : job.plan.estimate_usd;
+      if (estimate !== null && estimate > 0) {
+        if (free >= partOf(estimate) - EPS) return Math.min(free, partOf(estimate));
+        const had = cutBefore(run.cases.find((c) => c.id === job.plan.id)!);
+        return running === 0 && free >= estimate - EPS && free > had + EPS ? free : null;
+      }
+      return running === 0 && free >= LEAST_USD - EPS ? free : null;
+    };
+    // Lanes with a case too little is free for: a case that ends may give money
+    // back, and wakes them to look again.
+    let waiting: Array<() => void> = [];
+    const caseEnds = (): Promise<void> => new Promise((wake) => waiting.push(wake));
+    let partUsedUp = false;
     const lane = async (): Promise<void> => {
       while (next < jobs.length && !signal.aborted) {
         const job = jobs[next]!;
         const plan = job.plan;
         const est = plan.estimate_usd ?? 0;
-        if (!within(est)) {
+        let part: CasePart | undefined;
+        if (cap !== null && handsOut) {
+          const handed = handOut(cap, job);
+          if (handed === null) {
+            if (running > 0) {
+              await caseEnds();
+              continue;
+            }
+            capHit = true;
+            return;
+          }
+          part = { usd: handed, used: false };
+        } else if (!within(est)) {
           capHit = true;
           return;
         }
         next++;
-        reserved += est;
+        running++;
+        const held = part?.usd ?? est;
+        reserved += held;
         live.set(plan.id, 0);
         const report = (v: number): void => onCost(plan.id, v);
-        const spent = job.threatModel
-          ? await this.runThreatModelCase(file, run, job, tree, signal, report)
-          : await this.runCase(file, run, job, tree, settings, signal, report);
-        live.delete(plan.id);
-        reserved -= est;
-        run.spent_usd += spent;
+        let spent: number;
+        try {
+          spent = job.threatModel
+            ? await this.runThreatModelCase(file, run, job, tree, signal, report, part)
+            : await this.runCase(file, run, job, tree, settings, signal, report, part);
+          run.spent_usd += spent;
+        } catch (err) {
+          // The run is over: no lane woken below starts another case.
+          abort.abort();
+          throw err;
+        } finally {
+          live.delete(plan.id);
+          reserved -= held;
+          running--;
+          const woken = waiting;
+          waiting = [];
+          for (const wake of woken) wake();
+        }
+        if (part?.used === true) partUsedUp = true;
         // A case with no estimate (calibration) that ended with no total price
         // (a live report is only a floor) spent an UNKNOWN amount — never read
         // as free. Under
         // a cap, nothing more starts: the hard stop cannot be held blind.
+        // (A case that was handed its money counts as all of it instead.)
         const done = run.cases.find((x) => x.id === plan.id);
         if (
-          run.cap_usd > EPS &&
+          cap !== null &&
+          cap > EPS &&
+          !handsOut &&
           !signal.aborted &&
           plan.estimate_usd === null &&
           done?.started_at != null &&
@@ -2925,8 +3271,9 @@ export class ScanRunner {
         // The hard stop: once spending reaches the cap, nothing in flight may
         // add to it.
         if (
-          run.cap_usd > EPS &&
-          run.spent_usd >= run.cap_usd - EPS &&
+          cap !== null &&
+          cap > EPS &&
+          run.spent_usd >= cap - EPS &&
           !signal.aborted &&
           run.cases.some((c) => c.status === "running")
         ) {
@@ -2951,7 +3298,15 @@ export class ScanRunner {
     this.settle(
       file,
       run,
-      allDone ? "complete" : capHit ? "capped" : signal.aborted ? "stopped" : "partial",
+      allDone
+        ? "complete"
+        : capHit
+          ? "capped"
+          : signal.aborted
+            ? "stopped"
+            : partUsedUp
+              ? "capped"
+              : "partial",
     );
   }
 
@@ -2966,6 +3321,7 @@ export class ScanRunner {
     settings: ScanSettings,
     signal: AbortSignal,
     onCost: (spentSoFar: number) => void = () => {},
+    part?: CasePart,
   ): Promise<number> {
     const plan = job.plan;
     const c = run.cases.find((x) => x.id === plan.id)!;
@@ -3001,6 +3357,7 @@ export class ScanRunner {
         agent: `${job.lens}--${job.tier}`,
         files: c.files,
         prompt: job.prompt(ctx),
+        ...(part !== undefined ? { budget_usd: part.usd } : {}),
       },
       signal,
       report(0),
@@ -3013,12 +3370,19 @@ export class ScanRunner {
       c.error = error;
       c.cost_usd = cost;
       c.finished_at = this.ports.clock().toISOString();
-      if (cost === null) run.unpriced_cases++;
-      // Unpriced: counted at its estimate (or what the runner saw it spend,
-      // if more) — never as free.
-      return cost ?? Math.max(seen, plan.estimate_usd ?? 0);
+      if (cost === null) {
+        run.unpriced_cases++;
+        if (part !== undefined) c.handed_usd = part.usd;
+      }
+      if (part?.used === true) c.cut_usd = Math.max(cost ?? 0, part.usd);
+      // Unpriced: counted at its estimate, or at all it was handed (or what
+      // the runner saw it spend, if more) — never as free.
+      return cost ?? Math.max(seen, part?.usd ?? plan.estimate_usd ?? 0);
     };
-    if (!outcome.ok) return finish(signal.aborted ? "stopped" : "failed", outcome.reason);
+    if (!outcome.ok) {
+      if (outcome.capped === true && part !== undefined) this.usedUp(run, job, part, cost);
+      return finish(signal.aborted ? "stopped" : "failed", outcome.reason);
+    }
     // A lens that opened none of its files did not read the case, whatever it
     // answered: never coverage (no ledger row, so it is read again), never a
     // price sample (the rate comes from ledger rows), and its findings are
@@ -3131,7 +3495,27 @@ export class ScanRunner {
       scenario: null,
       doubt: null,
     }));
-    if (settings.scan.validator && anchored.length > 0) {
+    if (part !== undefined && cost === null && !signal.aborted) {
+      // Nobody told what the lens cost. It may have been the whole part, so all
+      // of it counts as spent and there is nothing to hand a validator. The
+      // reading stands all the same: read again, it would end like this again.
+      if (settings.scan.validator && anchored.length > 0)
+        run.problems.push(
+          `case ${plan.id}: nobody told what its lens cost, so all of its part of the dollar limit (${usd(part.usd)}) counts as spent and no validator ran — ` +
+            "its findings are kept unvalidated; --spend-limit none runs without a limit",
+        );
+    } else if (settings.scan.validator && anchored.length > 0) {
+      // The validator gets what the case has left of its part. With nothing
+      // left it cannot run, and the case is read again: a stop between the two
+      // calls does the same.
+      const left = part === undefined ? null : part.usd - (cost ?? part.usd);
+      if (part !== undefined && left !== null && left <= EPS && !signal.aborted) {
+        this.usedUp(run, job, part, cost);
+        return finish(
+          "failed",
+          `its part of the dollar limit (${usd(part.usd)}) was used up before its validator ran`,
+        );
+      }
       const v = await this.runOne(
         {
           id: `${ctx.caseId}/validate`,
@@ -3145,6 +3529,7 @@ export class ScanRunner {
             job.lens,
             job.label,
           ),
+          ...(left !== null ? { budget_usd: left } : {}),
         },
         signal,
         report(cost ?? seen),
@@ -3152,6 +3537,10 @@ export class ScanRunner {
       addCost(v);
       if (v.transcript !== undefined) c.validator_transcript = v.transcript;
       if (!v.ok && signal.aborted) return finish("stopped", v.reason);
+      if (!v.ok && v.capped === true && part !== undefined) {
+        this.usedUp(run, job, part, cost);
+        return finish("failed", `the validator did not finish: ${v.reason}`);
+      }
       // A skeptic that opened none of the files its candidates name judged
       // nothing from the code: its tiers are not taken — unknown, not guessed.
       const candPaths = [...new Set(anchored.map((a) => a.cand.path))];

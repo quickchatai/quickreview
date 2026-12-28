@@ -3,7 +3,7 @@
 // the operator decided about it:
 //
 //   header   the run — sha, mode, state, cases done, spend against the hard
-//            stop, finding counts per validity tier
+//            stop (or that it has none), finding counts per validity tier
 //   units    one row per unit (count under the filter, ▲ the hotspot, the
 //            run's progress mark), `all` first
 //   right    the selected unit's findings grouped by validity tier — confirmed
@@ -41,8 +41,11 @@ import { SEVERITIES } from "@quickchatai/pi-quickreview/src/severityrank.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   hardStopWords,
+  NO_DOLLAR_LIMIT,
   NO_PRICE_NO_STOP,
   scanRanUnpriced,
+  scanSpentWords,
+  unpricedCounted,
 } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { FINDING_STATES } from "../setup/scanreport.js";
 import type { App } from "./app.js";
@@ -100,9 +103,11 @@ import { currentLease, leaseIsLive, type LeaseRecord } from "../setup/scanlease.
 import { usd } from "./metricstab.js";
 import {
   clickStartStage2,
+  isHandedOut,
   keptRows,
   priceIsMeasured,
   priceLabel,
+  proposalTotal,
   readStage2Proposal,
   stage2ClickOutcome,
   type StoredStage2Proposal,
@@ -730,9 +735,16 @@ function headerLines(deps: ScanTabDeps, repo: string | undefined): string[] {
   }
   // A run pi stamped at zero spent an unknown amount under no dollar stop:
   // never "$0.00 / $0.00".
+  const unpriced = unpricedCounted(run);
+  const counted =
+    unpriced.cases > 0
+      ? ` (${unpriced.cases} unpriced, counted at ${unpriced.handed ? "all they were handed" : "estimate"})`
+      : "";
   const spend = scanRanUnpriced(run)
     ? `spend: ${NO_PRICE_NO_STOP}`
-    : `spend ${usd(run.spent_usd)} / ${usd(run.cap_usd)} hard stop${run.unpriced_cases > 0 ? ` (${run.unpriced_cases} unpriced, counted at estimate)` : ""}`;
+    : run.cap_usd === null
+      ? `spend ${scanSpentWords(run)} · ${NO_DOLLAR_LIMIT}${counted}`
+      : `spend ${usd(run.spent_usd)} / ${usd(run.cap_usd)} hard stop${counted}`;
   return [line1, `${spend}  ·  ${counts}`];
 }
 
@@ -968,12 +980,18 @@ function planRows(
 
 /** The plan's total line: the kept rows and the stop they run under — their
  * dollar total, or, when pi priced them at zero, that there is no dollar
- * stop (pricing.ts `hardStopWords`); a narrowing that keeps nothing says why. */
+ * stop (pricing.ts `hardStopWords`); a narrowing that keeps nothing says why.
+ * A proposal with no dollar limit names the total as an estimate, and so do some
+ * rows of one whose limit is handed out: they may stop above it. */
 function keptLine(kept: ReturnType<typeof keptRows>, p: StoredStage2Proposal): string {
   if (!kept.ok) return `${STRONG}0/${p.runnable} row(s)${RESET} — ${kept.errors.join("; ")}`;
   const n = `${kept.rows.length}/${p.runnable} row(s)`;
   if (kept.rows.length === 0) return `${STRONG}${n}${RESET} — nothing to run`;
-  const total = kept.cap_usd ?? p.cap_usd;
+  const total = kept.cap_usd ?? proposalTotal(p);
+  if (p.cap_usd === null && total > 0)
+    return `${STRONG}${n} · about ${usd(total)}${RESET} — an estimate: ${NO_DOLLAR_LIMIT}, nothing stops the run there`;
+  if (kept.cap_usd !== null && total > 0 && isHandedOut(p))
+    return `${STRONG}${n} · about ${usd(total)}${RESET} — an estimate: the run stops hard at ${usd(p.cap_usd)} at most`;
   return total > 0
     ? `${STRONG}${n} · ${usd(total)}${RESET} — the hard stop: the run ends there`
     : `${STRONG}${n}${RESET} · ${WARN}${hardStopWords(total)}${RESET} — pi priced the readings these rows are estimated from at zero, which is not a price`;

@@ -26,7 +26,8 @@
 // the operator's word narrows the same way through `scan_stage2_start`'s
 // `rows`): the request then names the runnable rows the operator kept, and
 // the run is exactly those rows, stopped hard at their total — the sum
-// the pane showed. It can only narrow: a row that was not runnable in the
+// the pane showed. (A limit that is handed out, `isHandedOut`, can stop above
+// that sum, never above the stop of the whole proposal.) It can only narrow: a row that was not runnable in the
 // proposal (covered, over the budget) can never be named, so nothing runs
 // that was not shown priced and runnable.
 //
@@ -34,7 +35,7 @@
 // engine's), `scan/stage2-start.json` (the TUI's request),
 // `scan/stage2-start-result.json` (the engine's answer).
 import { join } from "node:path";
-import { hardStopWords } from "../pricing.js";
+import { hardStopWords, usd } from "../pricing.js";
 import { readTextIfPresent, writeAtomic } from "./channelfs.js";
 import { newRequestId } from "./scanreport.js";
 import type { ScanDepth } from "../reviewconfig.js";
@@ -55,8 +56,10 @@ export interface StoredStage2Proposal {
   budget_usd: number | null;
   /** The plan it priced. */
   rows: Stage2Row[];
-  /** The hard stop: the runnable rows' total. */
-  cap_usd: number;
+  /** The hard stop: the runnable rows' total, or above it where the limit is
+   * handed out (`isHandedOut`). Null: a run of it has no dollar limit, and the
+   * total is an estimate only (`proposalTotal`). */
+  cap_usd: number | null;
   runnable: number;
   over_budget_usd: number;
   validator: boolean;
@@ -74,7 +77,21 @@ export interface StoredStage2Proposal {
    * one (`qcr scan`, /qcr-scan). A start that names no model refuses such a
    * proposal (scanrun.ts). Absent: keyed under no model. */
   model?: string;
+  /** What a start of it has to repeat, as it is typed after the command: the
+   * engine it was made on, the model named for it, `--spend-limit`. Absent: none
+   * was given, and any surface that resolves the same model can start it. */
+  start_flags?: string;
 }
+
+/** What the plan names for all of a proposal's runnable rows: its hard stop, where
+ * it has one, else what they are expected to cost. */
+export const proposalTotal = (p: Pick<StoredStage2Proposal, "cap_usd" | "rows">): number =>
+  p.cap_usd ?? p.rows.filter((r) => r.status === "run").reduce((n, r) => n + r.estimate_usd, 0);
+
+/** Its limit is handed out before its cases start (handout.ts): a run of it can
+ * stop above its rows' total. How far is worked out at the start. */
+export const isHandedOut = (p: Pick<StoredStage2Proposal, "rows">): boolean =>
+  p.rows.some((r) => r.price.rate.usd_per_case !== undefined);
 
 /** The depth a stored proposal was made at. */
 export const proposalDepth = (p: Pick<StoredStage2Proposal, "depth">): ScanDepth =>
@@ -118,7 +135,7 @@ export function parseStage2File(text: string): Stage2File {
     (typeof p !== "object" ||
       typeof p.key !== "string" ||
       typeof p.sha !== "string" ||
-      typeof p.cap_usd !== "number" ||
+      (typeof p.cap_usd !== "number" && p.cap_usd !== null) ||
       !Array.isArray(p.rows) ||
       !p.rows.every(
         (r) =>
@@ -214,7 +231,10 @@ export function readStage2Proposal(
 /**
  * The runnable rows a start runs: all of them, or the subset `keep` names —
  * refused when `keep` is empty or names a row that is not runnable in the
- * proposal (the engine applies the same rule after it re-plans).
+ * proposal (the engine applies the same rule after it re-plans). `cap_usd` is
+ * the kept rows' total, or null when all are kept: the proposal's own stop
+ * then stands. A proposal with no dollar limit has none either way, and one whose
+ * limit is handed out may stop above that total (`isHandedOut`).
  */
 export function keptRows(
   rows: readonly Stage2Row[],
@@ -249,7 +269,11 @@ export function requestStage2Start(
       request: Stage2StartRequest;
       proposal: StoredStage2Proposal;
       rows: number;
-      cap_usd: number;
+      /** The stop the run would have; null: no dollar limit. */
+      cap_usd: number | null;
+      /** Some rows of a proposal whose limit is handed out: what they are expected
+       * to cost. They stop above it, and at `cap_usd` at most. */
+      estimate_usd?: number;
     }
   | { ok: false; errors: string[] } {
   const read = readStage2Proposal(home);
@@ -280,12 +304,14 @@ export function requestStage2Start(
   } catch (err) {
     return { ok: false, errors: [`the start request could not be written: ${clean(err)}`] };
   }
+  const atMost = p.cap_usd !== null && kept.cap_usd !== null && isHandedOut(p);
   return {
     ok: true,
     request,
     proposal: p,
     rows: kept.rows.length,
-    cap_usd: kept.cap_usd ?? p.cap_usd,
+    cap_usd: p.cap_usd === null || atMost ? p.cap_usd : (kept.cap_usd ?? p.cap_usd),
+    ...(atMost ? { estimate_usd: kept.cap_usd! } : {}),
   };
 }
 
@@ -313,11 +339,15 @@ export function clickStartStage2(
 ): { ok: true; request: string; line: string } | { ok: false; line: string } {
   const r = requestStage2Start(home, key, now, keep);
   if (!r.ok) return { ok: false, line: `stage 2 not started: ${r.errors.join("; ")}` };
+  // A total pi priced at zero is no stop (pricing.ts `hardStopWords`).
+  const stop = hardStopWords(r.cap_usd);
   return {
     ok: true,
     request: r.request.id,
-    // A total pi priced at zero is no stop (pricing.ts `hardStopWords`).
-    line: `stage 2 asked to start — ${r.rows} row(s), ${hardStopWords(r.cap_usd)}; the companion starts it within seconds`,
+    line:
+      `stage 2 asked to start — ${r.rows} row(s), ` +
+      (r.estimate_usd !== undefined ? `about ${usd(r.estimate_usd)}, ${stop} at most` : stop) +
+      "; the companion starts it within seconds",
   };
 }
 

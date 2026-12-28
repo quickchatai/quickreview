@@ -25,10 +25,22 @@
 // preview answers with carries it). A surface with no route port refuses the
 // flag: it would otherwise be read and change nothing.
 //
+// The JSON is under the scan version of the contract the caller reads
+// (`ScanVerbDeps.contract`, contract.ts). A scan on an engine other than pi,
+// or with no dollar limit, is one an older contract has no way to state: its
+// preview and its start are refused in words. The reading verbs answer on any.
+//
 // Exit codes: 0 done; 1 refused (or a waited-for run that did not end
 // complete); 2 usage; 3 `status --wait` gave up at its `--timeout`.
 import { readFileSync } from "node:fs";
-import { SCAN_SCHEMA_VERSION, withSchemaVersion } from "../contract.js";
+import {
+  ENGINE_CONTRACT,
+  engineContractRefusal,
+  ENGINES_THERE,
+  scanVersionFor,
+  withSchemaVersion,
+} from "../contract.js";
+import { scanSpentUsd } from "../pricing.js";
 import {
   CUT_CLI_VERBS as CUT_QCR_VERBS,
   renderCut,
@@ -64,7 +76,14 @@ import {
   type TicketsClosed,
 } from "./scanrender.js";
 import { dismissedLookalike, isDoubted, validityOf } from "./scanreport.js";
-import type { ScanRouted, ScanRunner, ScanRun, ScanSettings, ScanStatus } from "./scanrun.js";
+import type {
+  ScanRouted,
+  ScanRunner,
+  ScanRun,
+  ScanRunSummary,
+  ScanSettings,
+  ScanStatus,
+} from "./scanrun.js";
 import { lensTiers, stage2Lenses, MAX_STAGE2_ROWS } from "./stage2.js";
 import type { StoredStage2Proposal } from "./stage2request.js";
 import type { UnitCutPort } from "./unitcutstore.js";
@@ -77,7 +96,8 @@ export const SCAN_USAGE =
   "stage2 propose [--rows FILE|-] [--budget USD] [--deep|--standard] [--sha REF] [--path DIR] [--model M] | " +
   "stage2 start --key K [--rows ID,ID…] [--model M] [--foreground] | " +
   "threat-model propose [--sha REF] [--model M] | threat-model start --key K [--sha REF] [--model M] [--foreground] | dismiss FP… --reason TEXT | " +
-  "units show | units propose [--file F|-] | units adjust --file F|- | units save | login [--provider P] | doctor | rebuild   (every subcommand takes --json, and --sandbox host|docker over [scan] sandbox)";
+  "units show | units propose [--file F|-] | units adjust --file F|- | units save | login [--provider P] | doctor [--model M, with --engine] | rebuild   (every subcommand takes --json, --sandbox host|docker over [scan] sandbox, " +
+  `--engine NAME, what runs the cases: ${ENGINES_THERE}, and --spend-limit on|none over [engine] spend_limit)`;
 
 /** How often `status --wait` and `stop` look again. */
 export const POLL_MS = 2000;
@@ -449,7 +469,7 @@ export function runJson(run: ScanRun & { display?: string }): Record<string, unk
     finished_at: run.finished_at,
     cap_usd: run.cap_usd,
     estimate_usd: run.estimate_usd,
-    spent_usd: run.spent_usd,
+    spent_usd: scanSpentUsd(run),
     unpriced_cases: run.unpriced_cases,
     cases_total: run.cases.length,
     cases_done: run.cases.filter((c) => c.status === "done").length,
@@ -570,6 +590,19 @@ export interface ScanVerbDeps {
    * is refused.
    */
   route?: (ask: ScanRouteAsk) => Promise<ScanRouted>;
+  /** The host-plugin contract the caller reads (`qcr --schema N`). Absent: the
+   * code's own scan version. */
+  contract?: number;
+  /** Would a run started here have no dollar limit, by the flag and the config
+   * alone? A detached start asks, for a caller whose contract cannot state such a
+   * run. The route would say so too, but it takes a login to resolve one. */
+  noLimit?: () => boolean;
+  /** The flags the host took off this command before the verb read it, which a
+   * start must repeat to be the scan its preview showed (`--engine NAME`,
+   * `--spend-limit none`): added to every start an answer names, in words and
+   * in the `start` list. `detach` is not handed them: the host that took them
+   * off gives them to its driver. */
+  startFlags?: readonly string[];
 }
 
 /** What a verb asks of the host's route. */
@@ -593,17 +626,18 @@ function modelFlag(model: string): string {
   return ` --model ${/^[\w./@:+-]+$/.test(model) ? model : `'${model.replaceAll("'", "'\\''")}'`}`;
 }
 
-/** The surface's verbs with `--model` repeated on every start they name: a
- * plan made under `--model` is started under it, or its key no longer holds. */
-function withModel(verbs: ScanVerbs, model: string | undefined): ScanVerbs {
-  if (model === undefined) return verbs;
-  const flag = modelFlag(model);
+/** The surface's verbs with `flag` (`--model`, and the flags the host took off)
+ * repeated on every start they name: a plan made under them is started under
+ * them, or its key no longer holds. */
+function withFlags(verbs: ScanVerbs, flag: string): ScanVerbs {
+  if (flag === "") return verbs;
   const threatModelStart = verbs.threatModelStart;
   return {
     ...verbs,
     start: (p) => `${verbs.start(p)}${flag}`,
     // The words after the command explain it: the flag goes on the command.
-    stage2Start: (key) => verbs.stage2Start(key).replace(key, () => `${key}${flag}`),
+    stage2Start: (key, noLimit) =>
+      verbs.stage2Start(key, noLimit).replace(key, () => `${key}${flag}`),
     ...(threatModelStart ? { threatModelStart: (p) => `${threatModelStart(p)}${flag}` } : {}),
   };
 }
@@ -617,7 +651,7 @@ export async function runScanVerb(
   const CLI_VERBS = deps.verbs ?? QCR_SCAN_VERBS;
   const CUT_CLI_VERBS = deps.cutVerbs ?? CUT_QCR_VERBS;
   const emit: Emit = (code, human, data) => {
-    deps.out(json ? JSON.stringify(withSchemaVersion(SCAN_SCHEMA_VERSION, data)) : human);
+    deps.out(json ? JSON.stringify(withSchemaVersion(scanVersionFor(deps.contract), data)) : human);
     return code;
   };
   const refusal = (what: string, errors: readonly string[], code = 1): number =>
@@ -653,6 +687,11 @@ export async function runScanVerb(
         run,
         ask: !run && !json,
       });
+      const unsaid = engineContractRefusal(deps.contract, "scan", {
+        engine: r.engine,
+        noLimit: r.spendLimit === "none",
+      });
+      if (unsaid !== null) return { ok: false, errors: [unsaid] };
       return { ok: true, model: { model: r } };
     } catch (err) {
       return {
@@ -663,8 +702,13 @@ export async function runScanVerb(
       };
     }
   };
-  // `--model`, repeated wherever an answer names the start of what it showed.
+  // `--model`, repeated wherever an answer names the start of what it showed,
+  // and the host's own flags after it.
   const modelArgv = pin !== undefined ? ["--model", pin] : [];
+  const startFlags = deps.startFlags ?? [];
+  const flag = (pin === undefined ? "" : modelFlag(pin)) + startFlags.map((f) => ` ${f}`).join("");
+  /** The surface's verbs for a plan: its starts repeat this call's flags. */
+  const PLAN_VERBS = withFlags(CLI_VERBS, flag);
   const repoField = deps.repo !== undefined ? { repo: deps.repo } : {};
   const scanning = deps.repo !== undefined ? `Repository: ${deps.repo}\n\n` : "";
   switch (cmd.verb) {
@@ -686,7 +730,7 @@ export async function runScanVerb(
           ? null
           : stage0 !== undefined
             ? // Stage 0 reads the whole repository: its start takes no --path.
-              ["--key", stage0.key, "--sha", p.sha, ...modelArgv]
+              ["--key", stage0.key, "--sha", p.sha, ...modelArgv, ...startFlags]
             : [
                 "--key",
                 p.key,
@@ -695,8 +739,9 @@ export async function runScanVerb(
                 ...(p.mode === "delta" ? ["--delta"] : []),
                 ...(p.path !== null ? ["--path", p.path] : []),
                 ...modelArgv,
+                ...startFlags,
               ];
-      return emit(0, `${scanning}${renderPreview(p, withModel(CLI_VERBS, pin))}`, {
+      return emit(0, `${scanning}${renderPreview(p, PLAN_VERBS)}`, {
         ok: true,
         ...repoField,
         preview: previewDetails(p),
@@ -709,12 +754,15 @@ export async function runScanVerb(
       const r = await scan.proposeThreatModel({ ...(cmd.sha ? { sha: cmd.sha } : {}), ...m.model });
       if (!r.ok) return refusal("Threat-model proposal", r.errors);
       const p = r.preview;
-      return emit(0, `${scanning}${renderThreatModelPreview(p, withModel(CLI_VERBS, pin), r)}`, {
+      return emit(0, `${scanning}${renderThreatModelPreview(p, PLAN_VERBS, r)}`, {
         ok: true,
         ...repoField,
         // The model beside the plan's own fields, where a scan preview holds it.
         preview: { ...p, ...modelDetails(r) },
-        start: p.blockers.length > 0 ? null : ["--key", p.key, "--sha", p.sha, ...modelArgv],
+        start:
+          p.blockers.length > 0
+            ? null
+            : ["--key", p.key, "--sha", p.sha, ...modelArgv, ...startFlags],
       });
     }
     case "start":
@@ -764,8 +812,31 @@ export async function runScanVerb(
             )
           : startedLine(run, CLI_VERBS);
       if (!cmd.foreground) {
+        // The driver is told of no contract. A preview under an older one hands
+        // out no key of a run it cannot state, but a key shown elsewhere can
+        // start one: refused here, before it spends. (An engine is refused under
+        // such a contract before any verb is read.)
+        if (deps.contract !== undefined && deps.contract < ENGINE_CONTRACT) {
+          const noLimit = deps.noLimit?.() === true;
+          const unsaid = engineContractRefusal(deps.contract, "scan", { noLimit });
+          if (unsaid !== null) return refusal(what, [unsaid]);
+        }
         const d = await deps.detach(argv);
         if (!d.ok) return refused(what, d);
+        // The setting can change between the two readings: a driver that started
+        // a run with no limit all the same is said in words, since that contract
+        // promises its reader a stop.
+        if (
+          d.run.cap_usd === null &&
+          engineContractRefusal(deps.contract, "scan", { noLimit: true }) !== null
+        )
+          return emit(1, `scan ${d.run.id} runs with no dollar limit: ${CLI_VERBS.stop} stops it`, {
+            ok: false,
+            errors: [
+              `scan ${d.run.id} started and is running, with no dollar limit: contract ${deps.contract} cannot say so. ` +
+                `${CLI_VERBS.stop} stops it. Update the QuickReview skills (qcr plugin update)`,
+            ],
+          });
         return emit(
           0,
           `${scanning}${line(d.run)}\nDriver output: ${d.log}${d.container ? `\nContainer: ${d.container}` : ""}`,
@@ -836,7 +907,7 @@ export async function runScanVerb(
       while (cmd.wait && s.run?.display === "running") {
         if (cmd.timeout !== undefined && deps.now() - t0 >= cmd.timeout * 1000) {
           return emit(3, `${renderStatus(s, CLI_VERBS)}\nstill running after ${cmd.timeout}s`, {
-            ...statusJson(s),
+            ...statusJson(s, scanVersionFor(deps.contract)),
             timed_out: true,
           });
         }
@@ -856,7 +927,7 @@ export async function runScanVerb(
         : s.ok
           ? 0
           : 1;
-      return emit(code, renderStatus(s, CLI_VERBS), statusJson(s));
+      return emit(code, renderStatus(s, CLI_VERBS), statusJson(s, scanVersionFor(deps.contract)));
     }
     case "stop":
       return stop(deps, emit, refusal);
@@ -945,9 +1016,10 @@ export async function runScanVerb(
         ...(cmd.deep !== undefined ? { deep: cmd.deep } : {}),
         ...(cmd.path ? { path: cmd.path } : {}),
         ...m.model,
+        ...(startFlags.length > 0 ? { startFlags: flag } : {}),
       });
       if (!r.ok) return refused("Stage 2 proposal", r);
-      return emit(0, renderProposal(r.proposal, withModel(CLI_VERBS, pin), r), {
+      return emit(0, renderProposal(r.proposal, PLAN_VERBS, r), {
         ok: true,
         proposal: proposalJson(r.proposal),
         // What the proposal's key was made under; absent when the surface
@@ -1073,14 +1145,36 @@ function units(
   }
 }
 
-function statusJson(s: ScanStatus): Record<string, unknown> {
+/** An earlier run as `status --json` lists it. Its record keeps the sum of what
+ * was told; where that leaves a case out, the spend is null here, as it was
+ * while the run was the current one (`runJson`). */
+function summaryJson(h: ScanRunSummary): Record<string, unknown> {
+  const untold = h.spend_limit === "none" && h.cost_unknown === true;
+  return { ...h, ...(untold ? { spent_usd: null } : {}) };
+}
+
+/** The ledger's totals, from scan version 2 on with what its sum leaves out: no
+ * figure at all where nobody told the cost of anything. Version 1 promises its
+ * reader the sum. */
+function ledgerJson(l: ScanStatus["ledger"], version: number): ScanLedgerJson | null {
+  if (l === null || l.unpriced_cases === undefined) return l;
+  const { unpriced_cases, ...totals } = l;
+  return version < 2
+    ? totals
+    : { ...totals, cost_usd: l.cost_usd > 0 ? l.cost_usd : null, unpriced_cases };
+}
+type ScanLedgerJson = Omit<NonNullable<ScanStatus["ledger"]>, "cost_usd"> & {
+  cost_usd: number | null;
+};
+
+function statusJson(s: ScanStatus, version: number): Record<string, unknown> {
   return {
     ok: s.ok,
     problems: s.problems,
     run: s.run ? runJson(s.run) : null,
     active: s.active,
-    history: s.history,
-    ledger: s.ledger,
+    history: s.history.map(summaryJson),
+    ledger: ledgerJson(s.ledger, version),
   };
 }
 

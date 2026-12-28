@@ -318,6 +318,11 @@ export function casesFor(
   return { cases: cases.size, priced: [...cases.values()].filter(Boolean).length };
 }
 
+/** How many cases left rows whose cost nobody told: a sum over the ledger leaves
+ * them out. */
+export const untoldInLedger = (entries: readonly LedgerEntry[]): number =>
+  new Set(entries.filter((e) => e.cost_usd === null).map(caseId)).size;
+
 /** The measured price for `key`: every priced row's cost over its lines, or
  * null when no priced case has finished at these settings. */
 export function measuredRate(entries: readonly LedgerEntry[], key: RateKey): ScanRate | null {

@@ -463,7 +463,7 @@ describe("hard stop at the estimate", () => {
     expect(run.state).toBe("capped");
     expect(run.cases.filter((c) => c.status === "skipped").length).toBeGreaterThan(0);
     // Never a case started past the cap: at most the one in flight overshoots.
-    expect(run.spent_usd).toBeLessThanOrEqual(run.cap_usd + 0.1 + 1e-9);
+    expect(run.spent_usd).toBeLessThanOrEqual(run.cap_usd! + 0.1 + 1e-9);
     const read = ledger().entries.length - before;
     expect(read).toBe(run.cases.filter((c) => c.status === "done").length);
     // The next preview prices exactly what is left.
@@ -533,7 +533,7 @@ describe("hard stop — mid-case, and what a failure spent", () => {
     const { run } = await runToEnd(s);
     expect(run.state).toBe("capped");
     expect(failing.specs.length).toBeLessThan(p.cases.length);
-    expect(run.spent_usd).toBeLessThanOrEqual(run.cap_usd + 0.1 + 1e-9);
+    expect(run.spent_usd).toBeLessThanOrEqual(run.cap_usd! + 0.1 + 1e-9);
   });
 
   it("a failed case that cannot say what it spent is counted at its estimate, never as free", async () => {

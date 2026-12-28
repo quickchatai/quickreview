@@ -23,6 +23,9 @@
 // it no tier and no lens keeps a model of its own. Two providers that tie
 // are asked about once, when a plan is made for a person.
 //
+// A run stops hard at the price it showed, unless the person's own config says
+// `[engine] spend_limit = "none"`: every plan and start then says so.
+//
 // `/qcr-scan <subcommand> …` is the scan's verb of that name, the same one
 // `qcr scan <subcommand>` runs (scan/scanverbs.ts), answered here. A start
 // runs in the background in this pi, like the guided one. What is the app's
@@ -43,15 +46,29 @@ import {
   stateHome,
 } from "../homes.js";
 import { refusalText, type ModelChoice, type RouteInput } from "../modelroute.js";
+import { NO_DOLLAR_LIMIT, scanSpentWords } from "../pricing.js";
 import { isPinned, splitModelSpec, stripPins, tierSpec, type CoreConfig } from "../reviewconfig.js";
 import { PASS_TIER_ORDER, type PassTier } from "../types.js";
 import { scanConfigOf } from "../scan/scanagents.js";
 import { assembleScan, type AssembledScan } from "../scan/scanassemble.js";
 import { checkoutReader, stateHomeFs } from "../scan/scanfs.js";
 import type { CaseRunner, Refusal } from "../scan/scanports.js";
-import { listFindings, renderStatus, type ScanVerbs } from "../scan/scanrender.js";
+import {
+  listFindings,
+  onlyRunnable,
+  renderStatus,
+  unpricedEstimate,
+  type ScanVerbs,
+} from "../scan/scanrender.js";
 import { scanPath, underPath } from "../scan/scan.js";
-import type { ScanModelView, ScanRouted, ScanRun, ScanStatus } from "../scan/scanrun.js";
+import type {
+  ScanModelView,
+  ScanPreview,
+  ScanRouted,
+  ScanRun,
+  ScanStatus,
+  ThreatModelPreview,
+} from "../scan/scanrun.js";
 import {
   findingJson,
   parseScanArgs,
@@ -92,6 +109,24 @@ export const SCAN_SUBCOMMANDS = [
  * dismissal (it writes reviewer memory, which the plugin has none of). */
 export const APP_SUBCOMMANDS: readonly string[] = ["login", "doctor", "rebuild", "dismiss"];
 
+/** The flags the app takes off any scan subcommand before it is read, and why a
+ * scan in this pi has none of them. The usage text both surfaces share names
+ * them, so typed here they are answered in words. */
+export const APP_FLAGS: ReadonlyMap<string, string> = new Map([
+  [
+    "--sandbox",
+    "the scan sandbox is the app's (qcr scan, [scan] sandbox): here the scan runs in this pi, its cases behind the bash guard",
+  ],
+  [
+    "--engine",
+    "--engine is the app's: here the scan runs in this pi. `qcr scan --engine NAME` runs it on another coding agent",
+  ],
+  [
+    "--spend-limit",
+    "--spend-limit is the app's (qcr scan): here `[engine] spend_limit` in the config says whether a scan has a dollar limit",
+  ],
+]);
+
 export const SCAN_COMMAND_USAGE =
   "usage: /qcr-scan [--delta] [--sha REF] [--path DIR] [--model M] [--preview] | /qcr-scan <scan subcommand> …";
 
@@ -101,9 +136,9 @@ export const PLUGIN_SCAN_VERBS: ScanVerbs = {
     `/qcr-scan start --key ${p.key} --sha ${p.sha}${p.mode === "delta" ? " --delta" : ""}${slashPathFlag(p.path)}`,
   matches: "/qcr-scan matches",
   match: (key) => `/qcr-scan match --key ${key} OLD=NEW… — the pairs`,
-  stage2Start: (key) =>
+  stage2Start: (key, noLimit) =>
     `/qcr-scan stage2 start --key ${key} — only after you agreed to the cost. ` +
-    "To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — only runnable rows, and the run stops hard at their total.",
+    `To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — ${onlyRunnable(noLimit)}`,
   status: "/qcr-scan status",
   stop: "/qcr-scan stop",
   threatModelStart: (p) => `/qcr-scan threat-model start --key ${p.key} --sha ${p.sha}`,
@@ -180,10 +215,7 @@ export function parseScanCommand(
         return { error: `--model needs a model: provider/model\n${SCAN_COMMAND_USAGE}` };
       o.model = next.trim();
       i++;
-    } else if (w === "--sandbox")
-      return {
-        error: `the scan sandbox is the app's (qcr scan, [scan] sandbox): here the scan runs in this pi, its cases behind the bash guard\n${SCAN_COMMAND_USAGE}`,
-      };
+    } else if (APP_FLAGS.has(w)) return { error: `${APP_FLAGS.get(w)}\n${SCAN_COMMAND_USAGE}` };
     else return { error: `unknown argument ${w}\n${SCAN_COMMAND_USAGE}` };
   }
   return { kind: "guided", o };
@@ -419,6 +451,9 @@ async function scanRouteOn(
     signal: host.shutdown,
     warn: (line) => ui.notify(line, "warning"),
   });
+  // The person's own word in their config: no scan of theirs stops at a price.
+  const limit =
+    cfg !== null && cfg.engine.spend_limit === "none" ? { spendLimit: "none" as const } : {};
   if (routed.unkept !== undefined) engine.picked = routed.unkept;
   if (o.run)
     engine.caseRoute =
@@ -437,6 +472,7 @@ async function scanRouteOn(
           nameOf: routed.nameOf,
         }),
       ),
+      ...limit,
       notes,
     };
   }
@@ -456,7 +492,7 @@ async function scanRouteOn(
     notes.push(
       `stage 1 runs on ${own}: [models.tiers] ${cfg.scan.tier} pins it (--model puts the whole scan on one model)`,
     );
-  return { result, surface: "plugin", tiers, notes };
+  return { result, surface: "plugin", tiers, ...limit, notes };
 }
 
 /** `scanRouteOn` as a plan or a start takes it. A host that hands no
@@ -478,13 +514,31 @@ async function scanRoute(
 
 const usd = (n: number | null): string => (n === null ? "an unknown price" : `$${n.toFixed(2)}`);
 
+/** A planned scan's price and what stops it there, as the question puts it. */
+export function priceWords(p: Pick<ScanPreview, "estimate_usd" | "cap_usd" | "rate">): string {
+  if (p.cap_usd !== null)
+    return `for about ${p.estimate_usd === null ? "the price of a calibration run" : usd(p.estimate_usd)}; it stops hard at ${usd(p.cap_usd)}`;
+  const nothingStops = `${NO_DOLLAR_LIMIT}: nothing stops it at a price`;
+  return p.estimate_usd === null || unpricedEstimate(p)
+    ? `with no estimate, since no price is measured yet, and with ${nothingStops}`
+    : `for about ${usd(p.estimate_usd)}, with ${nothingStops}`;
+}
+
+/** The same of the threat-model stage, whose estimate is what the last one
+ * cost. */
+const stage0PriceWords = (p: Pick<ThreatModelPreview, "estimate_usd" | "cap_usd">): string =>
+  (p.estimate_usd === null || (p.cap_usd === null && p.estimate_usd === 0)
+    ? "no price measured yet"
+    : `about ${usd(p.estimate_usd)}`) +
+  (p.cap_usd === null ? `, with ${NO_DOLLAR_LIMIT}` : `, stopped hard at ${usd(p.cap_usd)}`);
+
 const elapsed = (ms: number): string => {
   const s = Math.max(0, Math.floor(ms / 1000));
   return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`;
 };
 
 /** The status line for the run in flight: its cases, what it spent against
- * its hard stop, and the time since it started. */
+ * its hard stop (or that it has none), and the time since it started. */
 export function scanStatusLine(run: ScanRun | null, startedAt: number, now: number): string {
   const since = elapsed(now - startedAt);
   if (run === null) return `QuickReview: scanning… ${since}`;
@@ -492,7 +546,9 @@ export function scanStatusLine(run: ScanRun | null, startedAt: number, now: numb
   const found = run.cases.reduce((n, c) => n + c.findings, 0);
   return (
     `QuickReview: scanning ${done}/${run.cases.length} case${run.cases.length === 1 ? "" : "s"}` +
-    ` · ${usd(run.spent_usd)} of ${usd(run.cap_usd)}` +
+    (run.cap_usd === null
+      ? ` · ${scanSpentWords(run)}, ${NO_DOLLAR_LIMIT}`
+      : ` · ${usd(run.spent_usd)} of ${usd(run.cap_usd)}`) +
     `${found > 0 ? ` · ${found} finding${found === 1 ? "" : "s"}` : ""} · ${since}`
   );
 }
@@ -592,7 +648,7 @@ async function priceAndStart(
       const on = modelWords(p);
       const first =
         `Before scanning ${host.cwd}, QuickReview drafts its threat model (stage 0 — ${stage0.why}): one case, ` +
-        `${stage0.estimate_usd === null ? "no price measured yet" : `about ${usd(stage0.estimate_usd)}`}, stopped hard at ${usd(stage0.cap_usd)}. ` +
+        `${stage0PriceWords(stage0)}. ` +
         "The draft goes to the state home only, never to the repository.";
       if (o.preview)
         return {
@@ -642,8 +698,7 @@ async function priceAndStart(
     }
     const what =
       `Scan ${p.files} files of ${p.path !== null ? `${p.path}/ in ` : ""}${host.cwd}` +
-      `${p.mode === "delta" ? " (the files changed since the last scan)" : ""} for about ` +
-      `${p.estimate_usd === null ? "the price of a calibration run" : usd(p.estimate_usd)}; it stops hard at ${usd(p.cap_usd)}.`;
+      `${p.mode === "delta" ? " (the files changed since the last scan)" : ""} ${priceWords(p)}.`;
     if (o.preview)
       return {
         ok: true,
@@ -837,7 +892,7 @@ export async function runScanCommand(
   if ("preview" in r) return say(ui, r.preview);
   inBackground(host, ui, engine, sessions);
   ui.notify(
-    `QuickReview is scanning ${host.cwd} in the background (${r.run.cases.length} case${r.run.cases.length === 1 ? "" : "s"}, hard stop ${usd(r.run.cap_usd)}). Keep chatting: the findings arrive here; /qcr-scan stop stops it.`,
+    `QuickReview is scanning ${host.cwd} in the background (${r.run.cases.length} case${r.run.cases.length === 1 ? "" : "s"}, ${r.run.cap_usd === null ? NO_DOLLAR_LIMIT : `hard stop ${usd(r.run.cap_usd)}`}). Keep chatting: the findings arrive here; /qcr-scan stop stops it.`,
     "info",
   );
 }
@@ -858,6 +913,8 @@ async function passThrough(
         ? "a dismissal writes reviewer memory, which is the app's: run `qcr scan dismiss` with the QuickReview app"
         : `qcr scan ${verb} is the scan sandbox's, which is the app's: here the scan runs in this pi, its cases behind the bash guard`,
     );
+  const theirs = argv.find((a) => APP_FLAGS.has(a));
+  if (theirs !== undefined) return fail(ui, APP_FLAGS.get(theirs)!);
   const json = argv.includes("--json");
   const rest = argv.filter((a) => a !== "--json");
   const starts =

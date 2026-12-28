@@ -32,10 +32,17 @@
 //   unknown          no model route resolves: a preview says so, a start is
 //                    refused.
 //
+// A run may also be started with no dollar limit (`ReviewRouted.spendLimit`):
+// nothing stops it at a price, whatever the price is known from, and the
+// question is asked as it is without. A limit named for the run holds over
+// that.
+//
 // The JSON is review schema 2. A caller that reads contract 1 (`contract`)
 // gets the same payload under version 1 while its estimate is a number, and
 // is refused before anything runs where it is not: version 1 has no way to
-// say "no estimate", and a guess is never printed in its place.
+// say "no estimate", and a guess is never printed in its place. A run on an
+// engine other than pi, or with no dollar limit, needs contract 3 the same way
+// (contract.ts `engineContractRefusal`).
 //
 // The model is the host's to resolve, since the host knows where pi's
 // credentials are: `opts.route` answers with the route (or why there is
@@ -98,14 +105,18 @@ import {
   refusalText,
   RouteRefused,
   routeNoticeLines,
+  type EngineName,
   type ModelRoute,
   type ProviderCredential,
   type ProviderInventory,
   type RefusalFacts,
+  type RouteRefusal,
   type RouteResult,
   type RouteSurface,
   type SkippedLogin,
 } from "./modelroute.js";
+import { billedKey } from "./plankey.js";
+import { NO_DOLLAR_LIMIT, whenBilledWords } from "./pricing.js";
 import { MEMORY_NOT_SET_UP, type ReviewMemoryPort, type RoundMemory } from "./memoryport.js";
 import type { ProfilePlace } from "./profilelookup.js";
 import type { ProfileLookup } from "./profiles.js";
@@ -146,7 +157,7 @@ import {
   type PostedFinding,
 } from "./reviewbotfindings.js";
 import { computeDelta, deltaEnabled, renderDeltaRound, type DeltaFound } from "./reviewdelta.js";
-import { reviewVersionFor } from "./contract.js";
+import { engineContractRefusal, reviewVersionFor } from "./contract.js";
 import { ecosystemFor } from "./ecosystem.js";
 import { applyProfileOverlays, loadProfileEcosystem } from "./profiles.js";
 import {
@@ -228,7 +239,8 @@ export interface ReviewLimits {
    * the run may start. On the "action" route it is the hard stop. */
   limitUsd?: number;
   /** Start without asking (over the limit, or with no estimate), quoting the
-   * key a preview showed. */
+   * key a preview showed. On an engine a key that is given always has to
+   * match. */
   key?: string;
   /** The round's wall clock. */
   timeoutMs: number;
@@ -255,6 +267,34 @@ export interface ReviewRouted {
   /** More lines for the preview, said under the model line (what `--model`
    * replaced, for one). */
   notes?: readonly string[];
+  /** The engine the review's sessions run on when it is not pi: named in every
+   * line that says "pi" otherwise. */
+  engine?: EngineName;
+  /** The model's lines in the host's own words, in place of the route's
+   * (`routeNoticeLines` speaks of pi's credentials), or of the line that says
+   * there is none. */
+  modelLines?: readonly string[];
+  /** Why there is no route, in the host's own words, in place of the
+   * refusal's (`refusalText` speaks of pi's logins). */
+  refusal?: string;
+  /** How the engine is signed in, which says who pays, in its own words. */
+  signIn?: string;
+  /** No dollar limit: nothing stops the run at a price, and its time limit
+   * holds. A limit named for the run (`ReviewLimits.limitUsd`) holds over it. */
+  spendLimit?: "none";
+  /** On an engine's flat plan: what the run does when the plan starts to bill. It ends
+   * there ("stop"), or goes on and is billed ("go"). */
+  whenBilled?: "stop" | "go";
+  /** How the engine holds a dollar limit, when it is not to the cent: said
+   * beside every stop. */
+  capNote?: string;
+  /** What the caller's command must repeat for a start to be the review a
+   * preview showed (`--engine NAME`, `--spend-limit none`), for the lines
+   * that name one. */
+  startFlags?: readonly string[];
+  /** What the engine told during the round that corrects the preview, such as that a plan
+   * began to bill. Asked for once the round is over, and said on its result. */
+  told?: () => readonly string[];
 }
 
 /** A runtime for one run. `dispose`, when it has one, is called when the run
@@ -408,6 +448,9 @@ export interface ReviewIo {
   offerPost?: (offer: PostOffer, o?: AskOptions) => Promise<boolean>;
   /** The round is about to start: where it runs and what it plans. */
   started?: (run: ReviewStarted) => void;
+  /** The result, before the run clears up behind it. An engine may take a minute and
+   * more for that, and a finished review must not be lost with whoever waits for it. */
+  finished?: (result: ReviewResult) => void;
   /** A warning said before the run. */
   warn?: (line: string) => void;
   /** The round's diagnostics. */
@@ -487,17 +530,26 @@ function alternativesData(route: ModelRoute): Record<string, unknown>[] {
  * why, and how to change it) with the route's own notices under it, or that
  * there is none and why; then the host's notes. */
 function modelLines(routed: ReviewRouted): string[] {
-  const head = routed.result.ok
-    ? routeNoticeLines(routed.result.route, routed.surface)
-    : [
-        `model: none (${
-          routed.result.refusal.code === "no-credential"
-            ? `no model credential: ${routed.surface === "plugin" ? "/login" : "qcr login"}`
-            : new RouteRefused(routed.result.refusal).message
-        })`,
-      ];
+  const head =
+    routed.modelLines ??
+    (routed.result.ok
+      ? routeNoticeLines(routed.result.route, routed.surface)
+      : routed.refusal !== undefined
+        ? ["model: none"]
+        : [
+            `model: none (${
+              routed.result.refusal.code === "no-credential"
+                ? `no model credential: ${routed.surface === "plugin" ? "/login" : "qcr login"}`
+                : new RouteRefused(routed.result.refusal).message
+            })`,
+          ]);
   return [...head, ...(routed.notes ?? [])].map((l) => `  ${l}`);
 }
+
+/** Why a route cannot be had, for the person: the host's own words when it
+ * gave some, else the refusal's. */
+const refusedWords = (routed: ReviewRouted, refusal: RouteRefusal): string =>
+  routed.refusal ?? refusalText(refusal, routed.surface, routed.facts);
 
 /** Whether a findings record has the entry list every reader needs. */
 function hasFindingEntries(record: unknown): boolean {
@@ -607,7 +659,7 @@ export function review(
   opts: ReviewOptions,
   io: ReviewIo = {},
 ): Promise<ReviewResult> {
-  return withCleanups((cleanups) => runPipeline(target, opts, io, "review", cleanups));
+  return withCleanups(io, (cleanups) => runPipeline(target, opts, io, "review", cleanups));
 }
 
 /** The plan, the price and the key `review` would run under; starts nothing,
@@ -617,18 +669,21 @@ export function preview(
   opts: ReviewOptions,
   io: ReviewIo = {},
 ): Promise<ReviewResult> {
-  return withCleanups((cleanups) => runPipeline(target, opts, io, "preview", cleanups));
+  return withCleanups(io, (cleanups) => runPipeline(target, opts, io, "preview", cleanups));
 }
 
 /** What the run leaves to undo, newest first when it ends. */
 type Cleanups = Array<() => void | Promise<void>>;
 
 async function withCleanups(
+  io: ReviewIo,
   run: (cleanups: Cleanups) => Promise<ReviewResult>,
 ): Promise<ReviewResult> {
   const cleanups: Cleanups = [];
   try {
-    return await run(cleanups);
+    const result = await run(cleanups);
+    io.finished?.(result);
+    return result;
   } finally {
     for (const c of cleanups.reverse()) {
       try {
@@ -1133,8 +1188,17 @@ async function runPipeline(
     if (got === STOP || io.signal?.aborted) return stopped();
     routed = got;
     if (!routed.result.ok && (!isPreview || needsEstimate))
-      return refuse(1, [refusalText(routed.result.refusal, routed.surface, routed.facts)]);
+      return refuse(1, [refusedWords(routed, routed.result.refusal)]);
   }
+  // What the sessions run on, in the lines that name it: pi, or the engine.
+  const engine = routed?.engine;
+  const by = engine?.name ?? "pi";
+  // A limit the person names for this run holds over a setting that has none.
+  const noLimit = routed?.spendLimit === "none" && opts.limits.limitUsd === undefined;
+  // Refused here, before anything runs, a preview included: an older contract
+  // has no way to say either.
+  const unsaid = engineContractRefusal(opts.contract, "review", { engine, noLimit });
+  if (unsaid !== null) return refuse(1, [unsaid]);
   const route = routed !== null && routed.result.ok ? routed.result.route : null;
   const on: RunRoute | null =
     routed === null
@@ -1167,12 +1231,13 @@ async function runPipeline(
     routed !== null && !routed.result.ok
       ? {
           code: routed.result.refusal.code,
-          text: refusalText(routed.result.refusal, routed.surface, routed.facts),
+          text: refusedWords(routed, routed.result.refusal),
         }
       : pinRefusal !== null
         ? { code: "login-too-short", text: pinRefusal }
         : null;
-  const noCredential = refusal?.code === "no-credential";
+  // The missing login's remedy is in the model line, when that line is ours.
+  const noCredential = refusal?.code === "no-credential" && routed?.refusal === undefined;
 
   // The price: what it is known from decides the line, the stop and the question.
   const rates = repoRates(settings);
@@ -1194,8 +1259,9 @@ async function runPipeline(
     basis === "unmeasured" ? specsNotMeasured(models.all, routed?.inventory ?? []) : [];
   const noEstimateFor = lacking.length > 0 ? lacking : priceSpec !== "" ? [priceSpec] : [];
   const unmeasuredNamed = noEstimateFor.length > 0 ? noEstimateFor.join(", ") : "this model";
-  // pi counts no cost for a model it has no price for, so no dollar figure
-  // can stop a run on one, whatever estimate the repo's own rates give.
+  // pi (or the engine) counts no cost for a model it has no price for, so no
+  // dollar figure can stop a run on one, whatever estimate the repo's own
+  // rates give.
   const noDollarStop = basis === "unpriced" || (route !== null && !route.priced);
   const price: number | null =
     basis === "measured" || basis === "repo"
@@ -1205,6 +1271,8 @@ async function runPipeline(
   // `limit`: with an estimate, the estimate a review may have without asking
   // (the person's, or this run's); with none, the stop itself. The Action has
   // no limit of its own: only one given for the run applies, as its hard stop.
+  // A run with no dollar limit has no `cap`, and no `limit` where that would
+  // be the stop; whether it asks first is decided as it is with one.
   let limit: number | null;
   let cap: number | null;
   let auto: boolean;
@@ -1214,14 +1282,14 @@ async function runPipeline(
     auto = false;
   } else if (price !== null) {
     limit = action ? (noDollarStop ? null : (given ?? null)) : (given ?? settings.auto_limit_usd);
-    cap = noDollarStop ? null : action ? limit : hardStopFor(price);
+    cap = noDollarStop || noLimit ? null : action ? limit : hardStopFor(price);
     auto = action || limit === null || price <= limit;
   } else if (basis === "unpriced") {
     limit = null;
     cap = null;
     auto = true;
   } else {
-    limit = action ? (given ?? null) : (given ?? settings.unmeasured_limit_usd);
+    limit = noLimit ? null : action ? (given ?? null) : (given ?? settings.unmeasured_limit_usd);
     cap = limit;
     // The person's word, given once: the stop named on this run, or every
     // model that has no estimate among those they agreed to run with none.
@@ -1236,6 +1304,9 @@ async function runPipeline(
   // So no stop is shown, asked over or handed to it. The key stays the
   // review's own, so a key a preview showed still starts the round.
   const stop = debug ? null : cap;
+  // How the engine holds the stop, beside each line that names one.
+  const capNote = stop !== null ? routed?.capNote : undefined;
+  const held = capNote !== undefined ? `: ${capNote}` : "";
   const debugWords = "a debug round has no dollar stop and no time limit: you end it in pi";
   // A limit that can stop nothing is said to be ignored, never silently dropped.
   const limitIgnored = given !== undefined && noDollarStop && (price === null || action);
@@ -1256,6 +1327,7 @@ async function runPipeline(
     cap_usd: cap ?? 0,
     models: models.all,
     ...(since !== undefined ? { since } : {}),
+    ...(routed !== null ? billedKey(routed, noLimit) : {}),
   });
   const priorCount = scope === "delta" ? openFindings(prev).findings.length : 0;
   const previewData = {
@@ -1286,6 +1358,21 @@ async function runPipeline(
     auto: auto && refusal === null,
     key,
     ...(prInfo ? { pr: prInfo.number, credential: prInfo.source } : {}),
+    // Only on an engine other than pi, or with no dollar limit.
+    ...(engine !== undefined
+      ? {
+          engine: {
+            id: engine.id,
+            name: engine.name,
+            version: engine.version,
+            ...(routed?.signIn !== undefined ? { sign_in: routed.signIn } : {}),
+          },
+          ...(routed?.notes?.length ? { notes: routed.notes } : {}),
+          ...(routed?.whenBilled !== undefined ? { when_billed: routed.whenBilled } : {}),
+        }
+      : {}),
+    ...(noLimit ? { spend_limit: "none" } : {}),
+    ...(capNote !== undefined ? { cap_note: capNote } : {}),
   };
   const minutes = Math.round(opts.limits.timeoutMs / 60_000);
   const stillHolds = `the ${minutes}-minute limit still holds`;
@@ -1303,17 +1390,25 @@ async function runPipeline(
       (debug
         ? debugWords
         : noDollarStop
-          ? `pi has no price for ${named}, so no dollar stop; ${stillHolds}`
-          : cap === null
-            ? "no cap"
-            : `the run stops hard at ${usd(cap)}`) +
+          ? `${by} has no price for ${named}, so no dollar stop; ${stillHolds}`
+          : noLimit
+            ? `${NO_DOLLAR_LIMIT}; ${stillHolds}`
+            : cap === null
+              ? "no cap"
+              : `the run stops hard at ${usd(cap)}${held}`) +
       (action || limit === null ? "" : ` (limit without asking: ${usd(limit)})`);
   else if (basis === "unpriced")
-    priceLine = `price: pi has no price for ${named} — ${debug ? debugWords : `no dollar stop; ${stillHolds}`}`;
+    priceLine = `price: ${by} has no price for ${named} — ${debug ? debugWords : `${noLimit ? NO_DOLLAR_LIMIT : "no dollar stop"}; ${stillHolds}`}`;
   else
     priceLine =
       `price: no estimate for ${unmeasuredNamed} (not measured) — ` +
-      (debug ? debugWords : cap === null ? "no cap" : `the run stops at ${usd(cap)}`);
+      (debug
+        ? debugWords
+        : noLimit
+          ? `${NO_DOLLAR_LIMIT}; ${stillHolds}`
+          : cap === null
+            ? "no cap"
+            : `the run stops at ${usd(cap)}${held}`);
   const previewText = [
     `Review ${label} (${t.repo})`,
     scope === "delta"
@@ -1328,11 +1423,17 @@ async function runPipeline(
     // The refusal with its remedy; a missing credential's is in the model line.
     ...(refusal !== null && !noCredential ? [`  ✗ ${refusal.text}`] : []),
     `  ${priceLine}`,
-    // A subscription is not billed per review: the dollars are list prices.
-    ...(route !== null && route.credential.subscription && basis !== "unpriced"
-      ? [`  list prices: your ${route.providerName} plan is not billed per review`]
+    // A subscription is not billed per review: the dollars are list prices. What an engine
+    // does when the plan starts to bill is said also where there are no dollars.
+    ...(route !== null &&
+    route.credential.subscription &&
+    (basis !== "unpriced" || routed?.whenBilled !== undefined)
+      ? [
+          `  list prices: your ${route.providerName} plan is not billed per review` +
+            whenBilledWords("review", routed?.whenBilled, stop),
+        ]
       : []),
-    ...(limitIgnored ? [`  --limit ignored: pi has no price for ${named}`] : []),
+    ...(limitIgnored ? [`  --limit ignored: ${by} has no price for ${named}`] : []),
     `  key: ${key}`,
     ...(prInfo ? [`  GitHub credential: ${credentialLabel(prInfo.source)}`] : []),
     ...(custom.customised ? [`  ${customisedNote(custom)}`] : []),
@@ -1341,9 +1442,17 @@ async function runPipeline(
   for (const l of previewText) progress(l);
 
   // The run starts on the person's say: at once when nothing needs it, else
-  // on the key a preview showed, or a yes at the terminal.
+  // on the key a preview showed, or a yes at the terminal. On an engine a key
+  // is compared also where nothing asks for one: with no estimate and, on a
+  // plan, no dollar limit, it alone holds the run to what the preview showed.
+  const shown = opts.limits.key;
+  if (shown !== undefined && shown !== key && (!auto || engine !== undefined))
+    return refuse(1, [
+      `--key ${shown} does not match this review (the branch, plan or price changed): preview again`,
+    ]);
   if (!auto) {
-    const asked = opts.limits.key;
+    // The command that starts what was shown, with what it must repeat.
+    const startLine = ["qcr review", ...(routed?.startFlags ?? []), "--key", key].join(" ");
     // No estimate: the question is asked once per model, and a yes (or the
     // key, which a host sends after the person agreed) is remembered.
     const remember = (): void => {
@@ -1357,24 +1466,20 @@ async function runPipeline(
         }
       }
     };
-    if (asked !== undefined) {
-      if (asked !== key)
-        return refuse(1, [
-          `--key ${asked} does not match this review (the branch, plan or price changed): preview again`,
-        ]);
+    if (shown !== undefined) {
       remember();
     } else if (!io.confirm) {
       return refuse(1, [
         price === null
-          ? `no estimate for ${unmeasuredNamed} and no terminal to ask: qcr review --key ${key}, or name the stop with --limit`
+          ? `no estimate for ${unmeasuredNamed} and no terminal to ask: ${startLine}, or name the stop with --limit`
           : `the price ${usd(price)} is over the limit ${usd(limit!)} and there is no terminal to ask: ` +
-            `qcr review --key ${key}`,
+            startLine,
       ]);
     } else {
       const confirm = io.confirm;
       const question =
         price === null
-          ? `Run on ${unmeasuredNamed} with no estimate? ${stop === null ? `A${debugWords.slice(1)}` : `It stops at ${usd(stop)}`}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
+          ? `Run on ${unmeasuredNamed} with no estimate? ${debug ? `A${debugWords.slice(1)}` : stop === null ? `There is ${NO_DOLLAR_LIMIT}; ${stillHolds}` : `It stops at ${usd(stop)}${held}`}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
           : `Run for ${usd(price)}, over the ${usd(limit!)} limit?`;
       const yes = await unlessStopped(io.signal, (o) => confirm(question, o));
       if (yes === STOP || io.signal?.aborted) return stopped();
@@ -1450,7 +1555,8 @@ async function runPipeline(
   }
   // The private agent dir holds a copy of the login: it goes with the run.
   cleanups.push(() => rmSync(host.agentDir, { recursive: true, force: true }));
-  if (host.strayContext.length > 0) {
+  // Another engine is given its files one by one and looks for none.
+  if (engine === undefined && host.strayContext.length > 0) {
     const w = `a context file above the run directory is also loaded by pi, so the reviewer's context is more than the stub: ${host.strayContext.join(", ")}`;
     runWarnings.push(w);
     warn(w);
@@ -1517,6 +1623,7 @@ async function runPipeline(
       ...(stop !== null ? { capUsd: stop } : {}),
       memory: seeded.memory,
       sessionName,
+      ...(engine !== undefined ? { harness: engine.name } : {}),
       live: { root: live.root, key: live.key, round: live.round },
       label: `${t.repo}@${kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch}`,
       ...(io.log ? { log: io.log } : {}),
@@ -1553,10 +1660,12 @@ async function runPipeline(
   // the round at all, and what the session's budget metered is then only the
   // part pi priced, never the spend.
   const spent = noDollarStop ? null : (shot.costUsd ?? null);
+  const told = routed?.told?.() ?? [];
+  const toldLines = told.map((w) => `warning: ${w}`);
   const spentWords = noDollarStop
-    ? ` (spend unknown: pi has no price for ${named})`
+    ? ` (spend unknown: ${by} has no price for ${named})`
     : spent === null
-      ? " (spend unknown: pi has no price for a model this round used, or the round's usage could not be read)"
+      ? ` (spend unknown: ${by} has no price for a model this round used, or the round's usage could not be read)`
       : stop !== null
         ? ` (${usd(spent)} of ${usd(stop)})`
         : ` (${usd(spent)})`;
@@ -1595,7 +1704,15 @@ async function runPipeline(
     cfg.security?.fold === true ? applySecurityFoldToRecord(shot.findings).record : shot.findings;
   const recorded = recordRound(scope === "delta" ? prev : null, targetKey, round, reportRecord);
   const replaces = !asked || stored === null || coversRound(lensCoverage, lastRound(stored));
-  if (finished && keepsState && replaces) saveState(statePath, recorded.state);
+  let owed = finished && keepsState && replaces;
+  const keep = (): void => {
+    if (owed) saveState(statePath, recorded.state);
+    owed = false;
+  };
+  // On an engine a run that posts by itself hears a stop until its post leaves, and a
+  // stopped review is not recorded: it keeps its state then, below.
+  const keptByPost = engine !== undefined && postsToPr;
+  if (!keptByPost) keep();
   const open = finished ? stillOpen(recorded.state, round.round_no) : [];
   const skipped = skipPosted(recorded.fresh, bot.findings);
   const groups = groupFindings({ findings: finished ? skipped.fresh : [] });
@@ -1617,7 +1734,7 @@ async function runPipeline(
     verdict,
     cost_usd: spent,
     out_dir: outDir,
-    warnings: [...runWarnings, ...shot.warnings],
+    warnings: [...runWarnings, ...told, ...shot.warnings],
     memory: memoryReport,
     customised: custom.customised,
     overrides: custom.overrides,
@@ -1626,14 +1743,24 @@ async function runPipeline(
   const heading = scope === "delta" ? "New findings" : "Findings";
   const body = count > 0 ? ["", `${heading} (${count})`, ...renderGrouped(unfinishedGroups)] : [];
   if (shot.capped) {
+    // An engine that hands its limit out in parts can stop before the sum of
+    // them is spent, so it says how the limit works and what moves it: with an
+    // estimate the stop is twice that, which --limit does not raise.
+    const raise =
+      price === null || action
+        ? "--limit raises it"
+        : "--spend-limit none takes it off for one run";
     const human = [
       "",
-      `Stopped at the cap shown (${usd(cap!)}; spent ${spent === null ? "unknown" : usd(spent)}).`,
+      capNote === undefined
+        ? `Stopped at the cap shown (${usd(cap!)}; spent ${spent === null ? "unknown" : usd(spent)}).`
+        : `Stopped at the spend limit (${usd(cap!)}; spent ${spent === null ? "unknown" : usd(spent)}): ${capNote}. ${raise}.`,
       `Partial coverage: ${started.length} of ${lenses.length} planned lenses had started` +
         (coverage.not_reached.length ? `; not reached: ${coverage.not_reached.join(", ")}` : "") +
         ".",
       ...(count > 0 ? body : ["No findings were written before the stop."]),
       ...doubtedLines,
+      ...toldLines,
       ...customNotes,
       `Files: ${outDir}`,
     ].join("\n");
@@ -1646,7 +1773,7 @@ async function runPipeline(
           title: `Partial review of ${subject} (${t.repo})`,
           verdict,
           notes: [
-            `Stopped at the cap shown (${usd(cap!)}): ${started.length} of ${lenses.length} planned lenses had started.`,
+            `Stopped at the ${capNote === undefined ? "cap shown" : "spend limit"} (${usd(cap!)}): ${started.length} of ${lenses.length} planned lenses had started.`,
             ...customNotes,
           ],
         },
@@ -1663,7 +1790,8 @@ async function runPipeline(
         : !recordUsable
           ? "the review's findings record has no findings list"
           : "the review timed out before it finished");
-    return finish(1, `\nThe review did not finish: ${why}\nFiles: ${outDir}`, {
+    const human = ["", `The review did not finish: ${why}`, ...toldLines, `Files: ${outDir}`];
+    return finish(1, human.join("\n"), {
       ok: false,
       partial: false,
       errors: [why],
@@ -1692,6 +1820,7 @@ async function runPipeline(
           `${skipped.skipped} finding${skipped.skipped === 1 ? "" : "s"} the bot already posted on this PR, not repeated.`,
         ]
       : []),
+    ...toldLines,
     ...[...(bot.warning !== undefined ? [bot.warning] : []), ...shot.warnings]
       .slice(0, 5)
       .map((w) => `warning: ${w}`),
@@ -1739,6 +1868,22 @@ async function runPipeline(
         { source: prInfo.source, token: prToken },
         gh,
       );
+      // For a run that keeps its state here (`keptByPost`): after a stop no request
+      // begins. The state is kept as the post leaves, not once it is answered, since
+      // whoever stops the run may end it before that: a review that may be on the PR is
+      // not paid for, and posted, a second time.
+      const fetchFn = gh?.fetchFn ?? fetch;
+      let held = false;
+      const heard: PostGithub = {
+        ...gh,
+        fetchFn: (...request) => {
+          held = io.signal?.aborted === true;
+          if (held) throw new Error(STOPPED);
+          if (request[1]?.method === "POST") keep();
+          return fetchFn(...request);
+        },
+      };
+      const github = keptByPost ? heard : gh;
       const out = await postAssembled({
         repo: t.repo,
         pr: prInfo.number,
@@ -1748,15 +1893,20 @@ async function runPipeline(
         skipped: skipped.skipped,
         dryRun: opts.config.dry_run,
         dryrunDir: opts.dryrunDir,
-        ...(gh ? { github: gh } : {}),
+        ...(github ? { github } : {}),
         ...(io.log ? { log: io.log } : {}),
       });
+      if (held) return stopped();
+      // A dry run, and a review that is on the PR already, sent no post.
+      keep();
       posted = out.post;
       postFailed = out.failed;
       postLine = out.line;
-    } else {
+    }
+    if (!post || postFailed) {
       // Not posted: kept beside the run's files, so a host that asks the
-      // person later posts exactly this (`postSavedReview`). No token is kept.
+      // person later posts exactly this (`postSavedReview`), as does one that tries a
+      // failed post again, which is not worth a second review. No token is kept.
       const saved: SavedPost = {
         version: 1,
         repo: t.repo,

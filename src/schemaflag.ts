@@ -3,7 +3,8 @@
 //
 //   N        a host-plugin contract number (CONTRACTS in
 //            packages/pi-plugin/src/contract.ts): one version per payload family
-//   <verb>   review, scan or version, the verbs that print versioned JSON
+//   <verb>   review, scan, version or setup, the verbs that print versioned JSON
+//            (setup for its check and profile alone, and from contract 3 on)
 //
 // The flag comes before the verb and nowhere else; after the verb it is the
 // verb's own argument. It implies `--json`, and the bin prints no update notice
@@ -25,10 +26,14 @@
 // (`requestedContract`), and the review verbs (src/reviewcli.ts `cmdReview`)
 // stamp and gate their payloads by it. A run with no flag is asked for none
 // and prints the code's own versions.
-import { supportedContracts } from "@quickchatai/pi-quickreview/src/contract.js";
+import { CONTRACTS, supportedContracts } from "@quickchatai/pi-quickreview/src/contract.js";
 
 /** The verbs whose `--json` payload leads with a family's schema_version. */
-export const SCHEMA_VERBS: readonly string[] = ["review", "scan", "version"];
+export const SCHEMA_VERBS: readonly string[] = ["review", "scan", "version", "setup"];
+
+/** What `qcr setup` prints as JSON; the rest of that verb is the app's, for a
+ * person (src/cli.ts). */
+export const SETUP_SCHEMA_VERBS: readonly string[] = ["check", "profile"];
 
 export type SchemaFlag =
   /** No `--schema` before the verb: the argv is the caller's as it came. */
@@ -91,6 +96,12 @@ function readSchemaFlag(argv: readonly string[]): SchemaFlag {
       code: 2,
       line: `qcr --schema: ${verb === undefined ? "no verb follows it" : `\`qcr ${verb}\` prints no versioned JSON`} — ${USAGE}`,
     };
+  if (verb === "setup" && !SETUP_SCHEMA_VERBS.includes(args[0] ?? ""))
+    return {
+      kind: "refused",
+      code: 2,
+      line: `qcr --schema: only \`qcr setup ${SETUP_SCHEMA_VERBS.join("` and `qcr setup ")}\` print versioned JSON — ${USAGE}`,
+    };
   const contract = Number(value);
   const known = supportedContracts();
   if (!known.includes(contract))
@@ -98,6 +109,12 @@ function readSchemaFlag(argv: readonly string[]): SchemaFlag {
       kind: "refused",
       code: 3,
       line: `qcr --schema: this qcr does not print contract ${contract} (it prints ${known.join(", ")}) — use the qcr release the plugin was made for, or update the plugin`,
+    };
+  if (verb === "setup" && CONTRACTS[contract]?.setup === undefined)
+    return {
+      kind: "refused",
+      code: 2,
+      line: `qcr --schema: contract ${contract} has no \`qcr setup\` — update the plugin with \`qcr plugin update\``,
     };
   return { kind: "ok", contract, argv: [verb, ...args] };
 }

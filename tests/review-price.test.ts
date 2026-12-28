@@ -240,11 +240,11 @@ describe("the review family under a contract", () => {
     preview: preview(null, "unmeasured", "beta/some-other-model"),
   };
 
-  it("the code prints version 2, and both contracts are supported", () => {
+  it("the code prints version 2, and every contract is supported", () => {
     expect(REVIEW_SCHEMA_VERSION).toBe(2);
     expect(CONTRACTS[1]).toEqual({ review: 1, scan: 1, version: 1 });
     expect(CONTRACTS[2]).toEqual({ review: 2, scan: 1, version: 1 });
-    expect(supportedContracts()).toEqual([1, 2]);
+    expect(supportedContracts()).toEqual([1, 2, 3]);
     expect(reviewVersionFor(undefined)).toBe(2);
     expect(reviewVersionFor(2)).toBe(2);
     expect(reviewVersionFor(1)).toBe(1);

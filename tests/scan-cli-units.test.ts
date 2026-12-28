@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SCAN_SCHEMA_VERSION } from "@quickchatai/pi-quickreview/src/contract.js";
 import { buildEngine, toolDefinitions } from "../extensions/setup.js";
 import { parseScanArgs, runScanCli, type ScanCliDeps } from "../src/scancli.js";
 import type { SetupEngine } from "../src/setup/engine.js";
@@ -195,7 +196,7 @@ describe("qcr scan doctor and login", () => {
     const h = harness({ doctor: async () => report });
     const j = await h.run(["doctor"], true);
     expect(j.code).toBe(1);
-    expect(j.json).toEqual({ schema_version: 1, ...report });
+    expect(j.json).toEqual({ schema_version: SCAN_SCHEMA_VERSION, ...report });
     const t = await h.run(["doctor"]);
     expect(t.text).toMatch(/✗ image — stamp differs\n {2}fix: qcr scan rebuild/);
     const ok = harness({
@@ -213,7 +214,7 @@ describe("qcr scan doctor and login", () => {
     expect(t.text).toMatch(/^Scan image qcr-companion built \(stamp abcd\)/);
     expect(t.text).toMatch(/no container was stopped or replaced/);
     expect((await h.run(["rebuild"], true)).json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: true,
       image: "qcr-companion",
       stamp: "abcd",
