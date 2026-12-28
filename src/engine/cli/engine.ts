@@ -273,7 +273,7 @@ export function loginPathsOf(
         o.env["GH_CONFIG_DIR"] ?? "",
         join(o.env["XDG_CONFIG_HOME"] ?? "", "gh"),
         join(o.home, ".config", "gh"),
-      ].filter((path) => isAbsolute(path) && !path.startsWith("/dev/")),
+      ].filter((path) => isAbsolute(path) && !/^\/dev\/null(?:\/|$)/.test(path)),
       join(o.stateHome, "engine"),
     ]),
   ];

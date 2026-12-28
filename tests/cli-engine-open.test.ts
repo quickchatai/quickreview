@@ -663,10 +663,16 @@ describe("the hosts an engine makes", () => {
       expect(() => host.fence.check(path), path).toThrow("access refused");
     expect(() => host.fence.check(join(repo, "a.txt"))).not.toThrow();
     await host.dispose();
-    // MUTATION: take `/dev/null` for a folder: no command may write there any more.
-    const env = { GH_CONFIG_DIR: "/dev/null", XDG_CONFIG_HOME: "/dev/null" };
-    const paths = loginPathsOf([claude], { env, home, stateHome });
-    expect(paths.filter((path) => path.startsWith("/dev/"))).toEqual([]);
+    // MUTATION: take `/dev/null` for a folder: no command may write there any more. Or take
+    // all of `/dev/` for none: a login in memory, under `/dev/shm`, can be read.
+    const inDev = (env: Record<string, string>): string[] =>
+      loginPathsOf([claude], { env, home, stateHome }).filter((path) => path.startsWith("/dev/"));
+    const none = "/dev/null";
+    expect(inDev({ GH_CONFIG_DIR: none, XDG_CONFIG_HOME: none, CLAUDE_CONFIG_DIR: none })).toEqual(
+      [],
+    );
+    const [gh, claudes] = ["/dev/shm/gh", "/dev/shm/claude"] as const;
+    expect(inDev({ GH_CONFIG_DIR: gh, CLAUDE_CONFIG_DIR: claudes }).sort()).toEqual([claudes, gh]);
   });
 });
 

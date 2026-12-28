@@ -268,7 +268,7 @@ function credentialPaths(env: Env, home: string): string[] {
   const named = (names: readonly string[]): string[] =>
     names
       .map((name) => env[name]?.trim() ?? "")
-      .filter((path) => isAbsolute(path) && !path.startsWith("/dev/"));
+      .filter((path) => isAbsolute(path) && !/^\/dev\/null(?:\/|$)/.test(path));
   return [
     ...new Set([
       ...named([
