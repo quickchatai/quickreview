@@ -53,8 +53,7 @@ export function usedTokens(usage: unknown): boolean {
  * assistant message's `{ total }`. A call with no tokens (one that failed
  * before the model answered) cost nothing, and a usage with no cost recorded
  * says nothing either way. */
-export const isZeroPriced = (usage: unknown): boolean =>
-  costOf(usage) === 0 && usedTokens(usage);
+export const isZeroPriced = (usage: unknown): boolean => costOf(usage) === 0 && usedTokens(usage);
 
 /** The same, for the sessions of any engine: a cost of null is an engine's own word
  * that it does not know, so that is unpriced, whatever the tokens say. */
