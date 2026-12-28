@@ -261,6 +261,8 @@ export class CliHost implements SessionHost {
         // A record is all that leads to the folder, so the last one goes after it.
         rmSync(this.o.scratch, { recursive: true, force: true });
         this.drop(this.noSession);
+      } catch (e) {
+        this.log(`${this.o.scratch} is left to the next run: ${messageOf(e)}`);
       } finally {
         this.release();
       }

@@ -4,8 +4,9 @@
 // It runs in our own process group, so that whatever ends a run as a whole (Ctrl-C,
 // the kills of a background run's watchdog) reaches it too.
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { CliExit, CliStart, RunOnce } from "./contract.js";
@@ -164,8 +165,10 @@ export function startCli(o: {
 }
 
 /** The folder of a command that is run once. It is on no record: its name has the pid of
- * the process it belongs to. */
-export const ONCE_DIR = /^once-(\d+)-/;
+ * the process it belongs to, and the machine or container (`hostTag`) that pid counts in. */
+export const ONCE_DIR = /^once-(\d+)-([0-9a-f]{8})-/;
+export const hostTag = (): string =>
+  createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
 
 /**
  * The command run once, outside any session. Each call runs in a folder of its own
@@ -178,7 +181,7 @@ export function runOnceIn(o: {
   scratch: string;
   env: Record<string, string>;
 }): RunOnce {
-  const dir = join(o.scratch, `once-${process.pid}-${randomUUID().slice(0, 8)}`);
+  const dir = join(o.scratch, `once-${process.pid}-${hostTag()}-${randomUUID().slice(0, 8)}`);
   const work = join(dir, "work");
   let last: Promise<unknown> = Promise.resolve();
   const run = async (

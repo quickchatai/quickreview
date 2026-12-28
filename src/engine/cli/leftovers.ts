@@ -22,7 +22,7 @@ import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import type { Env } from "./contract.js";
 import { realPath } from "./path.js";
-import { ONCE_DIR } from "./process.js";
+import { hostTag, ONCE_DIR } from "./process.js";
 
 /** Facts about processes, and this one's own: the caller has them already, for the
  * runs it keeps in the background. */
@@ -151,7 +151,7 @@ function readRecord(file: string): OpenRecord | null {
   }
 }
 
-/** Longer ago than any run goes on. */
+/** Longer ago than a run goes on, but for a long scan. */
 const isOld = (file: string): boolean => {
   const at = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
   return at !== undefined && Date.now() - at > 3 * 24 * 60 * 60_000;
@@ -203,23 +203,26 @@ export async function sweepLeftovers(o: {
 }): Promise<readonly string[]> {
   const lines: string[] = [];
   /** The sessions of each dead run, by its folder. */
-  const runs = new Map<string, { file: string; r: OpenRecord }[]>();
+  const runs = new Map<string, { file: string; r: OpenRecord; dead: boolean }[]>();
+  // Whether a process lives cannot be seen from another machine or container that has the
+  // same state home, so what is of one goes only when it is old. A machine's name can also
+  // change under a long run: it still has its process here.
+  const gone = (at: string, ours: boolean, pid: number, start?: string): boolean =>
+    !o.proc.alive(pid, start) && (ours || isOld(at));
   for (const name of list(o.openDir)) {
     const pid = Number(RECORD.exec(name)?.[1]);
     if (!Number.isSafeInteger(pid)) continue;
     const file = join(o.openDir, name);
     const r = readRecord(file);
-    // Whether a process lives cannot be seen from another machine or container that has the
-    // same state home. A host's name can change, though, so its records do not stay for good.
-    const dead =
-      r === null || r.host === hostname() ? !o.proc.alive(pid, r?.start ?? undefined) : isOld(file);
-    if (!dead) continue;
+    const dead = gone(file, r === null || r.host === hostname(), pid, r?.start ?? undefined);
     if (r !== null && ofARun(r, o.tmpDir))
-      runs.set(r.scratch, [...(runs.get(r.scratch) ?? []), { file, r }]);
+      runs.set(r.scratch, [...(runs.get(r.scratch) ?? []), { file, r, dead }]);
     // One that cannot be read: the process died while it wrote it, before any start.
-    else rmSync(file, { force: true });
+    else if (dead) rmSync(file, { force: true });
   }
   for (const [scratch, sessions] of runs) {
+    // Its first record is as old as the run. Its last one says that it still goes on.
+    if (!sessions.every((s) => s.dead)) continue;
     removeSocketDir(socketDirFor(scratch));
     const forgotten: string[] = [];
     for (const { file, r } of sessions) {
@@ -238,9 +241,10 @@ export async function sweepLeftovers(o: {
     for (const file of forgotten) rmSync(file, { force: true });
   }
   for (const name of list(o.tmpDir)) {
-    const pid = Number(ONCE_DIR.exec(name)?.[1]);
-    if (Number.isSafeInteger(pid) && !o.proc.alive(pid))
-      rmSync(join(o.tmpDir, name), { recursive: true, force: true });
+    const [, pid, host] = ONCE_DIR.exec(name) ?? [];
+    const at = join(o.tmpDir, name);
+    if (pid !== undefined && gone(at, host === hostTag(), Number(pid)))
+      rmSync(at, { recursive: true, force: true });
   }
   return lines;
 }

@@ -267,12 +267,13 @@ export function loginPathsOf(
       }),
       join(o.home, ".pi"),
       ...loginSourceDirs({ ...o.env }),
-      // A review of a pull request may be reading with this one.
+      // A review of a pull request may be reading with this one. `/dev/null` is how a person
+      // says "none", and the reviewer's commands write there.
       ...[
         o.env["GH_CONFIG_DIR"] ?? "",
         join(o.env["XDG_CONFIG_HOME"] ?? "", "gh"),
         join(o.home, ".config", "gh"),
-      ].filter(isAbsolute),
+      ].filter((path) => isAbsolute(path) && !path.startsWith("/dev/")),
       join(o.stateHome, "engine"),
     ]),
   ];

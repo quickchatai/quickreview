@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -50,7 +50,7 @@ import {
   type ProcessFacts,
 } from "../src/engine/cli/leftovers.js";
 import { cleanPath, findCommand } from "../src/engine/cli/path.js";
-import { runOnceIn, startCli } from "../src/engine/cli/process.js";
+import { hostTag, runOnceIn, startCli } from "../src/engine/cli/process.js";
 import { openPurse } from "../src/engine/cli/purse.js";
 import { FAILURE_LEADS, effortFor, failureText } from "../src/engine/cli/session.js";
 import { toolsFor } from "../src/engine/cli/tools.js";
@@ -407,6 +407,45 @@ describe("what a CLI still keeps, on record", () => {
     expect(await sweep()).toEqual([]);
     expect(asked.sort()).toEqual(works);
     expect([list(openDir), existsSync(scratch)]).toEqual([[], false]);
+  });
+
+  // A laptop's name can change with its network, and a scan has no time limit.
+  // MUTATION: go by the age alone where the host is another one, or judge each record by
+  // itself: a long run loses the folder it works in.
+  it("of a run that still goes on is left alone, however old its first record is", async () => {
+    killed();
+    const { openDir, scratch } = paths();
+    const files = list(openDir).map((f) => join(openDir, f));
+    const longAgo = Date.now() / 1000 - 4 * 24 * 60 * 60;
+    for (const f of files) {
+      const record = JSON.parse(readFileSync(f, "utf8")) as object;
+      writeFileSync(f, JSON.stringify({ ...record, host: "another" }));
+      utimesSync(f, longAgo, longAgo);
+    }
+    const forget = (): Promise<never> => Promise.reject(new Error("asked"));
+    const sweep = (proc: ProcessFacts) =>
+      sweepLeftovers({ tmpDir: tmpDir(), openDir, proc, forget });
+    expect(await sweep(facts({ alive: (_, start) => start === "100" }))).toEqual([]);
+    const now = Date.now() / 1000;
+    utimesSync(files[1]!, now, now);
+    expect(await sweep(facts())).toEqual([]);
+    expect([list(openDir).length, existsSync(scratch)]).toEqual([2, true]);
+  });
+
+  // MUTATION: leave `hostTag` out of the name of the folder, or do not ask for it.
+  it("of a single call goes with its process, and one of another host only when it is old", async () => {
+    const ours = basename(runOnceIn({ exe: "/x", scratch: tmpDir(), env: {} }).dir);
+    const theirs = ours.replace(hostTag(), "0".repeat(8));
+    for (const d of [ours, theirs]) mkdirSync(join(tmpDir(), d, "work"), { recursive: true });
+    const { openDir } = paths();
+    const forget = (): Promise<never> => Promise.reject(new Error("asked"));
+    const sweep = () => sweepLeftovers({ tmpDir: tmpDir(), openDir, proc: facts(), forget });
+    await sweep();
+    expect(list(tmpDir())).toEqual([theirs]);
+    const longAgo = Date.now() / 1000 - 4 * 24 * 60 * 60;
+    utimesSync(join(tmpDir(), theirs), longAgo, longAgo);
+    await sweep();
+    expect(list(tmpDir())).toEqual([]);
   });
 
   it("stays when it cannot be cleared, and the person is told", async () => {

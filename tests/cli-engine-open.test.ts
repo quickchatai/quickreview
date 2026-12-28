@@ -3,6 +3,7 @@
 // exist, which lack all that a CLI may lack. What a person reads of each is held here to
 // the letter, since these lines are what they decide on.
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -21,6 +22,7 @@ import { claude } from "../src/engine/cli/adapters/claude.js";
 import { engineDoctor, engineSetupSteps } from "../src/engine/cli/checks.js";
 import type { CliAdapter } from "../src/engine/cli/contract.js";
 import {
+  loginPathsOf,
   openEngine,
   sweepEngines,
   versionRange,
@@ -454,16 +456,34 @@ describe("what a dead run left with an engine", () => {
     expect(readdirSync(join(stateHome, "tmp"))).toEqual([]);
   });
 
-  // MUTATION: in host.ts `dispose`, drop the last record and leave the folder to the caller:
-  // a process that ends in between leaves a folder that nothing leads to.
-  it("no record of a run is gone before its folder is", async () => {
-    const cli = install(claudeFake);
-    const host = await ran(cli);
-    await host.dispose();
-    expect(cli.keeps()).toEqual([]);
-    expect(readdirSync(join(stateHome, "engine", "claude", "open"))).toEqual([]);
-    expect(readdirSync(join(stateHome, "tmp"))).toEqual([]);
-  });
+  // MUTATION: in host.ts `dispose`, drop the last record before the folder is removed, or
+  // leave the folder to the caller: nothing leads to one that is still there.
+  it.skipIf(process.getuid?.() === 0)(
+    "no record of a run is gone before its folder is",
+    async () => {
+      const cli = install(claudeFake);
+      const log: string[] = [];
+      const host = await ran(cli, {}, log);
+      const tmp = join(stateHome, "tmp");
+      // Nothing can be removed from a folder that cannot be written.
+      chmodSync(tmp, 0o500);
+      try {
+        await host.dispose();
+      } finally {
+        chmodSync(tmp, 0o700);
+      }
+      expect(cli.keeps()).toEqual([]);
+      expect(readdirSync(tmp)).toEqual(["review-1"]);
+      expect(readdirSync(join(stateHome, "engine", "claude", "open"))).toHaveLength(1);
+      expect(log.join()).toContain(`${join(tmp, "review-1")} is left to the next run`);
+      expect(await sweepEngines({ ...machine(), proc: dead })).toEqual([]);
+      expect(readdirSync(tmp)).toEqual([]);
+
+      await (await ran(cli)).dispose();
+      expect(readdirSync(tmp)).toEqual([]);
+      expect(readdirSync(join(stateHome, "engine", "claude", "open"))).toEqual([]);
+    },
+  );
 
   it("is cleared when the engine is opened, and only what belongs to the dead", async () => {
     const cli = install(claudeFake);
@@ -615,7 +635,11 @@ describe("the hosts an engine makes", () => {
     const engine = await openEngine({
       adapter: claude,
       adapters: [plain],
-      ...machine({ PI_CODING_AGENT_DIR: moved, GH_CONFIG_DIR: join(dir, "moved-gh") }),
+      ...machine({
+        PI_CODING_AGENT_DIR: moved,
+        GH_CONFIG_DIR: join(dir, "moved-gh"),
+        XDG_CONFIG_HOME: join(dir, "moved-config"),
+      }),
     });
     if (!engine.ok) throw new Error(engine.text);
     const host = engine.engine.host({
@@ -633,11 +657,16 @@ describe("the hosts an engine makes", () => {
       join(moved, "auth.json"),
       join(home, ".config", "gh", "hosts.yml"),
       join(dir, "moved-gh", "hosts.yml"),
+      join(dir, "moved-config", "gh", "hosts.yml"),
       join(engine.engine.agentDir, "open", "1-a.json"),
     ])
       expect(() => host.fence.check(path), path).toThrow("access refused");
     expect(() => host.fence.check(join(repo, "a.txt"))).not.toThrow();
     await host.dispose();
+    // MUTATION: take `/dev/null` for a folder: no command may write there any more.
+    const env = { GH_CONFIG_DIR: "/dev/null", XDG_CONFIG_HOME: "/dev/null" };
+    const paths = loginPathsOf([claude], { env, home, stateHome });
+    expect(paths.filter((path) => path.startsWith("/dev/"))).toEqual([]);
   });
 });
 
