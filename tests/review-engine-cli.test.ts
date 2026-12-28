@@ -1394,6 +1394,12 @@ describe("qcr review post", () => {
     };
     const stopped = own(another());
     writeFileSync(join(m.runs, stopped, "stopped.json"), JSON.stringify({ at: Date.now() }));
+    // MUTATION: ask `wholeReview` alone in `observe`: it reads as stopped, and whoever is
+    // told that hears of no finding and of no post that is still possible.
+    expect((await status(m, stopped)).json()).toMatchObject({
+      state: "failed",
+      result: { post: { ok: false, error: "HTTP 503" } },
+    });
     const { code, json } = await post(m, [stopped], stub);
     expect(code, JSON.stringify(json)).toBe(0);
     expect(stub.posts).toHaveLength(1);

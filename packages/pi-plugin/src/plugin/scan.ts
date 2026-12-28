@@ -528,16 +528,15 @@ export function priceWords(p: Pick<ScanPreview, "estimate_usd" | "cap_usd" | "ra
 }
 
 /** The same of the threat-model stage, whose estimate is what the last one
- * cost. */
-const stage0PriceWords = (p: Pick<ThreatModelPreview, "estimate_usd" | "cap_usd">): string =>
+ * cost: zero where pi had no price for its model. */
+export const stage0PriceWords = (p: Pick<ThreatModelPreview, "estimate_usd" | "cap_usd">): string =>
   (p.estimate_usd === null || p.estimate_usd === 0
     ? "no price measured yet"
     : `about ${usd(p.estimate_usd)}`) +
   (p.cap_usd === null
     ? `, with ${NO_DOLLAR_LIMIT}`
-    : p.cap_usd === 0
-      ? `, ${NO_PRICE_NO_STOP}`
-      : `, stopped hard at ${usd(p.cap_usd)}`);
+    : `, stopped hard at ${usd(p.cap_usd)}` +
+      (p.estimate_usd === 0 ? ", which only a model with a price can reach" : ""));
 
 const elapsed = (ms: number): string => {
   const s = Math.max(0, Math.floor(ms / 1000));

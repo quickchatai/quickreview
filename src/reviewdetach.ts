@@ -588,11 +588,13 @@ function unpostedReview(result: unknown): boolean {
   return r?.post?.ok === false && typeof r.post_ready === "string";
 }
 
+/** Did the run finish its review, whatever became of the post? */
+const toldReview = (result: unknown): boolean => wholeReview(result) || unpostedReview(result);
+
 /** Say in a run's output why it ended without a review. One that is there was told
  * already and stays the run's last word: what went wrong after it goes to the log. */
 function printEnd(dir: string, why: string): void {
-  const said = lastPrinted(dir);
-  if (wholeReview(said) || unpostedReview(said)) {
+  if (toldReview(lastPrinted(dir))) {
     console.error(why);
     return;
   }
@@ -614,13 +616,14 @@ function observe(home: string, runId: string, deps: Liveness): Observed | null {
   // It is told before the driver has cleared up, which may take a minute: a run that is
   // stopped or killed only then, or fails at it, has finished, whatever exit it recorded,
   // and its target counts as reviewed.
-  const finished = !alive && wholeReview(result);
+  const finished = !alive && toldReview(result);
   let state: RunState;
   // A run that was stopped and unwinds records a failing exit of its own on the
   // way out (an aborted turn has no result); `stop` is what ended it, so that
   // is what it reports. A run that finished cleanly stays done.
-  if (exit?.code === 0 || finished) state = "done";
-  else if (stopped) state = "stopped";
+  // One that finished and could not post is failed, as if nobody had stopped it.
+  if (exit?.code === 0 || (finished && wholeReview(result))) state = "done";
+  else if (stopped && !finished) state = "stopped";
   else state = alive ? "running" : "failed";
   const at = (v: unknown): number | null =>
     typeof v === "number" && Number.isFinite(v) ? v : null;
@@ -913,14 +916,14 @@ export async function runDetachedVerb(
     }
     releaseLock(deps.home, o.run.key, o.run.run_id);
     // Only its clean-up was cut short.
-    const finished = wholeReview(o.result);
+    const finished = toldReview(o.result);
     const more = finished
       ? ` It had finished: \`qcr review status ${o.run.run_id}\` shows it.`
       : "";
     return emit(0, `Stopped review ${o.run.run_id}.${more}`, {
       ok: true,
       run_id: o.run.run_id,
-      state: finished ? "done" : "stopped",
+      state: !finished ? "stopped" : wholeReview(o.result) ? "done" : "failed",
     });
   }
 
@@ -1232,8 +1235,7 @@ export async function runPostVerb(
     post?: { ok?: unknown; dry_run?: unknown };
     unchanged?: unknown;
   };
-  // Stopped or killed, it was only its clean-up that was cut short.
-  const postFailed = o.state !== "running" && unpostedReview(o.result);
+  const postFailed = o.state === "failed" && unpostedReview(o.result);
   if (o.state !== "done" && !postFailed)
     return refuse(
       `review ${id} is not finished (${o.state}): only a finished review can be posted`,

@@ -805,11 +805,15 @@ describe("a pid the system reused", () => {
   // MUTATION: record the new text as `pid_start`: a released qcr, which compares the two
   // texts letter for letter, calls every living review of this one dead.
   it("is recorded as a released qcr reads it, and beside that as this one does", () => {
-    fakePs('"czw. 24 gru 15.25.16 2026"');
+    // MUTATION: ask for `ps` in releasedStart as processStart does.
+    fakePs('"$LC_ALL $TZ"');
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    vi.stubEnv("TZ", "Asia/Tokyo");
     try {
       const start = processStart(process.pid, "darwin")!;
+      expect(start).toBe("C UTC UTC");
       const fields = startFields(process.pid, start);
-      expect(fields).toEqual({ pid_start: "czw. 24 gru 15.25.16 2026", pid_start_utc: start });
+      expect(fields).toEqual({ pid_start: "pl_PL.UTF-8 Asia/Tokyo", pid_start_utc: start });
       expect(startedAs(fields)).toBe(start);
       expect(startFields(process.pid, start, () => null)).toEqual({
         pid_start: start,
@@ -979,7 +983,7 @@ await runDetachedChild({ dir: process.argv[2], key: process.argv[3], run: async 
     expect(await runDetachedVerb("start", [], true, deps)).toBe(0);
     // the run knows its driver by pid and by when that process started
     const run = JSON.parse(readFileSync(join(home, "runs", "real1", "run.json"), "utf8"));
-    expect(run.pid_start).toBe(processStart(run.pid));
+    expect(startedAs(run)).toBe(processStart(run.pid));
     expect(await runDetachedVerb("status", [], true, deps)).toBe(0);
     expect(JSON.parse(lines[lines.length - 1]!).state).toBe("running");
     writeFileSync(release, "");

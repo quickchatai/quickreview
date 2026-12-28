@@ -45,7 +45,11 @@ import {
   type ModelRoute,
   type ProviderInventory,
 } from "@quickchatai/pi-quickreview/src/modelroute.js";
-import { priceWords, scanStatusLine } from "@quickchatai/pi-quickreview/src/plugin/scan.js";
+import {
+  priceWords,
+  scanStatusLine,
+  stage0PriceWords,
+} from "@quickchatai/pi-quickreview/src/plugin/scan.js";
 import {
   hardStopWords,
   isUnpricedUsage,
@@ -1308,6 +1312,13 @@ describe("a scan", () => {
     const rate = { usd_per_kline: 0, cases: 3, lines: 300, cost_usd: 0 } as ScanPreview["rate"];
     expect(priceWords({ cap_usd: 0, estimate_usd: 0, rate })).toBe(
       "with no estimate and no dollar stop, since there is no price for its model",
+    );
+    // The threat model's stop is never zero, but nothing without a price can reach it.
+    expect(stage0PriceWords({ cap_usd: 3, estimate_usd: 0 })).toBe(
+      "no price measured yet, stopped hard at $3.00, which only a model with a price can reach",
+    );
+    expect(stage0PriceWords({ cap_usd: 3, estimate_usd: null })).toBe(
+      "no price measured yet, stopped hard at $3.00",
     );
     const run = { cap_usd: 0, spent_usd: 0, cases: [], findings: [] } as unknown as ScanRun;
     expect(scanStatusLine(run, 0, 5000)).toContain(hardStopWords(0));
