@@ -226,9 +226,14 @@ export function loadSource(dir = join(HERE, "templates")) {
     if ((kind !== "engine" && kind !== SKILL) || rest.length > 0 || partials[base] === undefined)
       throw new Error(`render: partials/${name}.md is the twin of no partial`);
   }
-  const notes = texts(join(dir, "notes"));
-  for (const host of Object.keys(notes))
-    if (!HOSTS.includes(host)) throw new Error(`render: notes/${host}.md names no host`);
+  // `for-` keeps a note from the name of a rulebook file: npm leaves every CLAUDE.md out
+  // of the package, in capitals or not (package.json, `files`).
+  const notes = {};
+  for (const [name, text] of Object.entries(texts(join(dir, "notes")))) {
+    const host = /^for-(.+)$/.exec(name)?.[1];
+    if (!HOSTS.includes(host)) throw new Error(`render: notes/${name}.md names no host`);
+    notes[host] = text;
+  }
   const description = readFileSync(join(dir, "plugin.txt"), "utf8").trim();
   return { description, commands, references, partials, notes };
 }

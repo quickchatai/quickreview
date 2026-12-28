@@ -24,7 +24,7 @@ one sentence:
 | its name in `ENGINES_THERE`, for the help texts | `packages/pi-plugin/src/contract.ts` |
 | a fake of the command | `tests/helpers/fake-cli/<id>.mjs`, `tests/helpers/fake-cli/<id>.ts` |
 | its test: the shared suite on your fake, and your reader on recorded lines | `tests/cli-engine-<id>.test.ts`, `tests/fixtures/cli-engine/<id>-*.jsonl`, and a row in `PROCESS_SUITES` in `tests/helpers/suite-timeouts.ts` |
-| a note for the host, only if it needs one | `plugins/qcr/templates/notes/<id>.md` |
+| a note for the host, only if it needs one | `plugins/qcr/templates/notes/for-<id>.md` |
 | tests that say which hosts have an engine so far | `tests/cli-engine-open.test.ts` (its last test lists the adapters) and `tests/plugin-install-claude.test.ts` (the words `claude can`) |
 | for Codex alone, tests that take it as a host without an engine | `tests/plugin-install-claude.test.ts` (name another host there) and `tests/plugin-render.test.ts` ("only Codex's bodies ask for the network": its engine render asks too) |
 | the pages | [plugin.md](plugin.md), [llm-setup.md](llm-setup.md), the README, the CHANGELOG |
@@ -471,7 +471,7 @@ real one goes stale.
 
 ## Step 5. A note for the host, if it needs one
 
-`plugins/qcr/templates/notes/<id>.md` is put into every command of that host.
+`plugins/qcr/templates/notes/for-<id>.md` is put into every command of that host.
 Write one when a person's agent has to run `qcr` in a special way there, such
 as outside a sandbox, or has its own way to wait for a long command. Look at
 the notes that are there. Most hosts have none.

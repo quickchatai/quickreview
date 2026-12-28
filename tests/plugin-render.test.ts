@@ -1254,7 +1254,7 @@ describe("the bodies", () => {
     expect(setup).not.toMatch(/CLAUDE_PLUGIN_ROOT|qcr-setup\.sh/);
   });
 
-  // MUTATION: delete plugins/qcr/templates/notes/codex.md — this fails.
+  // MUTATION: delete plugins/qcr/templates/notes/for-codex.md — this fails.
   it("only Codex's bodies ask for the network, once, before the first call", () => {
     for (const t of HOST_RENDERS)
       for (const [p, body] of bodies(t)) {
@@ -1267,7 +1267,7 @@ describe("the bodies", () => {
 
   // Claude Code can wait in the background, and its sandbox hides its own
   // sign-in: said once, before the first call, on either login.
-  // MUTATION: delete plugins/qcr/templates/notes/claude.md, or add a second
+  // MUTATION: delete plugins/qcr/templates/notes/for-claude.md, or add a second
   // `{{host-note}}` — this fails.
   it("only Claude Code's bodies say how to wait in the background and leave its sandbox", () => {
     for (const r of HOST_RENDERS)
