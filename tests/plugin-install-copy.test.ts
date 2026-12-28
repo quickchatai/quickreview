@@ -222,7 +222,7 @@ describe.each(CASES)("qcr plugin for $label, by copy", (c) => {
         scopes: ["user"],
         version: VERSION,
         dir: c.dest(),
-        invoke: ["/qcr-review", "/qcr-scan", "/qcr-setup"],
+        invoke: ["/qcr-review", "/qcr-scan", "/qcr-setup", "/qcr-selfimprove"],
       }),
     ]);
     expectCopyAt(c);
@@ -242,7 +242,7 @@ describe.each(CASES)("qcr plugin for $label, by copy", (c) => {
       (l) => l === `${c.label}: installed at user scope, release ${VERSION}`,
     );
     expect(at, out.join("\n")).toBeGreaterThanOrEqual(0);
-    expect(out[at + 1]).toBe("  Type /qcr-review, /qcr-scan or /qcr-setup.");
+    expect(out[at + 1]).toBe("  Type /qcr-review, /qcr-scan, /qcr-setup or /qcr-selfimprove.");
     expect(out[at + 2]).toMatch(/^ {2}To pick it up: .+\.$/);
     if (c.host === "cursor") expect(out[at + 2]).toMatch(/re-index/);
   });

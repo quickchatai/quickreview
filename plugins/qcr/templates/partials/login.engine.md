@@ -1,0 +1,1 @@
+Reviews and scans run on {{hostname}} itself, on the login it already has. When a call fails for want of a login, show the user the error as printed and use the setup skill ({{invoke:setup}}). Never read, print or copy a token or a key.

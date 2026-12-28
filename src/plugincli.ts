@@ -1,7 +1,7 @@
 // `qcr plugin`: QuickReview installed into the coding-agent CLIs on this
 // machine (the hosts), from the App's one skill source (plugins/qcr/).
 //
-//   qcr plugin install --to <host|all> [--project] [--json]
+//   qcr plugin install --to <host|all> [--engine <pi|host>] [--project] [--json]
 //   qcr plugin update [--json]
 //   qcr plugin uninstall --from <host|all> [--json]
 //
@@ -31,6 +31,19 @@
 // delete a render another profile loads. Gemini, Antigravity and Cursor are
 // read at their default homes alone.
 //
+// Whose model login the reviews run on is chosen with `--engine`: pi's (the
+// default), or the host's own, for a host that can run them itself
+// (plugins/qcr/render.mjs `ENGINE_HOSTS`). The choice is part of the render,
+// and `<data home>/plugins/<host>.engine.json` remembers it beside the renders,
+// so an install without the flag and every update keep it, and a person's
+// reviews never move to another login on their own. One choice holds for every
+// scope of a host profile: the scopes at one release load one render, and a
+// scope left on an older release loads that release's until an update moves it.
+// So an install that chooses for one scope moves the others too, and its
+// summary says so. `--engine pi` goes back, and an uninstall forgets the choice.
+// The host itself is not asked whether it is new enough or signed in: the setup
+// command checks that, and the summary says so.
+//
 // Cursor and opencode have no install verb, so their render is copied where
 // the host loads it, and a record of every file and folder the copy wrote
 // (`<data home>/plugins/<host>.copy.json`) is what update rewrites and
@@ -47,12 +60,12 @@
 // says so.
 //
 // It never prompts (every host child gets /dev/null for stdin), never logs
-// in, and writes nothing beyond the render, a copy host's files and record,
-// and what the host's own verb writes. Each host's outcome is one row: installed, updated, removed,
-// skipped (not on PATH, not installed) or failed (with the host's own
-// message); the summary adds the invoke line and the reload step, and
-// `--json` prints the same rows. Exit 0 when no host failed, 1 when one
-// did, 2 for usage.
+// in, and writes nothing beyond the render, the engine choice, a copy host's
+// files and record, and what the host's own verb writes. Each host's outcome
+// is one row: installed, updated, removed, skipped (not on PATH, not
+// installed) or failed (with the host's own message); the summary adds the
+// invoke line and the reload step, and `--json` prints the same rows. Exit 0
+// when no host failed, 1 when one did, 2 for usage.
 //
 // Claude Code (probed with Claude Code 2.1.303 in a throwaway HOME, stdin
 // /dev/null, no login):
@@ -181,7 +194,7 @@ import { dataHome, homeOf, xdgBase } from "./homes.js";
 type Render = typeof Renderer;
 
 export const PLUGIN_USAGE = [
-  "usage: qcr plugin install --to <host|all> [--project] [--json]",
+  "usage: qcr plugin install --to <host|all> [--engine <pi|host>] [--project] [--json]",
   "       qcr plugin update [--json]",
   "       qcr plugin uninstall --from <host|all> [--json]",
 ].join("\n");
@@ -269,6 +282,9 @@ interface Ctx {
   version: string;
   /** `<data home>/plugins`, or a host profile's folder under it. */
   root: string;
+  /** `--engine` of this run: the host itself, or pi. Absent: what is
+   * remembered. */
+  engine?: string;
 }
 
 /** One host the installer can point at a render. */
@@ -437,21 +453,75 @@ function askList(ctx: Ctx, exe: string, args: readonly string[]): unknown[] | nu
   return Array.isArray(v) ? v : null;
 }
 
+/** The engine a host's reviews run on when it is not the host itself. */
+const PI = "pi";
+
+/** Where the choice of `host`'s engine is remembered: beside its renders, so
+ * `tidy` never deletes it with one. No file is pi. */
+const enginePath = (ctx: Ctx, host: string): string => join(ctx.root, `${host}.engine.json`);
+
+/** Do `host`'s reviews run on the host itself: what this run asked for, else
+ * what an earlier install chose. A choice that cannot be read throws, since
+ * either guess could move the person's reviews to another login. */
+function onOwnEngine(ctx: Ctx, host: string): boolean {
+  if (ctx.engine !== undefined) return ctx.engine === host;
+  const p = enginePath(ctx, host);
+  if (!existsSync(p)) return false;
+  let v: unknown;
+  try {
+    v = JSON.parse(readFileSync(p, "utf8")) as unknown;
+  } catch {
+    v = null;
+  }
+  const engine = isRecord(v) ? v["engine"] : undefined;
+  if (engine === PI) return false;
+  if (engine === host && ctx.render.ENGINE_HOSTS.some((h) => h === host)) return true;
+  throw new Error(
+    `${p} does not say which login reviews run on in a way qcr plugin can read; choose again with \`qcr plugin install --to ${host} --engine <pi|${host}>\``,
+  );
+}
+
+/** Keep the choice this run made, once its render is written. */
+function rememberEngine(ctx: Ctx, host: string): void {
+  if (ctx.engine === undefined) return;
+  if (ctx.engine === PI) rmSync(enginePath(ctx, host), { force: true });
+  else writeFileSync(enginePath(ctx, host), `${JSON.stringify({ engine: ctx.engine })}\n`);
+}
+
+/** What an install or update that renders for the host's own engine adds to
+ * the summary. */
+function engineNotes(ctx: Ctx, host: string): string[] {
+  const id = ctx.render.HOSTS.find((h) => h === host);
+  if (id === undefined || !onOwnEngine(ctx, host)) return [];
+  return [
+    `Reviews and scans run on ${ctx.render.HOST_NAMES[id]} itself, on the login you have there. Run ${ctx.render.invokeSpelling(host, "setup")} first: it checks that ${ctx.render.HOST_NAMES[id]} is new enough and signed in, which this install did not.`,
+  ];
+}
+
+/** The files of `host`'s render at this release. */
+const filesFor = (ctx: Ctx, host: string): Renderer.Rendered =>
+  ctx.render.render(ctx.source, host, {
+    version: ctx.version,
+    contract: ctx.render.TEMPLATE_CONTRACT,
+    engine: onOwnEngine(ctx, host),
+  });
+
 /** `host`'s render at this release, written when it is missing or differs:
  * the folder's path. A folder that already equals the render is kept, so a
  * host loading it in place never sees it vanish. */
 function renderFor(ctx: Ctx, host: string): string {
-  const files = ctx.render.render(ctx.source, host, {
-    version: ctx.version,
-    contract: ctx.render.TEMPLATE_CONTRACT,
-  });
+  const files = filesFor(ctx, host);
   const dir = join(ctx.root, host, ctx.version);
-  if (existsSync(dir) && ctx.render.renderedDiff(files, dir).length === 0) return dir;
-  const tmp = join(ctx.root, host, `.${ctx.version}.tmp-${process.pid}`);
-  rmSync(tmp, { recursive: true, force: true });
-  ctx.render.writeRendered(files, tmp);
-  rmSync(dir, { recursive: true, force: true });
-  renameSync(tmp, dir);
+  if (!existsSync(dir) || ctx.render.renderedDiff(files, dir).length > 0) {
+    const tmp = join(ctx.root, host, `.${ctx.version}.tmp-${process.pid}`);
+    rmSync(tmp, { recursive: true, force: true });
+    ctx.render.writeRendered(files, tmp);
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(tmp, dir);
+  }
+  // The host may load this folder already, so the choice is on record as soon
+  // as the folder holds it, whatever the host's own verb then answers.
+  rememberEngine(ctx, host);
   return dir;
 }
 
@@ -476,6 +546,15 @@ function tidy(
     rmSync(p, { recursive: true, force: true });
     removed.push(p);
   }
+  return removed;
+}
+
+/** Everything of `host` that is the installer's, gone: its renders and the
+ * remembered engine. The deleted renders. */
+function forget(ctx: Ctx, host: string): string[] {
+  const removed = tidy(ctx, host, null);
+  rmSync(join(ctx.root, host), { recursive: true, force: true });
+  rmSync(enginePath(ctx, host), { force: true });
   return removed;
 }
 
@@ -512,6 +591,53 @@ const LEGACY_CLAUDE_MARKETPLACE = "quickreview";
 /** What a `--project` install into Claude Code tells the person. */
 const LOCAL_NOTE =
   "Installed for you in this repository only (.claude/settings.local.json, which git ignores): the plugin loads from this machine's own render, so a teammate runs the same install in their clone.";
+
+/** The host's name and the login this run chose for its reviews, as a person
+ * reads them; null when it chose none. */
+function chosenLogin(ctx: Ctx, host: string): { name: string; login: string } | null {
+  const id = ctx.render.HOSTS.find((h) => h === host);
+  if (id === undefined || ctx.engine === undefined) return null;
+  const name = ctx.render.HOST_NAMES[id];
+  return { name, login: ctx.engine === PI ? `${PI}'s login` : `${name} itself` };
+}
+
+/** What an install that chose the engine and then failed tells of the choice:
+ * it stands all the same. An install that is there at this release (`loaded`,
+ * the version of the one that answers here) loads the folder that was written
+ * before the host was asked, so "failed" alone would leave its reviews on
+ * another login unsaid. */
+function choiceStands(ctx: Ctx, host: string, loaded: string | null | undefined): string[] {
+  const chosen = chosenLogin(ctx, host);
+  if (chosen === null) return [];
+  const when =
+    loaded === ctx.version
+      ? `reviews and scans here run on ${chosen.login} from now on`
+      : "the next install or update takes it";
+  return [`The choice of login is saved all the same: ${when}.`];
+}
+
+/** What an install that chose the engine tells of the profile's `others`, the
+ * installs it did not name: they follow the choice, since the render is one for
+ * all of them. Those at this release load it already; one at another release
+ * does after its next update. */
+function othersFollow(
+  ctx: Ctx,
+  host: string,
+  others: readonly { version: string | null }[],
+): string[] {
+  const chosen = chosenLogin(ctx, host);
+  if (chosen === null || others.length === 0) return [];
+  const { name, login } = chosen;
+  const when = [
+    ...(others.some((e) => e.version === ctx.version) ? ["from now on"] : []),
+    ...(others.some((e) => e.version !== ctx.version)
+      ? ["where another release is installed, after its next `qcr plugin update`"]
+      : []),
+  ];
+  return [
+    `This choice of login holds for every install of QuickReview in this ${name} profile, not for this one alone. Reviews and scans there run on ${login} too: ${when.join("; ")}.`,
+  ];
+}
 
 /** Claude Code: a local marketplace pointed at the render, the plugin
  * installed from it (the module header has what the probe showed). */
@@ -591,28 +717,38 @@ function claudeInstaller(): HostInstaller {
       // `--project` is this person in this repository: see the module header
       const scope = asked === "project" ? "local" : "user";
       if (scope === "local") notes.unshift(LOCAL_NOTE);
-      const here = real(ctx.deps.cwd);
-      const prior = before.find(
-        (e) =>
-          e.scope === scope &&
-          (scope === "user" || (e.projectPath !== null && real(e.projectPath) === here)),
-      );
+      const cwd = real(ctx.deps.cwd);
+      const isHere = (e: Entry): boolean => e.projectPath !== null && real(e.projectPath) === cwd;
+      const prior = before.find((e) => e.scope === scope && (scope === "user" || isHere(e)));
+      const others = before.filter((e) => e !== prior);
       const dir = renderFor(ctx, host);
+      // The installs load that folder by now, so a failure from here on says
+      // which login they run on: the one that answers in this repository, its own
+      // before the user's and whichever this run named, and then the rest.
+      const answers = before.find(isHere) ?? before.find((e) => e.scope === "user");
+      const rest = before.filter((e) => e !== prior || e !== answers);
+      const moved = ctx.engine !== undefined && before.some((e) => e.version === ctx.version);
+      const failed = (why: HostAnswer, scopes: string[] = []): PluginRow =>
+        row(host, "failed", why.message, {
+          dir,
+          scopes,
+          reload: moved ? reload : null,
+          notes: [...choiceStands(ctx, host, answers?.version), ...othersFollow(ctx, host, rest)],
+        });
       const pointed = point(ctx, exe, dir);
-      if (!pointed.ok) return row(host, "failed", pointed.message, { dir });
+      if (!pointed.ok) return failed(pointed);
       const inst = ask(ctx, exe, ["plugin", "install", id(ctx.render), "-s", scope, "--json"]);
-      if (!inst.ok) return row(host, "failed", inst.message, { dir, scopes: [scope] });
+      if (!inst.ok) return failed(inst, [scope]);
       let detail = inst.message;
       if (prior !== undefined && prior.version !== ctx.version) {
         const up = ask(ctx, exe, ["plugin", "update", id(ctx.render), "-s", scope, "--json"]);
-        if (!up.ok) return row(host, "failed", up.message, { dir, scopes: [scope] });
+        if (!up.ok) return failed(up, [scope]);
         detail = up.message;
       }
       const updated = prior !== undefined && prior.version !== ctx.version;
       // Every other scope's install this one left alone still loads the
       // render of its own release, so that render stays (an update moves
       // them all); one whose release is unknown keeps every render.
-      const others = before.filter((e) => e !== prior);
       const keep = others.some((e) => e.version === null)
         ? undefined
         : [dir, ...others.map((e) => join(ctx.root, host, e.version!))];
@@ -623,7 +759,7 @@ function claudeInstaller(): HostInstaller {
         invoke: invokeOf(ctx, host),
         reload,
         removed: tidy(ctx, host, keep),
-        notes,
+        notes: [...engineNotes(ctx, host), ...othersFollow(ctx, host, others), ...notes],
       });
     },
     update(ctx, exe) {
@@ -654,7 +790,7 @@ function claudeInstaller(): HostInstaller {
         invoke: invokeOf(ctx, host),
         reload,
         removed: tidy(ctx, host, dir),
-        notes,
+        notes: [...engineNotes(ctx, host), ...notes],
       });
     },
     uninstall(ctx, exe) {
@@ -686,8 +822,7 @@ function claudeInstaller(): HostInstaller {
           return row(host, "failed", gone.message, { scopes: found.map((e) => e.scope) });
         said.push(gone.message);
       }
-      const removed = tidy(ctx, host, null);
-      rmSync(join(ctx.root, host), { recursive: true, force: true });
+      const removed = forget(ctx, host);
       if (found.length === 0 && declared === null && removed.length === 0)
         return row(host, "skipped", "QuickReview is not installed here");
       return row(host, "removed", said.join(" "), {
@@ -715,6 +850,7 @@ function landed(
     invoke: invokeOf(ctx, h.host),
     reload: h.reload,
     removed: tidy(ctx, h.host, dir),
+    notes: engineNotes(ctx, h.host),
   });
 }
 
@@ -880,8 +1016,7 @@ function marketplaceInstaller(m: MarketplaceHost): HostInstaller {
         if (!gone.ok) return row(host, "failed", gone.message, { scopes });
         said.push(gone.message);
       }
-      const removed = tidy(ctx, host, null);
-      rmSync(join(ctx.root, host), { recursive: true, force: true });
+      const removed = forget(ctx, host);
       if (found === null && declared === null && removed.length === 0)
         return row(host, "skipped", "QuickReview is not installed here");
       return row(host, "removed", said.filter((s) => s !== "").join(" ") || `${id(ctx)} removed`, {
@@ -1083,8 +1218,7 @@ function folderInstaller(f: FolderHost): HostInstaller {
         if (!un.ok) return row(host, "failed", un.message, { scopes: ["user"] });
         said = un.message;
       }
-      const removed = tidy(ctx, host, null);
-      rmSync(join(ctx.root, host), { recursive: true, force: true });
+      const removed = forget(ctx, host);
       if (found === null && removed.length === 0)
         return row(host, "skipped", "QuickReview is not installed here");
       return row(host, "removed", said, {
@@ -1294,12 +1428,7 @@ function copyInstaller(c: CopyHost): HostInstaller {
   /** Copy this release's render over `before`'s copy: the row. */
   const land = (ctx: Ctx, before: CopyRecord | null, outcome: PluginOutcome): PluginRow => {
     const to = c.to(ctx.deps.env);
-    const rels = Object.keys(
-      ctx.render.render(ctx.source, host, {
-        version: ctx.version,
-        contract: ctx.render.TEMPLATE_CONTRACT,
-      }),
-    )
+    const rels = Object.keys(filesFor(ctx, host))
       .filter((p) => p.startsWith(c.from))
       .map((p) => ({ path: p, rel: `${c.into}${p.slice(c.from.length)}` }));
     const ownFiles = new Set(before?.files ?? []);
@@ -1356,13 +1485,13 @@ function copyInstaller(c: CopyHost): HostInstaller {
       invoke: invokeOf(ctx, host),
       reload: c.reload,
       removed: tidy(ctx, host, dir),
+      notes: engineNotes(ctx, host),
     });
   };
   /** Everything the copy and the installer wrote for this host, gone. */
   const clear = (ctx: Ctx, r: CopyRecord | null): { files: string[]; renders: string[] } => {
     const files = r === null ? [] : unwrite(r.files, r.dirs);
-    const renders = tidy(ctx, host, null);
-    rmSync(join(ctx.root, host), { recursive: true, force: true });
+    const renders = forget(ctx, host);
     rmSync(recordPath(ctx), { force: true });
     return { files, renders };
   };
@@ -1484,14 +1613,18 @@ interface Parsed {
    * found prints the one "no coding-agent CLI found" line)? */
   named: boolean;
   project: boolean;
+  /** `--engine`, checked: the named host's own id, or pi. */
+  engine?: string;
 }
 
-function parse(args: readonly string[]): Parsed | string {
+/** `engineHosts`: the hosts that can run the reviews themselves. */
+function parse(args: readonly string[], engineHosts: readonly string[]): Parsed | string {
   const [verb, ...rest] = args;
   if (verb !== "install" && verb !== "update" && verb !== "uninstall")
     return verb === undefined ? "a verb is needed" : `unknown verb ${JSON.stringify(verb)}`;
   const flag = verb === "install" ? "--to" : verb === "uninstall" ? "--from" : null;
   let target: string | undefined;
+  let engine: string | undefined;
   let project = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
@@ -1499,17 +1632,29 @@ function parse(args: readonly string[]): Parsed | string {
       if (target !== undefined) return `${flag} is given twice`;
       target = a === flag ? rest[++i] : a.slice(flag.length + 1);
       if (target === undefined || target === "") return `${flag} needs a host`;
+    } else if (verb === "install" && (a === "--engine" || a.startsWith("--engine="))) {
+      if (engine !== undefined) return "--engine is given twice";
+      engine = a === "--engine" ? rest[++i] : a.slice("--engine=".length);
+      if (engine === undefined || engine === "") return "--engine needs pi or the host's own name";
     } else if (a === "--project" && verb === "install") project = true;
     else return `${verb} does not take ${JSON.stringify(a)}`;
   }
   if (flag !== null && target === undefined)
     return `${verb} needs ${flag} <${[...PLUGIN_HOSTS, "all"].join("|")}>`;
+  const own = engineHosts.join(", ");
+  if (engine !== undefined && target === "all")
+    return `--engine chooses for one host: name it with --to (${own} can run reviews on its own login)`;
   if (target === undefined || target === "all")
     return { verb, hosts: INSTALLERS, named: false, project };
   const one = INSTALLERS.find((i) => i.host === target);
   if (one === undefined)
     return `${JSON.stringify(target)} is not a host qcr plugin installs into (${[...PLUGIN_HOSTS, "all"].join(", ")})`;
-  return { verb, hosts: [one], named: true, project };
+  if (engine === undefined) return { verb, hosts: [one], named: true, project };
+  if (!engineHosts.includes(one.host))
+    return `${one.label} cannot run reviews on its own login, so it takes no --engine (${own} can)`;
+  if (engine !== PI && engine !== one.host)
+    return `--engine ${JSON.stringify(engine)}: ${one.label} runs reviews on ${PI} or on ${one.host}`;
+  return { verb, hosts: [one], named: true, project, engine };
 }
 
 function summary(rows: readonly PluginRow[], label: (h: string) => string): string[] {
@@ -1542,21 +1687,22 @@ export async function cmdPlugin(
     deps.out(`hosts: ${PLUGIN_HOSTS.join(", ")}`);
     return 0;
   }
-  const p = parse(args);
+  const render = (await import(
+    pathToFileURL(join(deps.pkgRoot, "plugins", "qcr", "render.mjs")).href
+  )) as Render;
+  const p = parse(args, render.ENGINE_HOSTS);
   if (typeof p === "string") {
     if (json) deps.out(JSON.stringify({ error: `qcr plugin: ${p}` }));
     else deps.err(`qcr plugin: ${p}\n${PLUGIN_USAGE}`);
     return 2;
   }
-  const render = (await import(
-    pathToFileURL(join(deps.pkgRoot, "plugins", "qcr", "render.mjs")).href
-  )) as Render;
   const ctx: Ctx = {
     deps,
     render,
     source: render.loadSource(),
     version: render.packageVersion(),
     root: join(dataHome(deps.env), "plugins"),
+    ...(p.engine !== undefined ? { engine: p.engine } : {}),
   };
   const rows: PluginRow[] = [];
   /** The hosts not found here. */

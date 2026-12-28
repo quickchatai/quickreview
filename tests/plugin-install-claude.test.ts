@@ -11,8 +11,9 @@
 // the only folder any argv names; user scope, and `--project` as Claude
 // Code's local scope; the Docker-era plugin named for removal; a re-install; an
 // update that re-points every scope and deletes the older render; an
-// uninstall through Claude Code's own verbs; a failing claude; a claude not
-// on PATH; and the usage errors, which run nothing.
+// uninstall through Claude Code's own verbs; whose login the reviews run on,
+// chosen with --engine and kept until chosen again; a failing claude; a claude
+// not on PATH; and the usage errors, which run nothing.
 import {
   existsSync,
   mkdirSync,
@@ -191,8 +192,12 @@ const argvs = (): string[] => calls().map((c) => c.argv.join(" "));
 const fakeState = (): FakeState =>
   JSON.parse(readFileSync(process.env.FAKE_CLAUDE_STATE!, "utf8")) as FakeState;
 const renderDir = (version = VERSION): string => join(data, "qcr", "plugins", "claude", version);
-const claudeRender = (version = VERSION) =>
-  render(loadSource(), "claude", { version, contract: TEMPLATE_CONTRACT });
+const claudeRender = (version = VERSION, engine = false) =>
+  render(loadSource(), "claude", { version, contract: TEMPLATE_CONTRACT, engine });
+/** The folder's text that a review call stands in, where the engine shows. */
+const reviewSkill = (folder: string): string =>
+  readFileSync(join(folder, "qcr", "skills", "review", "SKILL.md"), "utf8");
+const choicePath = (): string => join(data, "qcr", "plugins", "claude.engine.json");
 
 /** Run the bin; its exit code, with the logs cleared for the next run. */
 async function qcr(...argv: string[]): Promise<number> {
@@ -256,7 +261,7 @@ describe("qcr plugin install --to claude", () => {
     expect(fakeState().installs).toEqual([{ id: ID, version: VERSION, scope: "user" }]);
     const said = out.join("\n");
     expect(said).toMatch(/^Claude Code: installed at user scope, release /);
-    expect(said).toContain("/qcr:review, /qcr:scan or /qcr:setup");
+    expect(said).toContain("/qcr:review, /qcr:scan, /qcr:setup or /qcr:selfimprove");
     expect(said).toContain("/reload-plugins");
   });
 
@@ -275,7 +280,7 @@ describe("qcr plugin install --to claude", () => {
         scopes: ["local"],
         version: VERSION,
         dir: renderDir(),
-        invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup"],
+        invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup", "/qcr:selfimprove"],
       }),
     ]);
     expect(rows[0]!.notes.join(" ")).toContain(".claude/settings.local.json");
@@ -501,6 +506,326 @@ describe("Claude Code profiles (CLAUDE_CONFIG_DIR)", () => {
   });
 });
 
+// Which login a person's reviews run on is their choice, and an update must
+// not move it: one login is a plan, the other may be billed.
+describe("--engine: whose login the reviews run on", () => {
+  // MUTATION: leave `engine` out of filesFor's render call — the skills name no
+  // engine and this fails.
+  it("installs skills that run the reviews on Claude Code itself, and says to run setup first", async () => {
+    const { code, rows } = await qcrJson(
+      "plugin",
+      "install",
+      "--to",
+      "claude",
+      "--engine",
+      "claude",
+    );
+    expect(code).toBe(0);
+    expect(renderedDiff(claudeRender(VERSION, true), renderDir())).toEqual([]);
+    expect(reviewSkill(renderDir())).toContain("--engine claude");
+    expect(JSON.parse(readFileSync(choicePath(), "utf8"))).toEqual({ engine: "claude" });
+    expect(rows[0]!.notes).toHaveLength(1);
+    expect(rows[0]!.notes[0]).toMatch(
+      /^Reviews and scans run on Claude Code itself, on the login you have there\. Run \/qcr:setup first: /,
+    );
+    // Claude Code itself is told of no engine: its plugin verbs know none
+    expect(argvs().filter((a) => a.includes("engine"))).toEqual([]);
+  });
+
+  it("leaves the reviews on pi without the flag, and writes no choice down", async () => {
+    expect(await qcr("plugin", "install", "--to", "claude")).toBe(0);
+    expect(renderedDiff(claudeRender(), renderDir())).toEqual([]);
+    expect(reviewSkill(renderDir())).not.toContain("--engine");
+    expect(existsSync(choicePath())).toBe(false);
+  });
+
+  // MUTATION: drop the read of the remembered choice from onOwnEngine — the
+  // update renders for pi, moves the reviews to another login, and this fails.
+  it("an update and a plain re-install keep the choice, and say it again", async () => {
+    olderInstall("1.0.0", ["user"]);
+    writeFileSync(choicePath(), JSON.stringify({ engine: "claude" }));
+    const updated = await qcrJson("plugin", "update");
+    const row = updated.rows.find((r) => r.host === "claude")!;
+    expect(row).toEqual(expect.objectContaining({ outcome: "updated", version: VERSION }));
+    expect(row.notes.join(" ")).toContain("Reviews and scans run on Claude Code itself");
+    expect(renderedDiff(claudeRender(VERSION, true), renderDir())).toEqual([]);
+
+    const again = await qcrJson("plugin", "install", "--to", "claude");
+    expect(again.rows[0]!.notes.join(" ")).toContain("Reviews and scans run on Claude Code itself");
+    expect(renderedDiff(claudeRender(VERSION, true), renderDir())).toEqual([]);
+    expect(JSON.parse(readFileSync(choicePath(), "utf8"))).toEqual({ engine: "claude" });
+  });
+
+  // The release is the same one, so nothing but the render's text says that
+  // the folder must be written again.
+  // MUTATION: keep the folder in renderFor whenever it exists — the skills
+  // still name Claude Code's engine and this fails.
+  it("--engine pi goes back to pi at the same release, and updates stay there", async () => {
+    expect(await qcr("plugin", "install", "--to", "claude", "--engine=claude")).toBe(0);
+    const { code, rows } = await qcrJson("plugin", "install", "--to", "claude", "--engine", "pi");
+    expect(code).toBe(0);
+    expect(rows[0]!.notes).toEqual([]);
+    expect(renderedDiff(claudeRender(), renderDir())).toEqual([]);
+    expect(existsSync(choicePath())).toBe(false);
+    expect((await qcrJson("plugin", "update")).code).toBe(0);
+    expect(renderedDiff(claudeRender(), renderDir())).toEqual([]);
+  });
+
+  // The render is one for all of a profile's installs, so a choice made for one
+  // repository moves the reviews of every other to that login as well.
+  // MUTATION: return [] from othersFollow — a `--project` install reads as if
+  // this repository alone had changed, and this fails.
+  // MUTATION: leave `--engine pi` out of othersFollow — reviews elsewhere go
+  // from a plan to pi's login unsaid, and this fails.
+  it("a choice made for one repository says that every other install follows it", async () => {
+    expect(await qcr("plugin", "install", "--to", "claude")).toBe(0);
+    process.chdir(project);
+    const args = ["plugin", "install", "--to", "claude", "--project", "--engine"];
+    const follow = /holds for every install of QuickReview in this Claude Code profile, not for/;
+    for (const [engine, login] of [
+      ["claude", "run on Claude Code itself too: from now on."],
+      ["pi", "run on pi's login too: from now on."],
+    ] as const) {
+      const { code, rows } = await qcrJson(...args, engine);
+      expect(code).toBe(0);
+      expect(rows[0]!.dir).toBe(renderDir());
+      const said = rows[0]!.notes.filter((n) => follow.test(n));
+      expect(said, engine).toHaveLength(1);
+      expect(said[0]).toContain(login);
+      // the note is true: the folder the user scope loads has changed
+      expect(renderedDiff(claudeRender(VERSION, engine === "claude"), renderDir())).toEqual([]);
+    }
+    // an install that chooses nothing moves nobody
+    const plain = await qcrJson("plugin", "install", "--to", "claude", "--project");
+    expect(plain.rows[0]!.notes.filter((n) => follow.test(n))).toEqual([]);
+  });
+
+  it("an install left on an older release follows the choice at its next update", async () => {
+    const old = olderInstall("1.0.0", ["user"]);
+    process.chdir(project);
+    const { rows } = await qcrJson(
+      "plugin",
+      "install",
+      "--to",
+      "claude",
+      "--project",
+      "--engine",
+      "claude",
+    );
+    expect(rows[0]!.notes.join(" ")).toContain(
+      "run on Claude Code itself too: where another release is installed, after its next `qcr plugin update`.",
+    );
+    expect(renderedDiff(claudeRender("1.0.0"), old)).toEqual([]);
+    expect((await qcrJson("plugin", "update")).code).toBe(0);
+    expect(fakeState().installs.map((e) => e.version)).toEqual([VERSION, VERSION]);
+    expect(reviewSkill(renderDir())).toContain("--engine claude");
+  });
+
+  // The folder is written before claude is asked, so the others have moved
+  // whatever claude then answers.
+  // MUTATION: leave othersFollow off a failed row — this fails.
+  it.each(["marketplace add", "install"])(
+    "a failing %s still says that the others follow",
+    async (verb) => {
+      expect(await qcr("plugin", "install", "--to", "claude")).toBe(0);
+      process.chdir(project);
+      process.env.FAKE_CLAUDE_FAIL = verb;
+      expect(
+        await qcr("plugin", "install", "--to", "claude", "--project", "--engine", "claude"),
+      ).toBe(1);
+      expect(out[0]).toMatch(/^Claude Code: failed: the fake claude was told to fail/);
+      expect(out.join("\n")).toContain("run on Claude Code itself too: from now on.");
+      expect(reviewSkill(renderDir())).toContain("--engine claude");
+    },
+  );
+
+  // One install is the usual case, and it has loaded the folder just as well. A
+  // session that is open still runs the skills it read at its start.
+  // MUTATION: return [] from choiceStands — the row says "failed" alone while the
+  // reviews have gone to the other login, and this fails.
+  // MUTATION: leave `reload` off a failed row — "from now on" is not true of the
+  // session the person has open, and this fails.
+  it.each([
+    ["marketplace add", "claude", "Claude Code itself"],
+    ["install", "pi", "pi's login"],
+  ])(
+    "a failing %s with --engine %s says which login the reviews run on",
+    async (verb, to, login) => {
+      const from = to === "pi" ? "claude" : "pi";
+      const args = ["plugin", "install", "--to", "claude"];
+      expect(await qcr(...args, "--engine", from)).toBe(0);
+      process.env.FAKE_CLAUDE_FAIL = verb;
+      const { code, rows } = await qcrJson(...args, "--engine", to);
+      expect(code).toBe(1);
+      expect(rows[0]!.notes).toEqual([
+        `The choice of login is saved all the same: reviews and scans here run on ${login} from now on.`,
+      ]);
+      expect(rows[0]!.reload).toMatch(/^restart Claude Code, or run \/reload-plugins/);
+      expect(renderedDiff(claudeRender(VERSION, to === "claude"), renderDir())).toEqual([]);
+      // an install that chooses nothing has nothing to say of it
+      expect((await qcrJson(...args)).rows[0]).toMatchObject({ notes: [], reload: null });
+    },
+  );
+
+  // What runs here is the repository's own install, or else the user's, whichever
+  // of them the failed run named; every other install is named for itself.
+  // MUTATION: look only at the install at the named scope (`prior`) — a `--project`
+  // choice reads as put off although the user's install took it here, and this fails.
+  // MUTATION: drop `|| e !== answers` — the user's install has moved to another
+  // login unsaid while this repository's own waits for an update, and this fails.
+  const HERE_NOW = "reviews and scans here run on pi's login from now on.";
+  const LATER = "the next install or update takes it.";
+  const NEXT = "where another release is installed, after its next `qcr plugin update`.";
+  it.each<[string, string[], Array<["user" | "local", string]>, string, string]>([
+    ["the user's alone", ["--project"], [["user", VERSION]], HERE_NOW, "from now on."],
+    [
+      "an older one of its own",
+      ["--project"],
+      [
+        ["user", VERSION],
+        ["local", "1.0.0"],
+      ],
+      LATER,
+      "from now on.",
+    ],
+    [
+      "an older one of its own, not named",
+      [],
+      [
+        ["user", VERSION],
+        ["local", "1.0.0"],
+      ],
+      LATER,
+      `from now on; ${NEXT}`,
+    ],
+    [
+      "one of its own beside the user's older one",
+      [],
+      [
+        ["user", "1.0.0"],
+        ["local", VERSION],
+      ],
+      HERE_NOW,
+      `from now on; ${NEXT}`,
+    ],
+  ])(
+    "a failed choice in a repository with %s says which login it runs on",
+    async (_what, flags, installs, here, elsewhere) => {
+      const args = ["plugin", "install", "--to", "claude"];
+      expect(await qcr(...args, "--engine", "claude")).toBe(0);
+      const state = fakeState();
+      state.installs = installs.map(([scope, version]) => ({
+        id: ID,
+        version,
+        scope,
+        ...(scope === "local" ? { projectPath: project } : {}),
+      }));
+      writeFileSync(process.env.FAKE_CLAUDE_STATE!, JSON.stringify(state));
+      process.chdir(project);
+      process.env.FAKE_CLAUDE_FAIL = "marketplace add";
+      const { code, rows } = await qcrJson(...args, ...flags, "--engine", "pi");
+      expect(code).toBe(1);
+      expect(rows[0]!.notes).toEqual([
+        `The choice of login is saved all the same: ${here}`,
+        `This choice of login holds for every install of QuickReview in this Claude Code profile, not for this one alone. Reviews and scans there run on pi's login too: ${elsewhere}`,
+      ]);
+      expect(rows[0]!.reload).not.toBeNull();
+      // the notes are true: this release's folder is back on pi
+      expect(renderedDiff(claudeRender(), renderDir())).toEqual([]);
+    },
+  );
+
+  // The install that is there loads its own release's folder, which no choice
+  // has touched.
+  // MUTATION: say the first sentence whatever the release is — this fails.
+  it.each<[string, "user"[]]>([
+    ["marketplace add", []],
+    ["update", ["user"]],
+  ])(
+    "a failing %s where this release is not installed says the choice is kept",
+    async (verb, at) => {
+      if (at.length > 0) olderInstall("1.0.0", at);
+      process.env.FAKE_CLAUDE_FAIL = verb;
+      const args = ["plugin", "install", "--to", "claude", "--engine", "claude"];
+      const { code, rows } = await qcrJson(...args);
+      expect(code).toBe(1);
+      expect(rows[0]!.notes).toEqual([
+        "The choice of login is saved all the same: the next install or update takes it.",
+      ]);
+      // nothing that is installed has changed, so there is nothing to pick up
+      expect(rows[0]!.reload).toBeNull();
+      expect(JSON.parse(readFileSync(choicePath(), "utf8"))).toEqual({ engine: "claude" });
+    },
+  );
+
+  // MUTATION: drop the engine file from forget — the next plain install runs
+  // on Claude Code's login unasked, and this fails.
+  it("an uninstall forgets the choice", async () => {
+    expect(await qcr("plugin", "install", "--to", "claude", "--engine", "claude")).toBe(0);
+    expect(await qcr("plugin", "uninstall", "--from", "claude")).toBe(0);
+    expect(existsSync(choicePath())).toBe(false);
+    expect(readdirSync(join(data, "qcr", "plugins"))).toEqual([]);
+    expect(await qcr("plugin", "install", "--to", "claude")).toBe(0);
+    expect(reviewSkill(renderDir())).not.toContain("--engine");
+  });
+
+  // MUTATION: keep the choice under `ctx.deps`'s data home whatever the
+  // profile — the default profile's reviews follow profile B's and this fails.
+  it("a Claude Code profile keeps its own choice", async () => {
+    expect(await qcr("plugin", "install", "--to", "claude")).toBe(0);
+    const stateA = process.env.FAKE_CLAUDE_STATE!;
+    process.env.CLAUDE_CONFIG_DIR = join(dir, "profile-b");
+    process.env.FAKE_CLAUDE_STATE = join(dir, "claude-state-b.json");
+    const b = await qcrJson("plugin", "install", "--to", "claude", "--engine", "claude");
+    expect(reviewSkill(b.rows[0]!.dir!)).toContain("--engine claude");
+    expect(existsSync(choicePath())).toBe(false);
+
+    delete process.env.CLAUDE_CONFIG_DIR;
+    process.env.FAKE_CLAUDE_STATE = stateA;
+    const a = await qcrJson("plugin", "update");
+    expect(a.rows.find((r) => r.host === "claude")!.notes).toEqual([]);
+    expect(renderedDiff(claudeRender(), renderDir())).toEqual([]);
+  });
+
+  // Either guess could move the reviews to another login, so it asks.
+  // MUTATION: return false from onOwnEngine when the file is no JSON — the
+  // update goes to pi unasked and this fails.
+  it.each(["{", "[]", '{"engine":"codex"}', '{"engine":7}'])(
+    "a remembered choice of %s fails the row and changes nothing",
+    async (text) => {
+      const old = olderInstall("1.0.0", ["user"]);
+      writeFileSync(choicePath(), text);
+      const { code, rows } = await qcrJson("plugin", "update");
+      expect(code).toBe(1);
+      const row = rows.find((r) => r.host === "claude")!;
+      expect(row.outcome).toBe("failed");
+      expect(row.detail).toContain("`qcr plugin install --to claude --engine <pi|claude>`");
+      expect(fakeState().marketplace?.path).toBe(old);
+      expect(fakeState().installs.map((e) => e.version)).toEqual(["1.0.0"]);
+      expect(existsSync(old)).toBe(true);
+      // choosing again is the way out
+      const chosen = await qcrJson("plugin", "install", "--to", "claude", "--engine", "claude");
+      expect(chosen.code).toBe(0);
+      expect(JSON.parse(readFileSync(choicePath(), "utf8"))).toEqual({ engine: "claude" });
+    },
+  );
+
+  it.each([
+    [["--to", "all", "--engine", "claude"], /name it with --to \(claude can run reviews/],
+    [
+      ["--to", "codex", "--engine", "codex"],
+      /Codex cannot run reviews on its own login.*\(claude can\)/,
+    ],
+    [
+      ["--to", "claude", "--engine", "codex"],
+      /"codex": Claude Code runs reviews on pi or on claude/,
+    ],
+  ])("install %j says what it can do instead", async (args, why) => {
+    expect(await qcr("plugin", "install", ...args)).toBe(2);
+    expect(err[0]).toMatch(why);
+  });
+});
+
 describe("when claude fails or is missing", () => {
   // MUTATION: ignore the install's exit code — the row says installed and
   // this fails.
@@ -555,6 +880,16 @@ describe("usage", () => {
     [["update", "--project"]],
     [["uninstall"]],
     [["uninstall", "--from", "claude", "--project"]],
+    [["install", "--to", "claude", "--engine"]],
+    [["install", "--to", "claude", "--engine="]],
+    [["install", "--to", "claude", "--engine", "pi", "--engine", "claude"]],
+    [["install", "--to", "claude", "--engine", "codex"]],
+    [["install", "--to", "claude", "--engine", "haiku"]],
+    [["install", "--to", "all", "--engine", "claude"]],
+    [["install", "--to", "codex", "--engine", "codex"]],
+    [["install", "--to", "codex", "--engine", "pi"]],
+    [["update", "--engine", "claude"]],
+    [["uninstall", "--from", "claude", "--engine", "pi"]],
   ])("qcr plugin %j is a usage error that runs nothing", async (args) => {
     expect(await qcr("plugin", ...args)).toBe(2);
     expect(err.join("\n")).toMatch(/^qcr plugin: [\s\S]*usage: qcr plugin install/);
