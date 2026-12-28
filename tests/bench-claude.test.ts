@@ -1,8 +1,7 @@
 // The Claude Code arm of the AACR benchmark (src/bench/claudecode.ts,
-// bench/aacr/claude_driver.py, `bench.sh --arm claude`). The no-Claude-Code rule
-// forbids spawning `claude`, with one exception:
-// Claude Code as a BENCHMARKED REVIEWER inside the locked-down bench/aacr
-// sandbox only. What is pinned here:
+// bench/aacr/claude_driver.py, `bench.sh --arm claude`): Claude Code as a
+// BENCHMARKED REVIEWER, inside the locked-down bench/aacr sandbox only. What is
+// pinned here:
 //   1. the argv the harness's reviewers/claude.py runs, checked flag for flag
 //      (the fixture is the argv the pinned runner produced in the image);
 //   2. the credential: its own env-file, exactly one of the two variables, no
@@ -10,8 +9,10 @@
 //   3. the harness's result file read the way its scorer reads it, and an auth
 //      failure (which Claude Code reports with exit 0) never read as a review;
 //   4. nothing reads or mounts the host's ~/.claude;
-//   5. THE FENCE: no host-side code path spawns `claude` — the only route to it
-//      is in-container.sh → cli claude-review → claude_driver.py → the harness.
+//   5. THE FENCES: who may start `claude` at all. On a person's machine that is
+//      an engine they named (docs/adr/0003-cli-engines.md) and `qcr plugin`, which
+//      runs Claude Code's own plugin verbs. The benchmark's only route to it is
+//      in-container.sh → cli claude-review → claude_driver.py → the harness.
 // Everything runs against stubs: no container, no model, no `claude` binary.
 import { describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -58,6 +59,7 @@ import {
 } from "../src/bench/claudecode.js";
 import { reviewForJudge } from "../src/bench/defects.js";
 import { runArmOf } from "../src/bench/ocr.js";
+import { stripComments } from "./helpers/engine-fences.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const B = join(ROOT, "bench", "aacr");
@@ -1475,10 +1477,85 @@ function spawnsClaude(file: string, line: string): boolean {
   );
 }
 
-describe("rule 5 fence: `claude` runs only inside the benchmark sandbox", () => {
+/** The product files whose code spells the command as a word of its own, each with
+ * what it does with it. A program is started by such a word, or by a variable that
+ * holds it, so every file that could start `claude` by name is here. */
+const NAMES_CLAUDE: Readonly<Record<string, string>> = {
+  "src/engine/cli/adapters/claude.ts":
+    "the engine's adapter: it names the command, and src/engine/cli/process.ts starts it for a review, a scan or a setup check that a person asked to run on it",
+  "src/plugincli.ts": "the installer: it runs `claude plugin …` and nothing else of it",
+  "packages/pi-plugin/extensions/bash-guard.ts":
+    "the shell guard's list of agents a reviewing session may not start",
+};
+
+/** The lines of the installer's Claude Code part that do more with the command (`exe`
+ * there) than ask one of its `plugin` verbs, spelled in place. What is left once those
+ * calls, the part's own functions and its three verbs are taken away: any other use of
+ * `exe`, of the asking functions, of what the installer was given to run things with, or
+ * of a function that starts a process. */
+function beyondPluginVerbs(part: string): string[] {
+  const code = stripComments(part);
+  const own = [...code.matchAll(/\bconst (\w+) = \(ctx: Ctx, exe: string\b/g)].map((m) => m[1]!);
+  return code
+    .replace(/\bask(?:List|Json)?\(\s*ctx,\s*exe,\s*\[\s*"plugin"/g, "")
+    .replace(/\(ctx: Ctx, exe: string\b/g, "")
+    .replace(/\b(?:install|update|uninstall)\(ctx, exe(?:, asked)?\) \{/g, "")
+    .replace(new RegExp(`\\b(?:${own.join("|")})\\(ctx, exe\\b`, "g"), "")
+    .split("\n")
+    .filter((l) =>
+      /\bexe\b|\bask(?:List|Json)?\b|\bdeps\b(?!\.cwd\b)|\b(?:run|spawn|exec|fork)\w*\s*\(/.test(l),
+    )
+    .map((l) => l.trim());
+}
+
+describe("who may start `claude`", () => {
   const files = repoFiles();
 
-  it("no host-side file spawns `claude` — only the image build and the container entry name it", () => {
+  // The daemon, the home, the TUI, the companion, a bot round and the scripts start none.
+  // MUTATION: add `spawn("claude", ["-p"])` to src/daemon.ts, or
+  // `const cmd = "claude"` to src/home/launch.ts — this fails.
+  it("on a person's machine: an engine's adapter and the plugin installer, and no other file", () => {
+    const word = /["'`]claude["'`]/;
+    const product = files.filter(
+      (f) => /^(?:src|extensions|packages|bin)[/]/.test(f) && !f.startsWith("src/bench/"),
+    );
+    expect(product.length).toBeGreaterThan(300);
+    const named = product.filter((f) =>
+      word.test(stripComments(readFileSync(join(ROOT, f), "utf8"))),
+    );
+    expect(named.sort()).toEqual(Object.keys(NAMES_CLAUDE).sort());
+  });
+
+  // MUTATION: ask `["-p", "hello"]` of `exe` in the installer's Claude Code part, through
+  // `ask`, `askJson` or `ctx.deps.run` — this fails.
+  it("the installer runs its plugin verbs alone", () => {
+    const text = readFileSync(join(ROOT, "src/plugincli.ts"), "utf8");
+    const from = text.indexOf("function claudeInstaller()");
+    const part = text.slice(from, text.indexOf("\n}\n", from));
+    expect(part.match(/\bask(?:List|Json)?\(\s*ctx,\s*exe,/g)!.length).toBeGreaterThan(5);
+    expect(beyondPluginVerbs(part)).toEqual([]);
+
+    // Each other way to run it, put where the installer begins, is reported.
+    const planted = (line: string): string[] =>
+      beyondPluginVerbs(part.replace("install(ctx, exe, asked) {", (at) => `${at}\n${line}`));
+    for (const line of [
+      'ask(ctx, exe, ["-p", "hello"]);',
+      'askList(ctx, exe, ["-p", "hello"]);',
+      'askJson(ctx, exe, ["-p", "hello"]);',
+      "ask(ctx, exe, argv);",
+      'ctx.deps.run(exe, ["-p", "hello"], { cwd: ctx.deps.cwd });',
+      'ctx.deps.run(host, ["-p", "hello"]);',
+      "const { run } = ctx.deps;",
+      'spawnSync(host, ["-p", "hello"]);',
+      "const command = exe;",
+      "const say = ask;",
+    ])
+      expect(planted(line), line).toEqual([line]);
+    expect(planted('ask(ctx, exe, ["plugin", "list"]);')).toEqual([]);
+    expect(planted('// ctx.deps.run(exe, ["-p"])')).toEqual([]);
+  });
+
+  it("no file spells a `claude` command line — only the benchmark's image build does", () => {
     const hits: string[] = [];
     for (const f of files) {
       if (f === SELF) continue;
