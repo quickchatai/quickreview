@@ -1089,8 +1089,9 @@ async function scanEngine(
   // The scanned checkout is not always the one the call stands in. Both places
   // that may name another are read here without asking git.
   const appRoot = process.env.QCR_ROOT?.trim() || sandboxRoot();
+  const named = process.env.QCR_REVIEWED_REPO?.trim() ?? "";
   const reviewed = [
-    process.env.QCR_REVIEWED_REPO?.trim(),
+    named,
     scanOwnConfig(process.env, appRoot)?.companion.reviewed_repo_dir.trim(),
   ].filter((dir): dir is string => dir !== undefined && dir !== "");
   return namedEngine({
@@ -1101,6 +1102,8 @@ async function scanEngine(
     load: () => import("./engine/cli/index.js"),
     env: process.env,
     cwd: process.cwd(),
+    // A driver is started there and told the checkout, which may be this very folder.
+    inOwnFolder: named !== "" && resolvePath(process.cwd()) === resolvePath(appRoot),
     reviewed,
     home: homedir(),
     stateHome: engineStateHome(process.env),

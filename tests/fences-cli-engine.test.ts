@@ -54,6 +54,7 @@ import {
   CLI_ENGINE_DOORS,
   adapterReach,
   cliEngineImporters,
+  environmentCopiedAtLoad,
   extensionsReachSdkHost,
   hostNamesInSharedEngine,
   loginFolderReaders,
@@ -239,6 +240,29 @@ describe("inside the engine, one module starts a process", () => {
           `${at}/e.ts: node:fs`,
           `${at}/e.ts: process`,
         ]),
+    );
+  });
+});
+
+describe("PATH is the cleaned one for all that a run starts", () => {
+  const DIRS = ["src", "packages/pi-plugin/src", "packages/pi-plugin/extensions"];
+
+  // MUTATION: make `gitEnv` in packages/pi-plugin/src/secfactsgit.ts a constant - this fails.
+  it("no source copies the environment when it is loaded, but the bench's, which runs no engine", () => {
+    const copied = environmentCopiedAtLoad(ROOT, DIRS);
+    expect(copied.filter((f) => !f.startsWith("src/bench/"))).toEqual([]);
+  });
+
+  it("fails on a planted one", () => {
+    planted(
+      {
+        "src/a.ts": 'const GIT_ENV = {\n  ...process.env,\n  A: "1",\n};\n',
+        "src/b.ts": "export const E: NodeJS.ProcessEnv = { ...process.env };\n",
+        "src/ok.ts":
+          "const env = (): NodeJS.ProcessEnv => ({ ...process.env });\n// const E = { ...process.env };\n" +
+          "export function f() {\n  const e = { ...process.env };\n  return e;\n}\n",
+      },
+      (root) => expect(environmentCopiedAtLoad(root, ["src"])).toEqual(["src/a.ts", "src/b.ts"]),
     );
   });
 });

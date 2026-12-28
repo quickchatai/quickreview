@@ -330,6 +330,20 @@ export function processStarters(root: string, dir: string): string[] {
     .sort();
 }
 
+/** The sources under `dirs` that copy the environment when they are loaded. An engine's run
+ * cleans PATH later than that, so what such a copy starts is found on the old one. */
+export function environmentCopiedAtLoad(root: string, dirs: readonly string[]): string[] {
+  return dirs
+    .flatMap((d) => tsFilesUnder(join(root, d)))
+    .filter((f) =>
+      /^(?:export )?(?:const|let) \w+[^=\n]*= *(?:Object\.freeze\()?\{[^}]*\.\.\.process\.env\b/m.test(
+        stripComments(readFileSync(f, "utf8")),
+      ),
+    )
+    .map((f) => relative(root, f))
+    .sort();
+}
+
 /** What reaches a file, a process or the network with no import, in code whose quoted
  * texts are empty: Node's globals for it, and a load of a module not named in place. */
 const REACHING_GLOBALS =

@@ -268,6 +268,9 @@ export async function namedEngine<Adapter extends { readonly id: string }, Opene
     env: Record<string, string | undefined>;
     platform?: NodeJS.Platform;
     cwd: string;
+    /** `cwd` is qcr's own folder and no code under review, as for the driver of a scan.
+     * What lies above it is where qcr is installed, often beside the command. */
+    inOwnFolder?: boolean;
     /** Folders of the code under review, beside the one the call stands in. */
     reviewed?: readonly string[];
     home: string;
@@ -293,7 +296,9 @@ export async function namedEngine<Adapter extends { readonly id: string }, Opene
   const { path, dropped } = modules.cleanPath({
     path: ownPath ?? "",
     cwd: o.cwd,
-    roots: [o.cwd, ...(o.reviewed ?? [])].flatMap(checkoutAbove),
+    roots: [...(o.inOwnFolder === true ? [] : [o.cwd]), ...(o.reviewed ?? [])].flatMap(
+      checkoutAbove,
+    ),
   });
   // An empty PATH means the working folder, which is the code under review; none
   // at all means the system's own folders.
