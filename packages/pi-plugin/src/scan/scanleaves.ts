@@ -32,6 +32,7 @@ import {
 } from "./caseread.js";
 import type { CaseOutcome, CaseRunner, CaseSpec } from "./scanports.js";
 import { foldAgentName } from "../types.js";
+import { usd } from "../pricing.js";
 import { LENS_SESSIONS_DIR } from "../engine/openable.js";
 import type { Runtime, SessionSpec, TurnResult } from "../engine/port.js";
 import type { SessionExtras } from "../engine/sdkruntime.js";
@@ -91,6 +92,11 @@ export interface SdkCaseRunnerOptions {
   guard?: ExtensionFactory;
   /** Wall clock for a case's turn. Omitted: `LEAF_TURN_TIMEOUT_MS`. */
   timeoutMs?: number;
+  /** The runtime's sessions tell what they cost only when they end, and hold a
+   * dollar cap themselves: the runner then says so (`CaseRunner.holdsCap`), and
+   * hands a case's `budget_usd` to its turn as the cap. Omitted: a case's cost
+   * is heard while it runs, and the engine stops it. */
+  caseCap?: boolean;
 }
 
 /** The `thinking:` field of a built agent file's frontmatter, or null. A
@@ -125,6 +131,7 @@ export function caseSessionDir(transcriptDir: string, rel: string): string {
  */
 export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
   return {
+    ...(opts.caseCap === true ? { holdsCap: true as const } : {}),
     run: async (
       spec: CaseSpec,
       signal: AbortSignal,
@@ -189,7 +196,12 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
             : {}),
           eventsFile: join(tmp, "events.jsonl"),
           stderrFile: join(tmp, "stderr.txt"),
-          limits: { timeoutMs: opts.timeoutMs ?? LEAF_TURN_TIMEOUT_MS },
+          limits: {
+            timeoutMs: opts.timeoutMs ?? LEAF_TURN_TIMEOUT_MS,
+            ...(opts.caseCap === true && spec.budget_usd !== undefined
+              ? { capUsd: spec.budget_usd }
+              : {}),
+          },
         };
 
         let transcript: string | undefined = opened?.rel;
@@ -219,7 +231,11 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
             cost_usd: 0,
           };
         }
+        // Of a turn that was refused its part of the limit nothing is ever heard but the
+        // stream's header, which is written before the turn is asked for.
+        let heard = false;
         session.subscribe((event) => {
+          heard ||= (event as { type?: unknown }).type !== "session";
           keep(event);
           readout.feed(event);
         });
@@ -265,6 +281,14 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
           if (stopped) return { ok: false, reason: "stopped", cost_usd };
           if (result.timedOut)
             return { ok: false, reason: "the case ran past its wall clock", cost_usd };
+          // Before the model's own reason: a turn cut at its cap can end in one.
+          if (result.capped === true)
+            return {
+              ok: false,
+              reason: `it used up its part of the dollar limit (${usd(spec.budget_usd ?? null)})`,
+              cost_usd: heard ? cost_usd : 0,
+              capped: true,
+            };
           // The model's own reason leads: a provider error also ends the turn non-zero.
           if (readout.failure !== null) return { ok: false, reason: readout.failure, cost_usd };
           if (result.code !== 0) {

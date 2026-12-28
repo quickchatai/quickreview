@@ -44,13 +44,36 @@
 // the runner could only have said that the plan changed. `--model` is also the whole
 // scan's model: the config the run reads keeps no tier or lens on a model of
 // its own (src/setup/scanbuild.ts `SCAN_MODEL_ENV`).
+//
+// The engine. `--engine NAME`, taken off any subcommand as `--sandbox` is, runs
+// the cases on another agent's own command and login here (`engineScan`). The
+// scan is then always driven on this machine: the sandbox holds pi only, and
+// where the config asks for one the plan says so. The plan, the ledger, the
+// findings and the lease are the same ones, so a file one engine read is not read
+// again by another, and one repository has one scan at a time whatever runs it.
+// `--spend-limit` is taken off the same way, and both are handed on to a detached
+// driver and repeated in every start an answer names.
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve as resolvePath } from "node:path";
-import { sandboxRoot, type ScanSandboxConfig } from "./config.js";
+import { sandboxRoot, type Config, type ScanSandboxConfig } from "./config.js";
 import { stateHome } from "./install.js";
 import { oneShotConfigFile } from "./homes.js";
+import type { CliAdapter } from "./engine/cli/contract.js";
+import type { CliEngine, OpenedEngine } from "./engine/cli/engine.js";
+import {
+  engineArgv,
+  namedEngine,
+  pinsLeftOut,
+  spendLimitFor,
+  takeEngineFlags,
+  type EngineFlags,
+  type EngineHere,
+} from "./engineflag.js";
+import { detectInstall } from "./installkind.js";
 import { mountedCheckout, scanEnv, scanOwnConfig } from "./scanenv.js";
+import { requestedContract } from "./schemaflag.js";
 import {
   IN_SANDBOX_ENV,
   SCANBOX,
@@ -98,10 +121,8 @@ import {
   type DetachOutcome,
   type ScanVerbDeps,
 } from "@quickchatai/pi-quickreview/src/scan/scanverbs.js";
-import {
-  SCAN_SCHEMA_VERSION,
-  withSchemaVersion,
-} from "@quickchatai/pi-quickreview/src/contract.js";
+import { scanVersionFor, withSchemaVersion } from "@quickchatai/pi-quickreview/src/contract.js";
+import type { SdkLeaves } from "../extensions/setup-scan.js";
 
 // The verbs themselves, and their JSON shapes, are src/setup/scanverbs.ts's.
 export {
@@ -234,6 +255,8 @@ export interface ScanRouteWorld {
   } | null;
   /** Ask the person at the terminal which provider. Null: nobody to ask. */
   choose: ((question: string, rows: readonly string[]) => Promise<number | null>) | null;
+  /** `--spend-limit`, over the config's `[engine] spend_limit`. */
+  spendLimit?: "on" | "none";
   /** The route a driver resolved, kept for the cases it then runs. */
   resolved: { route?: ModelRoute };
   /** The route in this process (default `scanRoute`, loaded on first use). */
@@ -247,6 +270,17 @@ export interface ScanRouteWorld {
     say: (line: string) => void;
   }) => Promise<ScanRouteAnswer>;
   say?: (line: string) => void;
+}
+
+/** Did the person take the dollar limit off a scan on pi, for this call
+ * (`--spend-limit`) or in the config (null: none that can be read)? */
+export function noLimitOnPi(flag: "on" | "none" | undefined, cfg: Config | null): boolean {
+  const limit = spendLimitFor({
+    ...(flag !== undefined ? { flag } : {}),
+    setting: cfg?.engine.spend_limit ?? "auto",
+    limitNamed: false,
+  });
+  return "none" in limit && limit.none;
 }
 
 /** How the companion's login, which the clone route's scan sandbox reads, is
@@ -286,6 +320,7 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
       notes.push(
         `--model replaces ${loaded.replaced} pinned tier and lens model${loaded.replaced === 1 ? "" : "s"} for this run`,
       );
+    const unlimited = noLimitOnPi(w.spendLimit, cfg) ? { spendLimit: "none" as const } : {};
     const routed = (answer: ScanRouteAnswer, sandboxed: boolean): ScanRouted => {
       if (!answer.result.ok)
         return {
@@ -295,13 +330,12 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
           // `qcr login` signs this machine's pi in, which a sandboxed scan
           // never reads.
           ...(sandboxed ? { login: SANDBOX_LOGIN } : {}),
+          ...unlimited,
           notes,
         };
       const route = answer.result.route;
-      if (cfg === null) return { result: answer.result, surface: "app", notes };
-      const tiers = Object.fromEntries(
-        PASS_TIER_ORDER.map((tier) => [tier, tierSpec(route, cfg, tier)]),
-      ) as Record<PassTier, string>;
+      if (cfg === null) return { result: answer.result, surface: "app", ...unlimited, notes };
+      const tiers = tierSpecs(route, cfg);
       // A tier the config pins to a model of its own does not run on the
       // route: said where stage 1's does, since the model line names another.
       const own = cfg.models.tiers[cfg.scan.tier];
@@ -309,7 +343,7 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
         notes.push(
           `stage 1 runs on ${own}: [models.tiers] ${cfg.scan.tier} pins it (--model puts the whole scan on one model)`,
         );
-      return { result: answer.result, surface: "app", tiers, notes };
+      return { result: answer.result, surface: "app", tiers, ...unlimited, notes };
     };
     const box = ask.run ? null : w.sandbox;
     if (box !== null) {
@@ -326,6 +360,7 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
           result: null,
           surface: "app",
           refusal: `the scan sandbox could not be asked: ${read.error}`,
+          ...unlimited,
           notes,
         };
       return routed(read.answer, true);
@@ -395,6 +430,169 @@ export function foregroundMismatch(
     "or run it here from the beginning: preview with --sandbox host and start that key with --sandbox host --foreground."
   );
 }
+
+// ---- a scan on another engine ----------------------------------------------------
+
+/** Said in every plan of a scan on an engine where one on pi would run in the scan
+ * sandbox: whoever relies on that is told before the scan reads anything. */
+const NO_CONTAINER =
+  'this scan runs on this machine, not in a container: the scan sandbox ([scan] sandbox = "docker") holds pi only';
+
+/** The state home an engine's own folder is under, told to a detached driver: the
+ * scan's own (`QCR_STATE_HOME`, which it is told too) is one repository's. */
+const ENGINE_STATE_HOME_ENV = "QCR_ENGINE_STATE_HOME";
+/** Where the call that launched a driver stood. A driver stands in qcr's own folder, which
+ * says nothing of the code under review, and has to clean the same PATH the same way. */
+const ENGINE_STARTED_IN_ENV = "QCR_ENGINE_STARTED_IN";
+
+/**
+ * A scan on another engine than pi: the verbs' route port, the runner of its
+ * cases, and what ends it. The engine is opened by the first verb that plans or
+ * starts, and never for a status, a stop or the findings.
+ *
+ * All cases of a scan run on one host, made when the first one starts, on the
+ * route the driver's start resolved. No case has a second turn, so the engine
+ * keeps nothing of one. When the engine can run nothing more (its plan is used
+ * up, its login is gone), the whole scan stops with that reason on its record: a
+ * later start goes on from the ledger.
+ */
+export function engineScan(o: {
+  open: (pin?: string) => Promise<OpenedEngine>;
+  /** The engine's name on the command line. */
+  engine: string;
+  flags: EngineFlags;
+  root: string;
+  /** The env the scan is assembled under. */
+  env: NodeJS.ProcessEnv;
+  /** Where the run's private folder is made: the state home's tmp. */
+  tmpDir: string;
+  /** `--sandbox host`: the person asked for no container themselves. */
+  onHost: boolean;
+  /** Put a line on the running scan's record. */
+  note: (line: string) => void;
+}): {
+  route: NonNullable<ScanCliDeps["route"]>;
+  cases: SdkLeaves;
+  /** End the host and remove its folder. */
+  close: () => Promise<void>;
+} {
+  let started: { engine: CliEngine; billed: "stop" | "go" } | undefined;
+  let done: (() => Promise<void>) | undefined;
+  return {
+    route: async (ask) => {
+      // The config the run reads, with no model pinned in it. One that cannot be
+      // read is the plan's own refusal.
+      const loaded = loadScanConfig(o.root, o.env);
+      const cfg = loaded.ok ? loaded.cfg : null;
+      const left =
+        (loaded.ok ? (loaded.replaced ?? 0) : 0) +
+        (cfg !== null && isPinned(cfg.models.model) ? 1 : 0);
+      const notes = left > 0 ? [pinsLeftOut(left, "scan")] : [];
+      if (cfg?.scan_sandbox.sandbox === "docker" && !o.onHost) notes.push(NO_CONTAINER);
+      // A level in `--model` says nothing here: each tier has its own.
+      const pin = splitModelSpec(ask.pin ?? "").model;
+      const none = (refusal: string): ScanRouted => ({
+        result: { ok: false, refusal: { code: "no-model", providers: [o.engine] } },
+        surface: "app",
+        // The code's own words are pi's, about pi's credentials; `refusal` has the reason.
+        modelLines: ["model: none"],
+        refusal,
+        notes,
+      });
+      const opened = await o.open(pin === "" ? undefined : pin);
+      if (!opened.ok) return none(opened.text);
+      const { engine } = opened;
+      const limit = spendLimitFor({
+        ...(o.flags.spendLimit !== undefined ? { flag: o.flags.spendLimit } : {}),
+        setting: cfg?.engine.spend_limit ?? "auto",
+        limitNamed: false,
+        engine: {
+          subscription: engine.subscription,
+          hasCost: engine.adapter.lacks.cost === undefined,
+        },
+      });
+      if ("refused" in limit) return none(limit.refused);
+      if (ask.run) started = { engine, billed: limit.billed };
+      const capNote = cfg !== null ? engine.capNote(cfg.scan.concurrency) : undefined;
+      return {
+        result: { ok: true, route: engine.route },
+        surface: "app",
+        engine: engine.name,
+        modelLines: engine.modelLines,
+        signIn: engine.signIn,
+        ...(limit.none ? { spendLimit: "none" as const } : {}),
+        ...(engine.subscription ? { whenBilled: limit.billed } : {}),
+        ...(capNote !== undefined ? { capNote } : {}),
+        ...(cfg !== null ? { tiers: tierSpecs(engine.route, cfg) } : {}),
+        notes: [...engine.notes, ...notes],
+      };
+    },
+    cases: async (leaves) => {
+      if (started === undefined) throw new Error("the scan has no engine: its start resolved none");
+      const { engine, billed } = started;
+      const [{ sdkCaseRunner }, { sdkRuntime }, { BUDGET_EXIT_CODE }] = await Promise.all([
+        import("./engine/caserunner-sdk.js"),
+        import("@quickchatai/pi-quickreview/src/engine/sdkruntime.js"),
+        import("@quickchatai/pi-quickreview/src/engine/budget.js"),
+      ]);
+      mkdirSync(o.tmpDir, { recursive: true, mode: 0o700 });
+      const scratch = mkdtempSync(join(o.tmpDir, "scan-"));
+      const remove = (): void => rmSync(scratch, { recursive: true, force: true });
+      try {
+        const agentDir = join(scratch, "agent");
+        mkdirSync(agentDir, { mode: 0o700 });
+        const host = engine.host({
+          agentDir,
+          scratch,
+          keep: false,
+          lensSlots: 0,
+          billed,
+          onStop: (reason) => leaves.stop(reason, { record: true }),
+          // A plan that began to bill while the run goes on: its preview could only say that
+          // it would then.
+          onBilled: (line) => o.note(line),
+          log: (line) => console.error(line),
+        });
+        done = async () => {
+          try {
+            await host.dispose();
+          } finally {
+            remove();
+          }
+        };
+        return sdkCaseRunner({
+          agentsDir: leaves.agentsDir,
+          cwd: leaves.cwd,
+          transcriptDir: leaves.transcriptDir,
+          env: leaves.env,
+          caseCap: true,
+          // The driver owns its process: a turn its abort and dispose did not end
+          // exits it.
+          runtime: (extras) =>
+            sdkRuntime(host, { extras, backstop: () => process.exit(BUDGET_EXIT_CODE) }),
+        });
+      } catch (err) {
+        remove();
+        throw err;
+      }
+    },
+    close: async () => {
+      const end = done;
+      done = undefined;
+      await end?.();
+    },
+  };
+}
+
+/** The model each tier runs on. */
+const tierSpecs = (
+  route: ModelRoute,
+  cfg: Parameters<typeof tierSpec>[1],
+): Record<PassTier, string> =>
+  Object.fromEntries(PASS_TIER_ORDER.map((tier) => [tier, tierSpec(route, cfg, tier)])) as Record<
+    PassTier,
+    string
+  >;
 
 /** What the doctor says of a credential it did not read: the route says
  * nothing of a provider it is not on. */
@@ -692,27 +890,48 @@ export function foregroundSignals(
 /** `qcr scan …`: assemble the companion's scan belt over this machine's
  * state home and run one subcommand. */
 export async function cmdScan(argv: string[], json: boolean): Promise<number> {
-  let picked: ReturnType<typeof takeSandboxFlag>;
-  try {
-    picked = takeSandboxFlag(argv);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+  const contract = requestedContract();
+  const refuse = (msg: string): number => {
     console.log(
       json
-        ? JSON.stringify(withSchemaVersion(SCAN_SCHEMA_VERSION, { ok: false, errors: [msg] }))
+        ? JSON.stringify(withSchemaVersion(scanVersionFor(contract), { ok: false, errors: [msg] }))
         : msg,
     );
     return 2;
+  };
+  let picked: ReturnType<typeof takeSandboxFlag>;
+  let flags: EngineFlags;
+  try {
+    const taken = takeSandboxFlag(argv);
+    let engine: ReturnType<typeof takeEngineFlags>;
+    try {
+      engine = takeEngineFlags(taken.rest);
+    } catch (err) {
+      throw usage(err instanceof Error ? err.message : String(err));
+    }
+    picked = { ...taken, rest: engine.rest };
+    flags = engine.flags;
+  } catch (err) {
+    return refuse(err instanceof Error ? err.message : String(err));
   }
   const rest = picked.rest;
+  // An engine wants the process ready before the first `git`, which finds the
+  // checkout below.
+  let here: EngineHere<CliAdapter, OpenedEngine> | undefined;
+  if (flags.engine !== undefined) {
+    const named = await scanEngine(flags.engine, picked.sandbox, contract);
+    if (!named.ok) return refuse(named.why);
+    here = named.here;
+  }
   const { buildEngine, sharedPorts, DEFAULT_REVIEWED_REPO } =
     await import("../extensions/setup.js");
   const { buildScan, watchTuiRequests, STAGE2_POLL_MS } =
     await import("../extensions/setup-scan.js");
   const env = scanEnv(process.env, DEFAULT_REVIEWED_REPO);
   // `--model` is this run's alone: the config the scan reads is told of it
-  // here, and a value a shell happens to carry is never read.
-  const model = modelFlagOf(rest);
+  // here, and a value a shell happens to carry is never read. On another engine
+  // the config keeps no pins either way: they name pi's models.
+  const model = modelFlagOf(rest) ?? here?.adapter.id;
   if (model !== undefined) env[SCAN_MODEL_ENV] = model;
   else delete env[SCAN_MODEL_ENV];
   const inSandbox = Boolean(env[IN_SANDBOX_ENV]?.trim());
@@ -720,9 +939,24 @@ export async function cmdScan(argv: string[], json: boolean): Promise<number> {
   // provider's key beside this process's own environment: the route
   // `qcr model` names is the one a scan driven here runs on. It is handed to
   // pi's credential lookup alone; a case's own env is still filtered from `env`.
-  const authEnv: NodeJS.ProcessEnv = { ...env, ...(await scanModelEnv(env)) };
+  // Another engine has its own login, so nothing is read there for it.
+  const authEnv: NodeJS.ProcessEnv =
+    here !== undefined ? env : { ...env, ...(await scanModelEnv(env)) };
   // The route a driver resolves, for the cases it runs.
   const routes = scanRouteJoin();
+  const onEngine =
+    here !== undefined && flags.engine !== undefined
+      ? engineScan({
+          open: here.open,
+          engine: flags.engine,
+          flags,
+          root: env.QCR_ROOT?.trim() || sandboxRoot(),
+          env,
+          tmpDir: join(engineStateHome(process.env), "tmp"),
+          onHost: picked.sandbox === "host",
+          note: (line) => scan.note(line),
+        })
+      : undefined;
   const shared = sharedPorts(env);
   const engine = buildEngine(env, shared, process.cwd());
   const home = stateHome(env);
@@ -735,37 +969,53 @@ export async function cmdScan(argv: string[], json: boolean): Promise<number> {
     // This process is the scan's disposable driver (or a one-shot CLI that
     // never runs a case): the one place scan leaves may be SDK sessions, loaded
     // on first use. The companion's pi builds its scan without this.
-    async (o) => {
-      const { scanSdkCases } = await import("./engine/caserunner-sdk.js");
-      return scanSdkCases({
-        ...o,
-        agentDir: join(home, SCAN_SDK_AGENT_DIR),
-        authEnv,
-        // One route per scan: every case's host is handed the driver's.
-        route: routes.route,
-      });
-    },
+    onEngine?.cases ??
+      (async (o) => {
+        const { scanSdkCases } = await import("./engine/caserunner-sdk.js");
+        return scanSdkCases({
+          ...o,
+          agentDir: join(home, SCAN_SDK_AGENT_DIR),
+          authEnv,
+          // One route per scan: every case's host is handed the driver's.
+          route: routes.route,
+        });
+      }),
     // The child-pi leg (a config the SDK leg cannot read) is handed the same.
     routes.route,
+    onEngine !== undefined,
   );
   const routing: ScanRouting = {};
-  const ports = inSandbox
-    ? { detach: detachDriver(env, home), units: engine, sandbox: null }
-    : await sandboxPorts(env, home, engine, settingsOf, picked.sandbox, routing, authEnv);
+  // Some engine may run only on a model that is named, so its doctor is told one too. The
+  // flag comes off for that verb: on pi a doctor takes none.
+  const asked = here !== undefined && rest[0] === "doctor" ? modelFlagOf(rest) : undefined;
+  const verb = asked === undefined ? rest : rest.toSpliced(rest.lastIndexOf("--model"), 2);
+  const ports =
+    here !== undefined
+      ? enginePorts(here, env, home, engine, asked)
+      : inSandbox
+        ? { detach: detachDriver(env, home), units: engine, sandbox: null }
+        : await sandboxPorts(env, home, engine, settingsOf, picked.sandbox, routing, authEnv);
   const { sandbox: routeSandbox, ...sandboxDeps } = ports;
+  // What a start must repeat to be the scan a plan showed: the verbs add it to every
+  // start they name, in words and in the list a host starts from, and the driver this
+  // call launches is handed it here.
+  const repeated = engineArgv(flags);
   const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
-  const routePort = routes.port({
-    env,
-    authEnv,
-    root: env.QCR_ROOT?.trim() || sandboxRoot(),
-    home,
-    sandbox: routeSandbox,
-    // The choice is remembered beside the login: only where this process
-    // reads the login itself is there anyone to ask.
-    choose: interactive && routeSandbox === null ? chooseOnTerminal : null,
-  });
+  const routePort =
+    onEngine?.route ??
+    routes.port({
+      env,
+      ...(flags.spendLimit !== undefined ? { spendLimit: flags.spendLimit } : {}),
+      authEnv,
+      root: env.QCR_ROOT?.trim() || sandboxRoot(),
+      home,
+      sandbox: routeSandbox,
+      // The choice is remembered beside the login: only where this process
+      // reads the login itself is there anyone to ask.
+      choose: interactive && routeSandbox === null ? chooseOnTerminal : null,
+    });
   routing.port = routePort;
-  return runScanCli(rest, json, {
+  const run = runScanCli(verb, json, {
     scan,
     findings,
     settingsOf,
@@ -775,6 +1025,13 @@ export async function cmdScan(argv: string[], json: boolean): Promise<number> {
     repo: env.QCR_REVIEWED_REPO!,
     out: (line) => console.log(line),
     ...sandboxDeps,
+    detach: (argv) => sandboxDeps.detach([...argv, ...repeated]),
+    ...(repeated.length > 0 ? { startFlags: repeated } : {}),
+    ...(contract !== undefined ? { contract } : {}),
+    noLimit: () => {
+      const loaded = loadScanConfig(env.QCR_ROOT?.trim() || sandboxRoot(), env);
+      return noLimitOnPi(flags.spendLimit, loaded.ok ? loaded.cfg : null);
+    },
     route: routePort,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     now: () => Date.now(),
@@ -815,6 +1072,91 @@ export async function cmdScan(argv: string[], json: boolean): Promise<number> {
       }
     },
   });
+  // The engine's host ends with the run it drove.
+  return onEngine === undefined ? run : run.finally(onEngine.close);
+}
+
+/** Where an engine keeps what is its own: the state home, and for a driver this
+ * CLI launched the one it was told, since its own is the scan's. */
+const engineStateHome = (env: NodeJS.ProcessEnv): string =>
+  env[ENGINE_STATE_HOME_ENV]?.trim() || stateHome(env);
+
+/** The engine a scan names, with this process made ready for it, or why it cannot
+ * run here. */
+async function scanEngine(
+  engine: string,
+  sandbox: "host" | "docker" | undefined,
+  contract: number | undefined,
+): Promise<{ ok: true; here: EngineHere<CliAdapter, OpenedEngine> } | { ok: false; why: string }> {
+  const { ownProcess } = await import("./reviewdetach.js");
+  // The scanned checkout is not always the one the call stands in. Both places
+  // that may name another are read here without asking git.
+  const appRoot = process.env.QCR_ROOT?.trim() || sandboxRoot();
+  const reviewed = [
+    process.env.QCR_REVIEWED_REPO?.trim(),
+    scanOwnConfig(process.env, appRoot)?.companion.reviewed_repo_dir.trim(),
+  ].filter((dir): dir is string => dir !== undefined && dir !== "");
+  return namedEngine({
+    engine,
+    ...(sandbox !== undefined ? { sandbox } : {}),
+    ...(contract !== undefined ? { contract } : {}),
+    installKind: detectInstall(sandboxRoot(), process.env).kind,
+    load: () => import("./engine/cli/index.js"),
+    env: process.env,
+    cwd: process.env[ENGINE_STARTED_IN_ENV]?.trim() || process.cwd(),
+    reviewed,
+    home: homedir(),
+    stateHome: engineStateHome(process.env),
+    proc: ownProcess,
+  });
+}
+
+/** What `sandboxPorts` gives a scan on pi, for one on another engine: it is driven
+ * by a process on this machine, and its login and command are the engine's own. */
+function enginePorts(
+  here: EngineHere<CliAdapter, OpenedEngine>,
+  env: NodeJS.ProcessEnv,
+  home: string,
+  cut: UnitCutPort,
+  /** The model the doctor asks the engine for, when the person named one. */
+  model: string | undefined,
+): Pick<ScanCliDeps, "detach" | "units" | "doctor" | "login" | "rebuild"> & { sandbox: null } {
+  // The driver gets ready by itself, from the PATH as the person has it.
+  const driverEnv: NodeJS.ProcessEnv = {
+    ...env,
+    [ENGINE_STATE_HOME_ENV]: engineStateHome(process.env),
+    [ENGINE_STARTED_IN_ENV]: process.cwd(),
+  };
+  if (here.ownPath === undefined) delete driverEnv["PATH"];
+  else driverEnv["PATH"] = here.ownPath;
+  const { name } = here.adapter;
+  return {
+    detach: detachDriver(driverEnv, home),
+    units: cut,
+    sandbox: null,
+    doctor: async () => {
+      const { engineDoctor } = await import("./engine/cli/checks.js");
+      return engineDoctor({
+        open: () => here.open(model),
+        reviewedRepo: mountedCheckout(env),
+        cut: () => {
+          const st = cut.status();
+          return { saved: st.saved !== null, problems: st.cut_file_unreadable ? st.problems : [] };
+        },
+      });
+    },
+    login: async () => {
+      console.log(
+        `scan login: this scan runs on ${name}, on the login it has here: sign in there. ` +
+          "`qcr setup check` with the same --engine says whether it is",
+      );
+      return 1;
+    },
+    rebuild: async () => ({
+      ok: false,
+      errors: [`a scan on ${name} runs on this machine: there is no image to build for it`],
+    }),
+  };
 }
 
 /** The model env `qcr scan` reads: the secrets dir of the config a one-shot

@@ -14,7 +14,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { NAMES, loadSource } from "../plugins/qcr/render.mjs";
+import { COMMANDS as RENDERED, NAMES, loadSource } from "../plugins/qcr/render.mjs";
 import { PLUGIN_HOSTS } from "../src/plugincli.js";
 import { binRoute } from "../src/qcrbin.js";
 import { parseReviewArgs } from "../src/reviewargs.js";
@@ -25,8 +25,9 @@ const PAGE_PATH = "docs/agent-setup.md";
 const PAGE = read(PAGE_PATH);
 const README = read("README.md");
 
-/** The commands a host plugin carries: those with a template. */
-const COMMANDS = Object.keys(loadSource().commands);
+/** The commands a host plugin carries, in the order the installer names them:
+ * those with a template. */
+const COMMANDS = RENDERED.filter((c) => loadSource().commands[c] !== undefined);
 /** Every invoke-shaped spelling in `text`, in order. */
 const spelled = (text: string): string[] => text.match(/[/$]qcr[:-][a-z]+/g) ?? [];
 

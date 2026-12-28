@@ -17,7 +17,8 @@
 // those are settings and words all over the tree.
 //
 // The provider ids and the model ids are pi's own, read from the installed
-// catalog: the fence names none.
+// catalog: the fence names none. A name that only begins like (b) and is no
+// model at all is excused by itself, whole, with what it is (NOT_MODELS).
 //
 // The allowlist is the files that keep a name, each with why, held by SET
 // EQUALITY: a file that starts to fail is not on it, and a file that was
@@ -73,6 +74,18 @@ const QUOTE = "[\"'`]";
 
 /** A provider id or a model leaf, anywhere in a text. */
 const MENTIONS = new RegExp(`${PROVIDER_RE}|${[...MODEL_LEAVES].map(escapeRe).join("|")}`, "i");
+
+/** Names that begin with a provider id and a slash and are no model, with what each
+ * is. A name is excused as it stands and nothing around it, so the file it is in is
+ * read like any other. */
+const NOT_MODELS: Readonly<Record<string, string>> = {
+  "anthropic/maxResultSizeChars":
+    "the MCP `_meta` field in which a tool server tells Claude Code how long a result it may hand on whole",
+};
+const NOT_MODELS_RE = new RegExp(
+  `(${QUOTE})(?:${Object.keys(NOT_MODELS).map(escapeRe).join("|")})\\1`,
+  "g",
+);
 
 /** (a) and (b) for TypeScript, as `[what, pattern]`. */
 const TS_PATTERNS: ReadonlyArray<[string, RegExp]> = [
@@ -177,7 +190,10 @@ function modelNameHits(text: string, kind: "ts" | "sh"): string[] {
   // Every hit is a provider id or a model leaf in the code, so a text that
   // spells none anywhere has none, and is not parsed.
   if (!MENTIONS.test(text)) return [];
-  const code = kind === "ts" ? stripTsComments(text) : stripShellComments(text);
+  const code = (kind === "ts" ? stripTsComments(text) : stripShellComments(text)).replace(
+    NOT_MODELS_RE,
+    '""',
+  );
   const hits = new Set<string>();
   for (const [what, re] of kind === "ts" ? TS_PATTERNS : SH_PATTERNS)
     for (const m of code.matchAll(re)) hits.add(`${what}: ${m[0].trim()}`);
@@ -282,6 +298,11 @@ describe("no model or provider name decides anything", () => {
       `return spec.replace(/^some-prefix\\//, "${provider}/");`,
       `const url = "see // here"; const spec = "${provider}/some-model";`,
       `const n = a /* a comment */ / b; const spec = "${provider}/some-model";`,
+      // MUTATION: excuse what begins with a name of NOT_MODELS - this fails.
+      ...Object.keys(NOT_MODELS).flatMap((n) => [
+        `const spec = "${n}-2";`,
+        `const m = { "${n}": 1, spec: "${n.split("/")[0]!}/some-model" };`,
+      ]),
     ])
       expect(modelNameHits(yes, "ts"), yes).not.toEqual([]);
     for (const no of [
@@ -297,6 +318,8 @@ describe("no model or provider name decides anything", () => {
       `const row = { ${PROVIDERS.find((p) => /^[a-z]+$/.test(p))!}: { tokens: 1 } };`,
       `function f(${PROVIDERS.find((p) => /^[a-z]+$/.test(p))!}: string): void {}`,
       `const text = "runs ${leaf} today";`,
+      // MUTATION: leave NOT_MODELS_RE out of modelNameHits - this fails.
+      ...Object.keys(NOT_MODELS).map((n) => `const m = { "${n}": 1 };`),
     ])
       expect(modelNameHits(no, "ts"), no).toEqual([]);
     for (const yes of [

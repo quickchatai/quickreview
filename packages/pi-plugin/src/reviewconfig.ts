@@ -1010,9 +1010,18 @@ export const ENGINE_RUNTIME_KINDS: readonly EngineRuntimeKind[] = ["sdk"];
 export type LensRuntimeKind = "engine";
 export const LENS_RUNTIME_KINDS: readonly LensRuntimeKind[] = ["engine"];
 
-/** `[engine]`: which runtime hosts pi sessions, and how its lens tool runs the
+/** `[engine] spend_limit`: whether a review or a scan stops at a price.
+ * `auto` keeps every stop, except on an engine whose login was read as a flat
+ * subscription, where dollars are list prices and stop nothing real; `on`
+ * keeps them there too; `none` takes them off everywhere, which is the
+ * person's own word: a repo's profile cannot set it, since a repo must not
+ * lift the limit of whoever reviews it. */
+export const SPEND_LIMITS = ["auto", "on", "none"] as const;
+export type SpendLimit = (typeof SPEND_LIMITS)[number];
+
+/** `[engine]`: which runtime hosts pi sessions, how its lens tool runs the
  * passes (the width, the shared prompt cache and the per-pass deadline that
- * `[pi] subagent_*` used to carry). */
+ * `[pi] subagent_*` used to carry), and whether a run stops at a price. */
 export interface EngineConfig {
   runtime: EngineRuntimeKind;
   /** Process-wide cap on a round's concurrently running lens sessions
@@ -1030,6 +1039,9 @@ export interface EngineConfig {
    * asked to report what it has (it starts again only when it has read
    * nothing); a second timeout fails that pass alone. 0 ⇒ no deadline. */
   lens_pass_deadline_min: number;
+  /** Whether a run stops at a price. A limit named for one run (`--limit`)
+   * holds whatever this says. */
+  spend_limit: SpendLimit;
 }
 
 export const ENGINE_DEFAULTS: EngineConfig = {
@@ -1038,6 +1050,7 @@ export const ENGINE_DEFAULTS: EngineConfig = {
   lens_cache_group: DEFAULT_LENS_CACHE_GROUP,
   lens_cache_stagger_ms: DEFAULT_LENS_CACHE_STAGGER_MS,
   lens_pass_deadline_min: DEFAULT_LENS_PASS_DEADLINE_MIN,
+  spend_limit: "auto",
 };
 
 /** The `[pi]` lens default: the engine's planned wave is on. */
@@ -1084,6 +1097,7 @@ export function parseEngine(raw: Record<string, unknown>): EngineConfig {
     lens_cache_group: whole("lens_cache_group", 0, 1000),
     lens_cache_stagger_ms: whole("lens_cache_stagger_ms", 0, 600_000),
     lens_pass_deadline_min: whole("lens_pass_deadline_min", 0, 240),
+    spend_limit: oneOf("[engine] spend_limit", e.spend_limit, SPEND_LIMITS),
   };
 }
 

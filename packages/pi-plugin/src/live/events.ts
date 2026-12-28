@@ -79,7 +79,9 @@ export interface LiveUsage {
   input: number;
   output: number;
   cache_read: number;
-  cost_usd: number;
+  /** Null when it is not known; absent when the message does not say, as where only
+   * the last one of a turn tells what the turn cost. */
+  cost_usd?: number | null;
 }
 
 /** What happens on a line, by `type`. */

@@ -248,7 +248,7 @@ const HOSTS: HostCase[] = [
     exe: "codex",
     label: "Codex",
     fake: FAKE_CODEX,
-    invoke: ["$qcr:review", "$qcr:scan", "$qcr:setup"],
+    invoke: ["$qcr:review", "$qcr:scan", "$qcr:setup", "$qcr:selfimprove"],
     installVerb: "plugin add",
     repointVerb: "plugin marketplace add",
     fresh: (dir) => [
@@ -283,7 +283,7 @@ const HOSTS: HostCase[] = [
     exe: "copilot",
     label: "Copilot CLI",
     fake: FAKE_COPILOT,
-    invoke: ["/qcr-review", "/qcr-scan", "/qcr-setup"],
+    invoke: ["/qcr-review", "/qcr-scan", "/qcr-setup", "/qcr-selfimprove"],
     installVerb: "plugin install",
     repointVerb: "plugin marketplace add",
     fresh: (dir) => [
@@ -314,7 +314,7 @@ const HOSTS: HostCase[] = [
     exe: "gemini",
     label: "Gemini CLI",
     fake: FAKE_GEMINI,
-    invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup"],
+    invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup", "/qcr:selfimprove"],
     installVerb: "extensions install",
     repointVerb: "extensions install",
     fresh: (dir) => ["extensions list -o json", `extensions install ${dir} --consent`],
@@ -333,7 +333,7 @@ const HOSTS: HostCase[] = [
     exe: "agy",
     label: "Antigravity",
     fake: FAKE_AGY,
-    invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup"],
+    invoke: ["/qcr:review", "/qcr:scan", "/qcr:setup", "/qcr:selfimprove"],
     installVerb: "plugin install",
     repointVerb: "plugin install",
     fresh: (dir) => ["plugin list --json", `plugin install ${dir}`],
@@ -722,10 +722,10 @@ describe("qcr plugin across these hosts", () => {
     const said = out.join("\n");
     expect(said).toMatch(/^Claude Code: skipped: claude is not on PATH$/m);
     for (const [label, line] of [
-      ["Codex", "  Type $qcr:review, $qcr:scan or $qcr:setup."],
-      ["Copilot CLI", "  Type /qcr-review, /qcr-scan or /qcr-setup."],
-      ["Gemini CLI", "  Type /qcr:review, /qcr:scan or /qcr:setup."],
-      ["Antigravity", "  Type /qcr:review, /qcr:scan or /qcr:setup."],
+      ["Codex", "  Type $qcr:review, $qcr:scan, $qcr:setup or $qcr:selfimprove."],
+      ["Copilot CLI", "  Type /qcr-review, /qcr-scan, /qcr-setup or /qcr-selfimprove."],
+      ["Gemini CLI", "  Type /qcr:review, /qcr:scan, /qcr:setup or /qcr:selfimprove."],
+      ["Antigravity", "  Type /qcr:review, /qcr:scan, /qcr:setup or /qcr:selfimprove."],
     ] as const) {
       const at = out.findIndex((l) => l.startsWith(`${label}: installed at user scope, release `));
       expect(at, label).toBeGreaterThanOrEqual(0);

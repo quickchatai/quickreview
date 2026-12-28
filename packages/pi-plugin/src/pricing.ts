@@ -11,6 +11,8 @@
 // is not "free": a call that used tokens at a cost of exactly 0 is UNPRICED,
 // the meter counts it, and a measurement with any such call has no dollar
 // figure at all (`costUsd` null), never the sum of the calls that had one.
+// An engine other than pi that was not told what a call cost says so with a
+// cost of null, which is unpriced as well.
 // (The usage shape and the zero stamp are pi's: a message's usage.cost.total
 // is a number, a lens child's usage.cost is its sum, and a model with no
 // rates in pi's catalog is priced at 0 — VERIFY-ON-PIN.)
@@ -51,12 +53,18 @@ export function usedTokens(usage: unknown): boolean {
  * assistant message's `{ total }`. A call with no tokens (one that failed
  * before the model answered) cost nothing, and a usage with no cost recorded
  * says nothing either way. */
-export function isUnpricedUsage(usage: unknown): boolean {
-  if (typeof usage !== "object" || usage === null) return false;
+export const isZeroPriced = (usage: unknown): boolean => costOf(usage) === 0 && usedTokens(usage);
+
+/** The same, for the sessions of any engine: a cost of null is an engine's own word
+ * that it does not know, so that is unpriced, whatever the tokens say. */
+export const isUnpricedUsage = (usage: unknown): boolean =>
+  costOf(usage) === null || isZeroPriced(usage);
+
+/** The cost in a `usage` object as it stands there; undefined when it has none. */
+function costOf(usage: unknown): unknown {
+  if (typeof usage !== "object" || usage === null) return undefined;
   const raw = (usage as Record<string, unknown>)["cost"];
-  const cost = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
-  if (cost !== 0) return false;
-  return usedTokens(usage);
+  return typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
 }
 
 /** Dollar rendering for the whole scan/setup family; a missing measurement
@@ -69,12 +77,18 @@ const usdText = usd;
  * unknown` with both, `unknown (N rounds)` when nothing was priced at all.
  * A count that is null or absent (a record written before the count existed)
  * is not a zero: the sum is said as it is, and nothing is claimed about the
- * rest. `basis` is said after the sum (`at list prices`). */
-export function spendText(usd: number, unknownRounds?: number | null, basis = ""): string {
+ * rest. `basis` is said after the sum (`at list prices`); `part` is what the
+ * sum is made of, a scan's cases for one. */
+export function spendText(
+  usd: number,
+  unknownRounds?: number | null,
+  basis = "",
+  part = "round",
+): string {
   const sum = `${usdText(usd)}${basis === "" ? "" : ` ${basis}`}`;
   const n = unknownRounds ?? 0;
   if (!(n > 0)) return sum;
-  const rounds = `${n} round${n === 1 ? "" : "s"}`;
+  const rounds = `${n} ${part}${n === 1 ? "" : "s"}`;
   return usd > 0 ? `${sum} + ${rounds} unknown` : `unknown (${rounds})`;
 }
 
@@ -82,11 +96,32 @@ export function spendText(usd: number, unknownRounds?: number | null, basis = ""
  * it has no price for. */
 export const NO_PRICE_NO_STOP = "no price for this model: no dollar stop";
 
+/** The words for a run that was started with no dollar limit: a limit of
+ * null, which is a choice and never a missing price (that is a zero). */
+export const NO_DOLLAR_LIMIT = "no dollar limit";
+
+/** Said after a plan's name, of a run on an engine: what it does when the plan starts to
+ * bill for more use. `cap` is its dollar stop: null for none, and zero for one that can
+ * stop nothing. Nothing where the host does not say, as on pi. */
+export const whenBilledWords = (
+  run: "review" | "scan",
+  when: "stop" | "go" | undefined,
+  cap: number | null,
+): string =>
+  when === undefined
+    ? ""
+    : `; when it starts to bill for more use, this ${run} ` +
+      (when === "stop"
+        ? "ends"
+        : `goes on and is billed${cap !== null && cap > 0 ? `, up to ${usd(cap)}` : ""}`);
+
 /** The stop a scan run is held to, as every surface says it: its dollar cap,
- * or — a cap of zero, the total of estimates measured on readings pi stamped
- * at 0 — that there is none. The runner admits a zero-cap run's cases until it
- * sees spend (scanrun.ts), so a zero is never offered as "$0.00". */
-export function hardStopWords(capUsd: number): string {
+ * that it was started with none (null), or — a cap of zero, the total of
+ * estimates measured on readings pi stamped at 0 — that there can be none. The
+ * runner admits a zero-cap run's cases until it sees spend (scanrun.ts), so a
+ * zero is never offered as "$0.00". */
+export function hardStopWords(capUsd: number | null): string {
+  if (capUsd === null) return NO_DOLLAR_LIMIT;
   return capUsd > 0 ? `hard stop ${usd(capUsd)}` : NO_PRICE_NO_STOP;
 }
 
@@ -94,14 +129,81 @@ export function hardStopWords(capUsd: number): string {
  * call of such a model is stamped at exactly 0, so the run spent nothing it
  * could count: a case finished its reading at a cost of exactly 0, or the
  * run's own stop is 0 (its estimate was measured on such cases). A run that
- * counted any dollars is priced. */
+ * counted any dollars is priced, and one with no dollar limit (null) says
+ * nothing of its price by that. */
 export function scanRanUnpriced(run: {
-  cap_usd: number;
+  cap_usd: number | null;
   spent_usd: number;
   cases: ReadonlyArray<{ status: string; cost_usd: number | null }>;
 }): boolean {
   if (run.spent_usd > 0 || run.cases.length === 0) return false;
   return run.cap_usd === 0 || run.cases.some((c) => c.status === "done" && c.cost_usd === 0);
+}
+
+/** What the readers below look at of a scan run's case. */
+type SpentCase = {
+  status: string;
+  cost_usd: number | null;
+  estimate_usd: number | null;
+  finished_at: string | null;
+  started_at: string | null;
+};
+
+/** The cases of a run with no dollar limit that spent an amount nobody told,
+ * and had no estimate to stand in for it: the run's sum leaves them out. An
+ * estimate of zero is none: it was measured on readings without a price. (A run
+ * under a limit has none to count. There such a case ends the run, which says
+ * so, or it was handed its part of the limit and counts as all of that.) */
+export const untoldCases = (run: {
+  cap_usd: number | null;
+  cases: readonly SpentCase[];
+}): number =>
+  run.cap_usd !== null
+    ? 0
+    : run.cases.filter(
+        (c) =>
+          c.started_at !== null &&
+          c.finished_at !== null &&
+          c.cost_usd === null &&
+          (c.estimate_usd ?? 0) <= 0,
+      ).length;
+
+/** The cases nobody told the cost of that a run's sum counts all the same, and
+ * at what: at their estimate, or, where the limit was handed out before they
+ * started, at all they had of it. */
+export function unpricedCounted(run: {
+  cap_usd: number | null;
+  unpriced_cases: number;
+  cases: ReadonlyArray<SpentCase & { handed_usd?: number }>;
+}): { cases: number; handed: boolean } {
+  return {
+    cases: Math.max(0, run.unpriced_cases - untoldCases(run)),
+    handed: run.cases.some((c) => c.handed_usd !== undefined),
+  };
+}
+
+/** What a scan run spent, as JSON carries it: null where a sum would be too
+ * low or a zero that is no price. A run under a dollar limit keeps its sum. */
+export function scanSpentUsd(run: {
+  cap_usd: number | null;
+  spent_usd: number;
+  cases: readonly SpentCase[];
+}): number | null {
+  return run.cap_usd === null && (untoldCases(run) > 0 || scanRanUnpriced(run))
+    ? null
+    : run.spent_usd;
+}
+
+/** What a scan run with no dollar limit spent so far, in words: its sum, with
+ * the cases whose cost nobody told beside it, or that nobody knows. */
+export function scanSpentWords(run: {
+  cap_usd: number | null;
+  spent_usd: number;
+  cases: readonly SpentCase[];
+}): string {
+  return scanRanUnpriced(run)
+    ? "an unknown amount"
+    : spendText(run.spent_usd, untoldCases(run), "", "case");
 }
 
 /** What the lens children of one lens tool event (`subagent`, `launch_plan`,

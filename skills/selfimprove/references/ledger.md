@@ -17,4 +17,4 @@ The ledger is the one place the user reads to see where the loop stands, so upda
 - `NEEDS-OWNER.md` lists each finding left for the owner: the question, the options, and their trade-offs. Nothing listed here gets implemented.
 - `dispositions/r<N>.md` has one line per finding: fingerprint, verdict, packet, reason. Review files sit beside it.
 
-Every number in the ledger has to come from a command's output (`qcr scan status`, `findings`, the test runner). Don't estimate them.
+Every number in the ledger has to come from a command's output (the scan's `status` and `findings`, the test runner). Don't estimate them.

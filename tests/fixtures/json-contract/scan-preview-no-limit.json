@@ -1,0 +1,95 @@
+{
+  "schema_version": 2,
+  "ok": true,
+  "preview": {
+    "key": "0000000000000000",
+    "mode": "stage1",
+    "sha": "0000000000000000000000000000000000000000",
+    "path": null,
+    "cases": [
+      {
+        "id": "app",
+        "files": 1,
+        "lines": 3,
+        "estimate_usd": null
+      },
+      {
+        "id": "lib",
+        "files": 1,
+        "lines": 2,
+        "estimate_usd": null
+      }
+    ],
+    "files": 2,
+    "lines": 5,
+    "estimate_usd": null,
+    "cap_usd": null,
+    "rate": null,
+    "depth": "standard",
+    "rate_across_depth": false,
+    "calibration": {
+      "measured": 0,
+      "wanted": 3
+    },
+    "remaining_cases": 0,
+    "excluded": {
+      "test": 1,
+      "migration": 0,
+      "unreadable-kind": 0,
+      "excluded-glob": 0
+    },
+    "covered": 0,
+    "unassigned": [],
+    "unreadable": 0,
+    "skipped": [],
+    "settings": {
+      "tier": "standard",
+      "effort": "low",
+      "validator": false,
+      "validate_tier": null,
+      "model": "acme-cli/model-a",
+      "exclude": [],
+      "concurrency": 8
+    },
+    "delta": null,
+    "blockers": [],
+    "model": {
+      "spec": "acme-cli/model-a",
+      "provider": "acme-cli",
+      "id": "model-a",
+      "provider_name": "Acme Agent",
+      "source": "only-credential",
+      "pick": "engine-default",
+      "pi_default": null,
+      "custom": false,
+      "moved_from": null,
+      "priced": true,
+      "ask": false,
+      "credential": {
+        "kind": "oauth",
+        "origin": "stored",
+        "subscription": true
+      }
+    },
+    "alternatives": [],
+    "engine": {
+      "id": "acme",
+      "name": "Acme Agent",
+      "version": "4.5.6",
+      "sign_in": "signed in with your Acme subscription"
+    },
+    "notes": ["Acme Agent keeps its own instructions"],
+    "when_billed": "stop",
+    "spend_limit": "none"
+  },
+  "start": [
+    "--key",
+    "adf4515a725a1ca2",
+    "--sha",
+    "0000000000000000000000000000000000000000",
+    "--engine",
+    "acme",
+    "--spend-limit",
+    "none"
+  ]
+}

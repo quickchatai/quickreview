@@ -60,6 +60,7 @@ import type { LensRunConfig } from "./lens/runlens.js";
 import { LensWave, type EngineRoute, type EngineRouteRuntime } from "./lens/wave.js";
 import { lensLiveSinks, type RunLive } from "./livewire.js";
 import { PiHost, type PiHostOptions } from "./pisdk.js";
+import type { SessionHost } from "./sessionhost.js";
 import { credentialPaths, loginSourceDirs } from "./toolfence.js";
 import { checkToolUid, toolIdsOf } from "./tooluid.js";
 import type { BudgetReason } from "./budget.js";
@@ -75,7 +76,7 @@ export interface ReviewSdkOptions {
   makeHost?: (o: PiHostOptions) => Promise<PiHost>;
   /** The round's lens tool, given the spec it serves and the host its passes
    * run on. Omitted: the `engine` option's (or `extras`'). */
-  lens?: (spec: SessionSpec, host: PiHost) => RoundLensTools;
+  lens?: (spec: SessionSpec, host: SessionHost) => RoundLensTools;
   /** This process's env: the tool uid split is read from it, and pi looks for
    * a provider key in it under the spec's own. Omitted: `process.env`. */
   processEnv?: NodeJS.ProcessEnv;
@@ -92,7 +93,7 @@ export interface ReviewSdkOptions {
   engine?: {
     wave?: LensWave;
     plannedWave: boolean;
-    config?: (host: PiHost, spec: SessionSpec) => LensRunConfig;
+    config?: (host: SessionHost, spec: SessionSpec) => LensRunConfig;
   };
   /** The last resort of a turn its abort and dispose did not end
    * (packages/pi-plugin/src/engine/budget.ts). `qcr review` and the bench own their process and
@@ -133,9 +134,9 @@ export interface ReviewSdkOptions {
   route?: PiHostOptions["route"];
   /** A host built before the run over this agent dir, for a route that
    * resolved its model on it: the dir's sessions run on that host and no other
-   * is built. Undefined for a dir it has no host for. The runtime disposes it
-   * with the hosts it built itself. */
-  prebuilt?: (agentDir: string) => PiHost | undefined;
+   * is built. It need not be pi's (sessionhost.ts). Undefined for a dir it has
+   * no host for. The runtime disposes it with the hosts it built itself. */
+  prebuilt?: (agentDir: string) => SessionHost | undefined;
   /** The run's LiveEvent logs (ReviewOptions.runtime's request): with the
    * `engine` option, each lens pass logs to its own `lens-<id>.jsonl` beside
    * the round's main log, under the main session's identity, as a bot round's
@@ -153,7 +154,7 @@ export type ReviewSdkRuntime = EngineRouteRuntime & { dispose(): Promise<void> }
  * dir's agents, carry the reviewer stub and the same bash env allowlist as
  * the main session, and (with a context pack beside the round's ledger) warm
  * their cache groups with it. */
-export function engineLensConfig(host: PiHost, spec: SessionSpec): LensRunConfig {
+export function engineLensConfig(host: SessionHost, spec: SessionSpec): LensRunConfig {
   const base = lensRunConfigFromEnv(spec.env, host, spec.cwd);
   const root = spec.env["QCR_SANDBOX_ROOT"];
   if (root === undefined)
@@ -267,7 +268,9 @@ export function runLog(file: string): (line: string) => void {
  */
 export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRuntime {
   const procEnv = options.processEnv ?? process.env;
-  const hosts = new Map<string, Promise<{ rt: Runtime; host: PiHost }>>();
+  const hosts = new Map<string, Promise<{ rt: Runtime; host: SessionHost }>>();
+  /** The runtimes of the hosts that are built, for `stopped`, which cannot wait. */
+  const ready = new Set<Runtime>();
   const engine = options.engine;
   const wave = engine?.wave ?? new LensWave();
   // The tools of the host built last: one agent dir per review, so one.
@@ -317,7 +320,7 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     };
   }
 
-  function lensOf(spec: SessionSpec, host: PiHost): RoundLensTools {
+  function lensOf(spec: SessionSpec, host: SessionHost): RoundLensTools {
     if (options.lens === undefined)
       throw new Error("the review runtime has no lens tool: pass `engine`, `lens` or `extras`");
     return options.lens(spec, host);
@@ -329,7 +332,7 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
       throw new Error(`the review's spec names no absolute ${AGENT_DIR_ENV}: ${String(agentDir)}`);
     let built = hosts.get(agentDir);
     if (built === undefined) {
-      built = (async (): Promise<{ rt: Runtime; host: PiHost }> => {
+      built = (async (): Promise<{ rt: Runtime; host: SessionHost }> => {
         // The host the route was resolved on, when there is one; else one is
         // built now, from what the agent dir and the session's env hold.
         const host =
@@ -364,6 +367,7 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
               })(s)),
           ...(options.backstop ? { backstop: options.backstop } : {}),
         });
+        ready.add(rt);
         return { rt, host };
       })();
       // A host that failed to build is not kept: the next ask tries again.
@@ -378,14 +382,28 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     hosts.clear();
     lens = undefined;
     for (const b of await Promise.allSettled(all))
-      if (b.status === "fulfilled") b.value.host.dispose();
+      if (b.status === "fulfilled") {
+        ready.delete(b.value.rt);
+        // A host may have something to clear away: the release waits for it.
+        await b.value.host.dispose();
+      }
+  }
+
+  function stopped(): string | null {
+    for (const rt of ready) {
+      const why = rt.stopped?.() ?? null;
+      if (why !== null) return why;
+    }
+    return null;
   }
 
   async function open(
     spec: SessionSpec,
     start: (rt: Runtime) => Promise<RuntimeSession>,
   ): Promise<RuntimeSession> {
-    // Every session is ours and runs its tools as the tool uid.
+    // A session on pi runs its tools as the tool uid. One on another engine does not:
+    // `namedEngine` (src/engineflag.ts) has refused it before this, unless the shared uid
+    // was accepted.
     checkToolUid(procEnv, { what: "the SDK runtime", instead: "", isolated: true });
     const rt = await runtimeFor(spec);
     const session = await start(rt);
@@ -409,6 +427,7 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     create: (spec) => open(spec, (rt) => rt.create(spec)),
     resume: (file, spec) => open(spec, (rt) => rt.resume(file, spec)),
     dispose,
+    stopped,
     ...(route ? { engineLens: route } : {}),
   };
 }

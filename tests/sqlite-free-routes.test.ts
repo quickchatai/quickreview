@@ -91,7 +91,10 @@ describe("the sqlite-free routes fence", () => {
   // MUTATION: route `scan` to the app's main again — its route is "app", and
   // this fails.
   it("every sqlite-free verb has its own route in the front door", () => {
-    for (const verb of SQLITE_FREE_VERBS) expect(binRoute([verb]).route, verb).toBe(verb);
+    for (const verb of SQLITE_FREE_VERBS) {
+      const words = verb.split(" ");
+      expect(binRoute(words).route, verb).toBe(words[0]);
+    }
   });
 
   it("cuts only the front door's own edge to the app's main, and follows the rest", () => {
@@ -263,6 +266,26 @@ describe("the bin's front door where the SQLite driver cannot load", () => {
     await runBin(["model", "nonsense"]);
     expect(process.exitCode).toBe(2);
     expect(err.join("\n")).toMatch(/usage: qcr model/);
+  });
+
+  // What a review here needs, and the brief that sets a repository's profile up.
+  // With an empty PATH no `git` and no `gh` answers, so the checks' own result is
+  // not read here, only that they were made (tests/setup-cli.test.ts has the rest).
+  // MUTATION: route `setup` to the app's main whatever follows it: the main loads
+  // the store, the driver throws, and the hint replaces both answers.
+  it("qcr setup check and setup profile answer", { timeout: HEAVY_TIMEOUT_MS }, async () => {
+    process.env.PATH = join(dir, "no-tools");
+    process.env.PI_CODING_AGENT_DIR = join(dir, "pi-agent");
+    await runBin(["setup", "check", "--json"]);
+    const checked = JSON.parse(out.join("\n")) as { ok: boolean; checks: Array<{ id: string }> };
+    expect(checked).toHaveProperty("schema_version");
+    expect(checked.checks.map((c) => c.id)).toContain("git");
+    expect(process.exitCode ?? 0).toBe(checked.ok ? 0 : 1);
+    out.length = 0;
+    await runBin(["setup", "profile", "--json"]);
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ ok: true });
+    expect(err.join("\n")).not.toMatch(/state database|better-sqlite3/);
   });
 
   // The own-account refresh the crontab runs every 20 minutes, and its check:

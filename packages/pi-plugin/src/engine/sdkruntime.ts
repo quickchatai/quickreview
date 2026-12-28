@@ -1,7 +1,8 @@
-// sdkRuntime: the runtime port (port.ts) hosted in-process on the pi SDK, through
-// PiHost (pisdk.ts, the only module that builds an SDK session).
+// sdkRuntime: the runtime port (port.ts) hosted in-process on a session host
+// (sessionhost.ts): the pi SDK through PiHost (pisdk.ts, the only module that
+// builds an SDK session), or a host that runs its sessions some other way.
 //
-// One session is one live AgentSession. Turns run one at a time, in order: the
+// One session is one live HostSession. Turns run one at a time, in order: the
 // first is `prompt`, each later one a `followUp` that waits behind the turn in
 // flight, and a `steer` goes into the turn in flight through pi's own steering
 // queue (the one thing a process runtime cannot do).
@@ -28,12 +29,12 @@ import {
 } from "node:fs";
 import type { WriteStream } from "node:fs";
 import { calculateCost } from "@earendil-works/pi-ai";
-import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { splitModelSpec, type ThinkingLevel } from "../reviewconfig.js";
 import { TurnBudget, type BudgetReason } from "./budget.js";
 import { usageCost } from "../pricing.js";
 import { trackSession } from "./livesessions.js";
-import type { HostSessionSpec, PiHost } from "./pisdk.js";
+import type { HostSessionSpec } from "./pisdk.js";
 import {
   RuntimeUnsupportedError,
   type CompactOutcome,
@@ -48,6 +49,7 @@ import {
   type TurnOptions,
   type TurnResult,
 } from "./port.js";
+import type { HostSession, SessionHost } from "./sessionhost.js";
 
 /** What only the route knows about a session, beyond the port's plain data: the
  * extension factories and tools it carries (P3's factories, the lens tool), the
@@ -122,7 +124,7 @@ class SdkSession implements RuntimeSession {
 
   constructor(
     private readonly spec: SessionSpec,
-    private readonly session: AgentSession,
+    private readonly session: HostSession,
     /** A reopened session: its history is the first turn, so a message may
      * follow it with no prompt. */
     private readonly resumed = false,
@@ -175,7 +177,13 @@ class SdkSession implements RuntimeSession {
   async steer(text: string, options?: LateTurnOptions): Promise<Delivery> {
     // Nothing running: there is no turn to steer, so the message starts one.
     if (this.pending === 0 || this.disposed) return this.followUp(text, options);
-    await this.session.steer(text);
+    try {
+      await this.session.steer(text);
+    } catch (e) {
+      // A host that cannot reach a running turn says so by type.
+      if (e instanceof RuntimeUnsupportedError) return { status: "unsupported", reason: e.message };
+      throw e;
+    }
     return { status: "queued" };
   }
 
@@ -361,6 +369,9 @@ class SdkSession implements RuntimeSession {
     this.budget = budget;
     for (const event of this.charged.splice(0)) budget.observe(event);
     this.writeHeader();
+    // A session that holds its cap itself is told it before each turn: the
+    // follow-up's is what the round has left.
+    this.session.ownCap?.set(capUsd);
     let failure: string | null = null;
     try {
       await this.session.prompt(text);
@@ -375,6 +386,7 @@ class SdkSession implements RuntimeSession {
     // written so far must be on disk by then.
     await new Promise<void>((resolve) => this.events.write("", () => resolve()));
     const tripped = budget.tripped;
+    const ranOut = this.session.ownCap?.hit() === true;
     if (failure === null && this.providerError !== null) {
       failure = this.providerError;
       appendFileSync(this.spec.stderrFile, `${String(failure)}\n`);
@@ -382,11 +394,11 @@ class SdkSession implements RuntimeSession {
     return {
       // No exit status in process: 0 when the turn ran to its end, null when it
       // was stopped (by us, or a limit), 1 when pi refused or failed it.
-      code: tripped !== null || this.stopped ? null : failure !== null ? 1 : 0,
+      code: tripped !== null || ranOut || this.stopped ? null : failure !== null ? 1 : 0,
       timedOut: tripped === "timeout",
       streamError: this.streamError,
       spentUsd: budget.spentUsd,
-      capped: tripped === "cap",
+      capped: tripped === "cap" || ranOut,
     };
   }
 
@@ -400,8 +412,15 @@ class SdkSession implements RuntimeSession {
 
   private onEvent(event: AgentSessionEvent): void {
     // The cap reads the lens children's spend off the updates, so it sees them;
-    // the file and the listeners do not.
-    this.budget?.observe(event);
+    // the file and the listeners do not. A session that holds its cap itself
+    // prices a message when the turn is over: counted, with nothing to stop.
+    if (
+      this.session.ownCap !== undefined &&
+      event.type === "message_end" &&
+      event.message.role === "assistant"
+    )
+      this.budget?.count(event);
+    else this.budget?.observe(event);
     if (event.type === "message_end") {
       const m = event.message as { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
       if (m.role === "assistant")
@@ -448,7 +467,7 @@ class SdkSession implements RuntimeSession {
 /** The level the host's route carries (its pin's `:level`), or null: no
  * route, or a route that names none. A host with no route says so when the
  * session is made, not here. */
-async function routeLevel(host: PiHost): Promise<string | null> {
+async function routeLevel(host: SessionHost): Promise<string | null> {
   try {
     const routed = await host.route();
     return routed.ok ? routed.route.thinking : null;
@@ -457,8 +476,8 @@ async function routeLevel(host: PiHost): Promise<string | null> {
   }
 }
 
-/** The runtime that hosts a session in this process, on `host`'s pi SDK. */
-export function sdkRuntime(host: PiHost, options: SdkRuntimeOptions = {}): Runtime {
+/** The runtime that drives `host`'s sessions from this process. */
+export function sdkRuntime(host: SessionHost, options: SdkRuntimeOptions = {}): Runtime {
   /** One session from a spec, new or reopened. `persist` is the one place the
    * two differ. */
   async function open(
@@ -490,6 +509,8 @@ export function sdkRuntime(host: PiHost, options: SdkRuntimeOptions = {}): Runti
       ...(spec.agentsFiles ? { agentsFiles: spec.agentsFiles } : {}),
       ...(spec.tools ? { tools: spec.tools } : {}),
       ...(persist ? { persist } : {}),
+      // Known when the session is made, since its lenses start before its first turn.
+      ...(spec.limits.capUsd !== undefined ? { capUsd: spec.limits.capUsd } : {}),
       onExtensionError: (e) =>
         appendFileSync(spec.stderrFile, `Extension error (${e.extensionPath}): ${e.error}\n`),
       ...options.extras?.(spec),
@@ -523,5 +544,6 @@ export function sdkRuntime(host: PiHost, options: SdkRuntimeOptions = {}): Runti
         );
       return open(spec, { resumeFile: sessionFile }, true);
     },
+    stopped: () => host.stopped?.() ?? null,
   };
 }

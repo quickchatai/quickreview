@@ -143,6 +143,17 @@ export interface RouteAlternative {
   priced: boolean;
 }
 
+/** A reviewing engine that is not pi: a coding agent's own command, on the
+ * login the person has there. Named in a run's words and in its JSON; it
+ * decides nothing. */
+export interface EngineName {
+  /** The host's id, as `--engine` takes it. */
+  readonly id: string;
+  /** As a person reads it. */
+  readonly name: string;
+  readonly version: string;
+}
+
 export interface ModelRoute {
   provider: string;
   modelId: string;
@@ -152,7 +163,9 @@ export interface ModelRoute {
   /** The level a pin's `:suffix` named, for the main session only. */
   thinking: string | null;
   source: RouteSource;
-  pick: "pinned" | "newest" | "pi-default";
+  /** `engine-default`: an engine other than pi runs the model it uses for this
+   * account when none is named. */
+  pick: "pinned" | "newest" | "pi-default" | "engine-default";
   /** pi's own default on the provider when the pick differs from it. */
   piDefaultId: string | null;
   /** The id is not in pi's catalog: pi sends it as a custom id. */
@@ -669,6 +682,7 @@ export function routeWhy(
 export function routePicked(route: ModelRoute): string | null {
   if (route.pick === "pinned") return null;
   if (route.pick === "pi-default") return `pi's default on ${route.providerName}`;
+  if (route.pick === "engine-default") return `${route.providerName}'s default for your account`;
   return (
     `the newest version on ${route.providerName}` +
     (route.piDefaultId !== null ? ` (pi's own default there: ${route.piDefaultId})` : "")

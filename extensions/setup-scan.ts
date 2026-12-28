@@ -493,6 +493,8 @@ export type SdkLeaves = (o: {
   transcriptDir: string;
   env: NodeJS.ProcessEnv;
   onExpired: (reason: string) => void;
+  /** Stop the run and say why: in the log, and with `record` on the run too. */
+  stop: (reason: string, o?: { record?: boolean }) => void;
 }) => CaseRunner | Promise<CaseRunner>;
 
 /** The scan leaf runner: the driver's SDK runner (`sdkLeaves`, built on first
@@ -500,20 +502,32 @@ export type SdkLeaves = (o: {
  * SDK sessions — runs every case on the process runner (`piCaseRunner`, one
  * child pi leaf per case), as the companion's survey and replay do. The
  * config is read per case, as `settingsOf` reads the live config; an
- * unreadable config runs the process runner too. */
+ * unreadable config runs the process runner too.
+ *
+ * `proc` is null for a scan on another engine than pi: a case then runs on
+ * `sdkLeaves` or fails, and is never moved to a child pi on another login. Such
+ * a runner learns what a case cost only when it ends, so it says that it holds
+ * the limit it is handed (`CaseRunner.holdsCap`). */
 export function scanLeafRunner(
-  proc: CaseRunner,
+  proc: CaseRunner | null,
   root: string,
   env: NodeJS.ProcessEnv,
   sdkLeaves?: () => CaseRunner | Promise<CaseRunner>,
 ): CaseRunner {
   let sdk: Promise<CaseRunner> | undefined;
   return {
+    ...(proc === null ? { holdsCap: true as const } : {}),
     async run(spec, signal, onCost) {
       const loaded = loadScanConfig(root, env);
       // `[pi] lens_runtime` is not read here: a scan leaf is a leaf and never
       // gets a lens tool, so the key (engine by default) changes nothing.
-      if (!loaded.ok || sdkLeaves === undefined) return proc.run(spec, signal, onCost);
+      if (!loaded.ok || sdkLeaves === undefined) {
+        if (proc !== null) return proc.run(spec, signal, onCost);
+        const reason = loaded.ok
+          ? "this process has nothing to run a case on"
+          : loaded.errors.join("; ");
+        return { ok: false, reason, cost_usd: 0 };
+      }
       try {
         sdk ??= Promise.resolve(sdkLeaves());
         return (await sdk).run(spec, signal, onCost);
@@ -554,6 +568,9 @@ export function buildScan(
    * also names the logins a case must outlive: its provider's, and those of
    * the tiers and lenses the config pins to a model of their own. */
   route?: () => { spec: string; provider: string; credential?: { origin: string } } | undefined,
+  /** The cases run on another engine than pi: on `sdkLeaves` alone, and on no
+   * login of pi's. */
+  onEngine = false,
 ): {
   scan: ScanRunner;
   findings: FindingsStore;
@@ -583,14 +600,17 @@ export function buildScan(
     unitCut: engine,
     // In the scan container: each case on a fresh refresh-disabled copy of
     // the companion's login; a token a case would not outlive stops the run.
-    cases: ({ agentsDir, transcriptDir, stop }) =>
-      scanCasesForEnv(
+    cases: ({ agentsDir, transcriptDir, stop }) => {
+      const leaves =
+        sdkLeaves &&
+        (() => sdkLeaves({ agentsDir, cwd: root, transcriptDir, env, onExpired: stop, stop }));
+      if (onEngine) return scanLeafRunner(null, root, env, leaves);
+      return scanCasesForEnv(
         scanLeafRunner(
           piCaseRunner({ agentsDir, cwd: root, transcriptDir, ...(route ? { route } : {}) }),
           root,
           env,
-          sdkLeaves &&
-            (() => sdkLeaves({ agentsDir, cwd: root, transcriptDir, env, onExpired: stop })),
+          leaves,
         ),
         env,
         stop,
@@ -599,7 +619,8 @@ export function buildScan(
         // A route on an environment key needs no login file: the release
         // wrapper's headless scan has none to copy, and its cases still run.
         () => routeOnLogin(route?.()),
-      ),
+      );
+    },
     closeFixedTickets: async () => (triage ? triage.closeFixed() : { closed: [], problems: [] }),
     lease,
     log: (line) => console.error(line),

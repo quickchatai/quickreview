@@ -10,13 +10,14 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { loadImageSniffer } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import {
@@ -156,6 +157,41 @@ describe("the fence on paths", () => {
     const fence = createToolFence({ dirs: [via] });
     expect(refused(fence, join(agent, "auth.json"))).toBe(true);
     expect(refused(fence, join(via, "auth.json"))).toBe(true);
+  });
+
+  // A Mac's usual file system, stood for by one that knows a second spelling of the
+  // agent dir: the plain call hands it back as it was given, the native one says what is
+  // on disk.
+  // MUTATION: call the plain realpathSync in realOrIntended or in roots() — this fails.
+  it("takes another spelling of a folder for that folder, where the file system does", async () => {
+    const real = realpathSync.native;
+    const onDisk = (p: string): string => p.replace(/\/AGENT(?=\/|$)/, "/agent");
+    const plain = (p: string): string => {
+      real(onDisk(p));
+      return p;
+    };
+    vi.resetModules();
+    vi.doMock("node:fs", async (original) => ({
+      ...(await original<typeof import("node:fs")>()),
+      realpathSync: Object.assign(plain, { native: (p: string) => real(onDisk(p)) }),
+    }));
+    try {
+      const { createToolFence: made } =
+        await import("@quickchatai/pi-quickreview/src/engine/toolfence.js");
+      const at = real(dir);
+      for (const [told, asked] of [
+        ["agent", "AGENT"],
+        ["AGENT", "agent"],
+      ] as const) {
+        const fence = made({ dirs: [join(at, told)] });
+        for (const file of ["auth.json", "not-yet-there"])
+          expect(() => fence.check(join(at, asked, file)), asked).toThrow("access refused");
+        expect(() => fence.check(join(at, "work", "a.txt"))).not.toThrow();
+      }
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
   });
 
   it("a descriptor of a fenced file is refused whatever path opened it", async () => {

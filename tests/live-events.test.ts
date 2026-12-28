@@ -123,6 +123,29 @@ describe("the writer's lines", () => {
     });
   });
 
+  // On another engine than pi only the last message of a turn tells what it cost, and one
+  // that was cut off tells that nobody knows. A reader must see neither as a zero.
+  // MUTATION: write `cost_usd: usage.cost` in the writer's messageEnd: this fails.
+  it("tells a cost a message does not say, and one nobody knows, from a real one", () => {
+    const dir = roundDir();
+    const sink = createLiveWriter({ dir }).main(META);
+    const tokens = { input: 10, output: 2, cacheRead: 5 };
+    const costs = [{}, { cost: { total: null } }, { cost: { total: 0 } }, { cost: 0.5 }];
+    for (const cost of costs)
+      sink.feed({
+        type: "message_end",
+        message: { role: "assistant", content: [], usage: { ...tokens, ...cost } },
+      });
+    sink.close();
+    const said = { input: 10, output: 2, cache_read: 5 };
+    expect(read(dir).flatMap((e) => (e.type === "message_end" ? [e.usage] : []))).toEqual([
+      said,
+      { ...said, cost_usd: null },
+      { ...said, cost_usd: 0 },
+      { ...said, cost_usd: 0.5 },
+    ]);
+  });
+
   it("keeps a lens tool's arguments, a plain tool's preview, and the parent call", () => {
     const dir = roundDir();
     const sink = createLiveWriter({ dir }).main(META);

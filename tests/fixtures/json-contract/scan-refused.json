@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "ok": false,
   "errors": [
     "the plan changed since that preview (key stale, now 96de57c41fbf5752) — preview again and show the operator the new cost"

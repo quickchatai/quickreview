@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "setup-result.v1.json",
+  "title": "qcr setup check|profile --json, version 1",
+  "description": "One JSON object per call. schema_version leads every payload; ok says whether the call succeeded, and for a check whether everything a review needs is there. Fields beyond those named may appear without a version change; a caller ignores what it does not know and refuses a schema_version it does not know. `qcr setup check` answers {ok, engine, checks}, `qcr setup profile` {ok, brief}. A refusal is {ok:false, errors:[…]}.",
+  "type": "object",
+  "required": ["schema_version", "ok"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "This schema's version."
+    },
+    "ok": {
+      "type": "boolean",
+      "description": "check: every check that is not optional is ok."
+    },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "engine": {
+      "type": "string",
+      "description": "check: what the checks were made for, as --engine takes it; pi when none was named."
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check"
+      },
+      "description": "check: one entry for each thing a review needs, in the order to fix them."
+    },
+    "brief": {
+      "type": "string",
+      "description": "profile: the instructions that set this repository's profile up, for the coding agent the person talks to. Printing them starts nothing."
+    }
+  },
+  "$defs": {
+    "check": {
+      "type": "object",
+      "required": ["id", "title", "ok", "optional", "detail"],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "optional": {
+          "type": "boolean",
+          "description": "A review works without it."
+        },
+        "detail": {
+          "type": "string",
+          "description": "What was found; when ok is false, what is missing and how to fix it. Never an account's details."
+        }
+      }
+    }
+  }
+}

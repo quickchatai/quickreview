@@ -10,6 +10,16 @@
 // named `review-*-v1` are the measured model's, and a review version 1 cannot
 // state is refused in words (the last block of the review section).
 //
+// The scan family is at version 2 (schemas/scan-result.v2.json): a scan may
+// run with no dollar limit, so a started run's cap and stage 0's may be null.
+// The goldens named `scan-*-no-limit` are such a scan's. Version 1
+// (schemas/scan-result.v1.json) is still printed for contracts 1 and 2: the
+// same payload under the older number, since what it has no way to state is
+// refused before it is printed (tests/spend-limit.test.ts).
+//
+// The setup family (schemas/setup-result.v1.json) is `qcr setup check` and
+// `profile`; its payloads are driven live in tests/setup-cli.test.ts.
+//
 // Two checks per payload. The committed golden outputs (fixtures/json-contract)
 // validate against the schema — the contract a plugin reads. The same verbs,
 // driven live over fakes (a fake pi script, a faked scan runner; no model, no
@@ -36,16 +46,19 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ScanTriage } from "../src/setup/triage.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
-import { runScanCli, type ScanCliDeps } from "../src/scancli.js";
+import type { ScanRouteAnswer } from "../src/engine/caserunner-sdk.js";
+import { runScanCli, scanRoutePort, type ScanCliDeps } from "../src/scancli.js";
 import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 import {
   REVIEW_SCHEMA_VERSION,
   SCAN_SCHEMA_VERSION,
+  SETUP_SCHEMA_VERSION,
   V2_PREVIEW_FIELDS,
   VERSION_SCHEMA_VERSION,
   withSchemaVersion,
 } from "@quickchatai/pi-quickreview/src/contract.js";
 import { MEASURED } from "@quickchatai/pi-quickreview/src/measured.js";
+import type { ScanRouted } from "@quickchatai/pi-quickreview/src/scan/scanrun.js";
 import { renderVersion, versionInfo } from "../src/version.js";
 import { validate } from "./helpers/json-schema-lite.js";
 import { FAKE_ROUTE_MODEL, writeFakeProvider } from "./helpers/fake-openai.js";
@@ -69,7 +82,10 @@ const schemaOf = (name: string): Json =>
 const review = schemaOf("review-result.v2");
 /** The version before: what a caller on contract 1 reads. */
 const reviewV1 = schemaOf("review-result.v1");
-const scan = schemaOf("scan-result.v1");
+const scan = schemaOf("scan-result.v2");
+/** The version before: what a caller on contract 1 or 2 reads. */
+const scanV1 = schemaOf("scan-result.v1");
+const setup = schemaOf("setup-result.v1");
 const versionSchema = schemaOf("version.v1");
 
 /** What a payload was captured as, so the goldens can be rewritten. */
@@ -129,6 +145,8 @@ const SCAN_GOLDENS = [
   "scan-refused",
   "scan-threat-model-propose",
 ];
+/** A scan on an engine other than pi, with no dollar limit. */
+const SCAN_NO_LIMIT_GOLDENS = ["scan-preview-no-limit", "scan-threat-model-no-limit"];
 
 describe("the committed golden outputs", () => {
   it.skipIf(UPDATE).each(REVIEW_GOLDENS)("%s validates against review-result.v2", (name) => {
@@ -146,10 +164,20 @@ describe("the committed golden outputs", () => {
     if (preview !== undefined) expect(typeof preview["estimate_usd"]).toBe("number");
   });
 
-  it.skipIf(UPDATE).each(SCAN_GOLDENS)("%s validates against scan-result.v1", (name) => {
-    const g = golden(name);
-    expect(g["schema_version"]).toBe(SCAN_SCHEMA_VERSION);
-    expect(validate(scan, g)).toEqual([]);
+  it.skipIf(UPDATE).each([...SCAN_GOLDENS, ...SCAN_NO_LIMIT_GOLDENS])(
+    "%s validates against scan-result.v2",
+    (name) => {
+      const g = golden(name);
+      expect(g["schema_version"]).toBe(SCAN_SCHEMA_VERSION);
+      expect(validate(scan, g)).toEqual([]);
+    },
+  );
+
+  // Contracts 1 and 2 read the same object under the older number.
+  // MUTATION: re-type or require a field in schemas/scan-result.v2.json that
+  // version 1 does not have, and print it - this fails.
+  it.skipIf(UPDATE).each(SCAN_GOLDENS)("%s is version 1's too, but for the number", (name) => {
+    expect(validate(scanV1, { ...golden(name), schema_version: 1 })).toEqual([]);
   });
 
   it("a detached review that ended without output reports result:null", () => {
@@ -161,15 +189,33 @@ describe("the committed golden outputs", () => {
 
   it("a detached scan start and a scan stop validate", () => {
     const started = {
-      schema_version: 1,
+      schema_version: 2,
       ok: true,
       run: { id: "scan-1", mode: "calibration", sha: SHA, cases: 3, cap_usd: 3 },
       log: "/tmp/x.log",
     };
     expect(validate(scan, started)).toEqual([]);
-    const stopped = { schema_version: 1, ok: true, run: "scan-1", answer: "scan scan-1 stopped" };
+    expect(validate(scanV1, { ...started, schema_version: 1 })).toEqual([]);
+    // no dollar limit: version 2 says it, and version 1 has no way to
+    const unlimited = { ...started, run: { ...started.run, cap_usd: null } };
+    expect(validate(scan, unlimited)).toEqual([]);
+    expect(validate(scanV1, { ...unlimited, schema_version: 1 })).not.toEqual([]);
+    const stopped = { schema_version: 2, ok: true, run: "scan-1", answer: "scan scan-1 stopped" };
     expect(validate(scan, stopped)).toEqual([]);
     expect(validate(scan, { ...stopped, run: 5 })).not.toEqual([]);
+  });
+
+  it("a setup check, a profile brief and a refusal validate", () => {
+    const check = { id: "git", title: "git", ok: false, optional: false, detail: "install git" };
+    const base = { schema_version: SETUP_SCHEMA_VERSION };
+    for (const o of [
+      { ...base, ok: false, engine: "pi", checks: [check, { ...check, ok: true }] },
+      { ...base, ok: true, brief: "Set the profile up." },
+      { ...base, ok: false, errors: ["not a git repository"] },
+    ])
+      expect(validate(setup, o)).toEqual([]);
+    const { detail: _fix, ...bare } = check;
+    expect(validate(setup, { ...base, ok: false, engine: "pi", checks: [bare] })).not.toEqual([]);
   });
 
   it.skipIf(UPDATE)("version validates against version.v1", () => {
@@ -182,7 +228,15 @@ describe("the committed golden outputs", () => {
       readdirSync(GOLDEN_DIR)
         .map((f) => f.replace(/\.json$/, ""))
         .sort(),
-    ).toEqual([...REVIEW_GOLDENS, ...REVIEW_V1_GOLDENS, ...SCAN_GOLDENS, "version"].sort());
+    ).toEqual(
+      [
+        ...REVIEW_GOLDENS,
+        ...REVIEW_V1_GOLDENS,
+        ...SCAN_GOLDENS,
+        ...SCAN_NO_LIMIT_GOLDENS,
+        "version",
+      ].sort(),
+    );
   });
 
   // A result stored under version 1 is restamped as version 2 only when its
@@ -207,11 +261,17 @@ describe("the committed golden outputs", () => {
     expect(
       (reviewV1["properties"] as Record<string, { const?: number }>)["schema_version"]!.const,
     ).toBe(1);
-    expect(scan["$id"]).toBe("scan-result.v1.json");
+    expect(scan["$id"]).toBe("scan-result.v2.json");
+    expect(scanV1["$id"]).toBe("scan-result.v1.json");
+    expect(
+      (scanV1["properties"] as Record<string, { const?: number }>)["schema_version"]!.const,
+    ).toBe(1);
+    expect(setup["$id"]).toBe("setup-result.v1.json");
     expect(versionSchema["$id"]).toBe("version.v1.json");
     for (const [s, v] of [
       [review, REVIEW_SCHEMA_VERSION],
       [scan, SCAN_SCHEMA_VERSION],
+      [setup, SETUP_SCHEMA_VERSION],
       [versionSchema, VERSION_SCHEMA_VERSION],
     ] as const)
       expect((s["properties"] as Record<string, { const?: number }>)["schema_version"]!.const).toBe(
@@ -244,10 +304,10 @@ describe("qcr version", () => {
     expect(v.schemas).toEqual({ review: REVIEW_SCHEMA_VERSION, scan: SCAN_SCHEMA_VERSION });
     expect(v.pi).toEqual({ package: "@earendil-works/pi-coding-agent", version: "1.10.0" });
     expect(renderVersion(v)).toMatch(
-      /JSON schemas: review v2, scan v1; host-plugin contracts: 1, 2$/m,
+      /JSON schemas: review v2, scan v2; host-plugin contracts: 1, 2, 3$/m,
     );
     // an added field: the version family stays at 1
-    expect(v.contracts).toEqual([1, 2]);
+    expect(v.contracts).toEqual([1, 2, 3]);
     expect(VERSION_SCHEMA_VERSION).toBe(1);
     expectContract(versionSchema, "version", VERSION_SCHEMA_VERSION, v as unknown as Json);
   });
@@ -381,8 +441,11 @@ const MEASURED_SPEC = `local/${MEASURED.model_id}`;
 
 /** The fixture config with no model pinned, as the shipped one: the review
  * runs on the route, and the preview says which model that is. */
-const onTheRoute = (): ReturnType<typeof contextFor>["cfg"] => ({
+const onTheRoute = (
+  spend_limit = ctx.cfg.engine.spend_limit,
+): ReturnType<typeof contextFor>["cfg"] => ({
   ...ctx.cfg,
+  engine: { ...ctx.cfg.engine, spend_limit },
   models: {
     ...ctx.cfg.models,
     model: "",
@@ -395,9 +458,10 @@ async function reviewJson(
   piBin: string,
   args: string[],
   stdin?: string,
-  /** The pi home the route is resolved over, and the contract the caller
-   * reads (`qcr --schema N`); default: the unmeasured home, the code's own. */
-  on: { home?: string; contract?: number } = {},
+  /** The pi home the route is resolved over, the contract the caller reads
+   * (`qcr --schema N`), and the config's `[engine] spend_limit`; default: the
+   * unmeasured home, the code's own, and the config as it is. */
+  on: { home?: string; contract?: number; spendLimit?: "none" } = {},
 ): Promise<[number, Json]> {
   const lines: string[] = [];
   const code = await runReviewCli(args, true, {
@@ -408,7 +472,7 @@ async function reviewJson(
     root,
     agentDir: on.home ?? piHome,
     ...(on.contract !== undefined ? { contract: on.contract } : {}),
-    cfg: onTheRoute(),
+    cfg: onTheRoute(on.spendLimit),
     ecosystem: ctx.ecosystem,
     runtime: piCliRuntime({ bin: piBin }),
     // The model is resolved as `qcr review` resolves it, over the pi home above.
@@ -619,6 +683,33 @@ describe("qcr review --json", () => {
     expect(validate(review, refused)).toEqual([]);
   });
 
+  // On pi, where it is the person's word alone.
+  // MUTATION: `noLimit: false` in runReviewCli's routeRun (src/reviewcli.ts): the review stops
+  // at a price all the same, and the preview says so.
+  it("the person's word takes the dollar limit off, by the flag or by the config", async () => {
+    const repo = mkRepo("no-limit");
+    const ask = async (args: string[], config?: "none"): Promise<unknown> => {
+      const [code, o] = await reviewJson(repo, "false", ["--preview", ...args], undefined, {
+        ...(config ? { spendLimit: config } : {}),
+      });
+      expect(code).toBe(0);
+      expect(validate(review, o)).toEqual([]);
+      return o["preview"];
+    };
+    const none = { spend_limit: "none", cap_usd: null };
+    expect(await ask(["--spend-limit", "none"])).toMatchObject(none);
+    expect(await ask([], "none")).toMatchObject(none);
+    // A limit that is named for this run is the later word, by either flag.
+    for (const [args, cap] of [
+      [["--limit", "5"], 5],
+      [["--spend-limit", "on"], 15],
+    ] as const) {
+      const held = await ask([...args], "none");
+      expect(held).toMatchObject({ cap_usd: cap });
+      expect(held).not.toHaveProperty("spend_limit");
+    }
+  });
+
   it("--to json without --json is versioned too", async () => {
     const lines: string[] = [];
     await runReviewCli(["--preview", "--to", "json"], false, {
@@ -750,4 +841,117 @@ describe("qcr scan --json", () => {
     expectContract(scan, "scan-threat-model-propose", SCAN_SCHEMA_VERSION, stage0);
     expect((stage0["preview"] as Json)["mode"]).toBe("threat-model");
   }, 60_000);
+
+  // The fields of a run on an engine and of one with no limit are additions
+  // inside `preview`; what version 2 re-typed is the cap that may be null.
+  // MUTATION: put `"type": "number"` back on threatModelPreview's cap_usd in
+  // schemas/scan-result.v2.json - this fails.
+  it("a scan with no dollar limit, on an engine, states a null cap and what runs it", async () => {
+    const rig = scanRig({ dir: mkdtempSync(join(tmp, "scan-free-")) });
+    const lines: string[] = [];
+    // What the host took off the command: a start repeats it.
+    const startFlags = ["--engine", "acme", "--spend-limit", "none"];
+    const routed: ScanRouted = {
+      result: {
+        ok: true,
+        route: {
+          provider: "acme-cli",
+          modelId: "model-a",
+          providerName: "Acme Agent",
+          spec: "acme-cli/model-a",
+          thinking: null,
+          source: "only-credential",
+          pick: "engine-default",
+          piDefaultId: null,
+          custom: false,
+          movedFrom: null,
+          credential: { kind: "oauth", origin: "stored", subscription: true },
+          priced: true,
+          ask: false,
+          alternatives: [],
+          notices: [],
+        },
+      },
+      surface: "app",
+      engine: { id: "acme", name: "Acme Agent", version: "4.5.6" },
+      modelLines: ["model: acme-cli/model-a"],
+      signIn: "signed in with your Acme subscription",
+      notes: ["Acme Agent keeps its own instructions"],
+      spendLimit: "none",
+      whenBilled: "stop",
+    };
+    const deps: ScanCliDeps = {
+      scan: rig.scan,
+      findings: rig.findings,
+      settingsOf: rig.settingsOf,
+      triage: null,
+      afterMatch: null,
+      home: rig.home,
+      out: (l) => lines.push(l),
+      detach: async () => ({ ok: false, errors: ["no detached driver in this test"] }),
+      sleep: async () => {},
+      now: () => Date.parse("2026-09-29T12:00:00Z"),
+      route: async () => routed,
+      startFlags,
+    };
+    for (const [name, args] of [
+      ["scan-preview-no-limit", ["preview"]],
+      ["scan-threat-model-no-limit", ["threat-model", "propose"]],
+    ] as const) {
+      lines.length = 0;
+      await runScanCli([...args], true, deps);
+      const o = JSON.parse(lines[0]!) as Json;
+      expectContract(scan, name, SCAN_SCHEMA_VERSION, o);
+      if (!UPDATE) expect(previewKeys(o)).toEqual(previewKeys(golden(name)));
+      expect(o["preview"]).toMatchObject({
+        cap_usd: null,
+        estimate_usd: null,
+        spend_limit: "none",
+        when_billed: "stop",
+        engine: {
+          id: "acme",
+          name: "Acme Agent",
+          version: "4.5.6",
+          sign_in: "signed in with your Acme subscription",
+        },
+        notes: ["Acme Agent keeps its own instructions"],
+        model: { pick: "engine-default", credential: { subscription: true } },
+      });
+      expect(JSON.stringify(o)).not.toContain("model_lines");
+      if (name === "scan-preview-no-limit")
+        expect((o["start"] as string[]).slice(-startFlags.length)).toEqual(startFlags);
+    }
+  }, 60_000);
+
+  // On pi, as `qcr scan` in a terminal answers the verbs with its route. That the flag a
+  // person types gets here is held in tests/scan-engine-cli.test.ts.
+  // MUTATION: `const unlimited = {}` in scanRoutePort (src/scancli.ts): the plan stops at a
+  // price all the same, and this fails.
+  it("the person's word takes a scan's limit off, by the flag or by the config", async () => {
+    const at = mkdtempSync(join(tmp, "scan-word-"));
+    const env = { HOME: at, QCR_CONFIG: join(at, "config.toml") };
+    const limit = async (config: string, flag?: "on" | "none"): Promise<unknown> => {
+      writeFileSync(env.QCR_CONFIG, config);
+      const port = scanRoutePort({
+        env,
+        root,
+        home: at,
+        sandbox: null,
+        choose: null,
+        resolved: {},
+        resolveHere: async () =>
+          ({ result: { ok: true, route: { spec: FAKE_ROUTE_MODEL } } }) as ScanRouteAnswer,
+        ...(flag ? { spendLimit: flag } : {}),
+      });
+      const { tiers, spendLimit } = await port({ run: false, ask: false });
+      // The config was read.
+      expect(tiers).toBeDefined();
+      return spendLimit;
+    };
+    const none = '[engine]\nspend_limit = "none"\n';
+    expect(await limit("", "none")).toBe("none");
+    expect(await limit(none)).toBe("none");
+    expect(await limit(none, "on")).toBeUndefined();
+    expect(await limit("")).toBeUndefined();
+  });
 });

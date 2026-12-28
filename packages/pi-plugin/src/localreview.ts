@@ -592,6 +592,8 @@ export function reviewKey(parts: {
   models: readonly string[];
   /** A delta review: the head it reviews from. */
   since?: string;
+  /** `billedKey` (plankey.ts). */
+  when_billed?: "go";
 }): string {
   return planKey({
     ...parts,

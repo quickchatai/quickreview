@@ -26,7 +26,7 @@ import {
   type TuiConfig,
 } from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
-import { parseSchemaFlag } from "./schemaflag.js";
+import { parseSchemaFlag, SETUP_SCHEMA_VERBS } from "./schemaflag.js";
 import {
   ManifestUnreadable,
   parseManifestText,
@@ -2364,6 +2364,14 @@ export async function main(rawArgv: string[]): Promise<void> {
       return;
     }
     case "setup": {
+      // The bin's front door has these two before it comes here; the image's
+      // wrapper has only this way to them.
+      if (SETUP_SCHEMA_VERBS.includes(rest[0] ?? "")) {
+        const { cmdSetupEngine } = await import("./setupcli.js");
+        const handed = takeHandoffToken() !== null;
+        process.exitCode = await cmdSetupEngine(rest, json, { githubToken: handed });
+        return;
+      }
       process.exitCode = await cmdSetup(rest);
       return;
     }

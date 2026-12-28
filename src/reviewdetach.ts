@@ -39,6 +39,19 @@
 // QCR_LIVE_REVIEWS, and `stop` marks the run stopped and leaves the killing
 // to the wrapper's `docker stop`, then `docker kill`.
 //
+// `post` posts a finished PR review that was not posted (`runPostVerb`): the very
+// review the run kept, through the one gate with the install's dry_run. Its files
+// are beside the run's own: posting.json is the claim of a post being made (the
+// next ones posting.2.json, … where a claim's process is dead), posted.json says
+// the review is on the PR. Between a review's end and its post the person may turn
+// dry_run off, so whether a post is only recorded is told by each `status` from the
+// config as it is then, and `post --record` sends nothing where it is off.
+//
+// A run on another engine than pi (`--engine`) is claimed, watched and stopped
+// the same way: its command runs in the driver's process group. When a review was
+// killed, its engine may still keep something of it, so every `status` has that
+// cleared too (`DetachDeps.sweep`), of a review that ran in a terminal as well.
+//
 // The contract. A run's output is kept as the review printed it, and what a
 // verb prints is made for the contract its caller named (`DetachDeps.contract`,
 // `qcr --schema N`): `status` restamps the stored result for the reader, and a
@@ -52,6 +65,7 @@ import {
   appendFileSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -62,8 +76,10 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import { stopLiveSessions } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
 import {
   HEARTBEAT_FILE,
@@ -83,12 +99,14 @@ import {
   lensesInStages,
 } from "@quickchatai/pi-quickreview/src/live/lensline.js";
 import { parsePrTarget } from "@quickchatai/pi-quickreview/src/prtarget.js";
+import { postSavedReview, type PostGithub } from "@quickchatai/pi-quickreview/src/savedpost.js";
 import type { ResolvedTargetId } from "@quickchatai/pi-quickreview/src/reviewtarget.js";
 import {
   unknownProfile,
   type ProfilePlace,
 } from "@quickchatai/pi-quickreview/src/profilelookup.js";
 import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./containerbeat.js";
+import { takeEngineFlags, type OwnProcess } from "./engineflag.js";
 import { parseReviewArgs, type ReviewCommand } from "./reviewargs.js";
 import {
   REVIEW_SCHEMA_VERSION,
@@ -96,9 +114,10 @@ import {
 } from "@quickchatai/pi-quickreview/src/contract.js";
 
 export const DETACHED_USAGE =
-  "usage: qcr review start [branch | --uncommitted | --diff FILE | <PR number|URL>] [--repo OWNER/NAME] [--base REF] [--key K] [--limit USD] [--model PROVIDER/MODEL] [--full] [--security] [--state-machines] [--profile NAME] [--to DEST] [--out FILE] --json\n" +
+  "usage: qcr review start [branch | --branch NAME | --with-uncommitted | --uncommitted | --diff FILE | <PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preset NAME] [--key K] [--limit USD] [--spend-limit on|none] [--engine NAME] [--model PROVIDER/MODEL] [--full] [--security] [--state-machines] [--profile NAME] [--to DEST] [--out FILE] --json\n" +
   "       qcr review status [RUN_ID] [--wait [--timeout SECONDS]] --json\n" +
-  "       qcr review stop [RUN_ID]";
+  "       qcr review stop [RUN_ID]\n" +
+  "       qcr review post RUN_ID [--record] --json";
 
 export type Identified = { ok: true; key: string; label: string } | { ok: false; error: string };
 
@@ -125,6 +144,18 @@ export interface DetachDeps {
    * start claims or launches anything. Absent: only the run refuses it, and
    * `status` is where that refusal shows. */
   profiles?: { root: string; homes: readonly ProfilePlace[] };
+  /** The install's config as it is now: its dry_run says whether a post would only be
+   * recorded. Asked only of a review that can be posted. Absent, or one that cannot be
+   * read: nothing is said, and a host then takes the post for a public one. */
+  config?: () => { dry_run: boolean };
+  /** Why the engine a `start` named cannot run here: the start is refused with it
+   * before it claims or launches anything. */
+  engineRefused?: string;
+  /** Clear what a killed run on another engine left with it, and return the lines
+   * a person must act on. It touches nothing of a run that is still going. Asked by
+   * every `status`, and never a reason for it to fail; one that is still at it when a
+   * wait gives up is not waited for. Absent: nothing is looked for. */
+  sweep?: () => Promise<readonly string[]>;
   /** Start the detached child; it must outlive this process. A run whose
    * container is its process returns no pid, and the container's name; a
    * process's `start` (`processStart`) is what tells it from a later process
@@ -158,6 +189,9 @@ interface RunRecord {
    * Absent: the launch could not read it (or the run predates it), and the
    * pid alone stands for the driver. */
   pid_start?: string;
+  /** The same in a form that no language and no time zone changes, where the system gives
+   * none by itself (`startFields`). */
+  pid_start_utc?: string;
   /** The container that is this run, when it is one (the release image). */
   container?: string;
   /** The contract the start named, when it named one: the run's driver
@@ -185,7 +219,13 @@ export function liveContainersFromEnv(
 
 /** Whether a run is still going, by the pid it has or by the container it is. */
 export function runIsAlive(
-  run: { pid: number | null; pid_start?: string; container?: string; started_at?: number },
+  run: {
+    pid: number | null;
+    pid_start?: string;
+    pid_start_utc?: string;
+    container?: string;
+    started_at?: number;
+  },
   deps: Pick<DetachDeps, "alive" | "liveContainers"> & { now?: () => number },
 ): boolean {
   if (run.container !== undefined) {
@@ -206,8 +246,14 @@ export function runIsAlive(
       deps.now() - run.started_at < CONTAINER_START_GRACE_MS
     );
   // the process that has the pid now, only when it is the one the launch started
-  return deps.alive(run.pid, run.pid_start);
+  return deps.alive(run.pid, startedAs(run));
 }
+
+/** The start of a run's process as this release compares it: its own field, else the
+ * released one (Linux writes no other). */
+export const startedAs = (
+  run: Pick<RunRecord, "pid_start" | "pid_start_utc">,
+): string | undefined => run.pid_start_utc ?? run.pid_start;
 
 /** The start time of a `/proc/<pid>/stat` line (its 22nd field), read after
  * the command name, which may itself hold spaces and parentheses. */
@@ -223,14 +269,45 @@ export function startFromProcStat(stat: string): string | null {
 
 /** When the process with this pid started, as the system records it: what
  * tells it from a later process given the same pid (Linux: the start time in
- * /proc; elsewhere `ps -o lstart=`). Null when it cannot be read: there is no
- * such process, or no way to read it here. */
+ * /proc; elsewhere `ps -o lstart=`, which writes it in its caller's language and
+ * time zone, so it is always asked in the same ones, and the text says so: two calls
+ * from two places must read one text). Null when it cannot be read: there is no such
+ * process, or no way to read it here. */
 export function processStart(
   pid: number,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
   try {
     if (platform === "linux") return startFromProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+    return out === "" ? null : `${out}${IN_UTC}`;
+  } catch {
+    return null;
+  }
+}
+
+/** What tells a start as `ps` writes it for us from one an older release recorded. */
+const IN_UTC = " UTC";
+
+/** A process's start as a run records it. Releases up to 1.8.1 compare `pid_start` with
+ * what `ps` tells them, letter for letter, and may look at this run too: a home that is
+ * still open, or another installed `qcr`. So that field keeps their text, and ours has
+ * one of its own. */
+export function startFields(
+  pid: number,
+  start: string,
+  released: (pid: number) => string | null = releasedStart,
+): Pick<RunRecord, "pid_start" | "pid_start_utc"> {
+  if (!start.includes(IN_UTC)) return { pid_start: start };
+  return { pid_start: released(pid) ?? start, pid_start_utc: start };
+}
+
+function releasedStart(pid: number): string | null {
+  try {
     const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
@@ -241,17 +318,41 @@ export function processStart(
   }
 }
 
+/** The time of day in a start an older release recorded, as far as it is the same in every
+ * language and time zone: zones lie whole quarters of an hour apart. */
+function clockOf(start: string): string | undefined {
+  const at = [...start.matchAll(/(?<!\d)\d{1,2}[:.](\d\d)[:.](\d\d)(?!\d)/g)].at(-1);
+  return at && `${Number(at[1]) % 15}:${at[2]}`;
+}
+
 /** Is the process with this pid alive and, when `start` is given, the one that
  * started then? A pid can be handed to a new process once its own has ended,
  * so a run that recorded its driver's start never takes another process for it
- * (nor signals that process's group). */
-export function processAlive(pid: number, start?: string): boolean {
+ * (nor signals that process's group). A run that an older release started on macOS may
+ * still be going after an update, and there this is no promise: its record tells a later
+ * process by the minute within the quarter hour and the second (`clockOf`), so nearly
+ * always, and not at all where no time can be read in it. Taken for dead, a living review
+ * could not be stopped, and a second one would be paid for beside it. */
+export function processAlive(
+  pid: number,
+  start?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   try {
     process.kill(pid, 0);
   } catch {
     return false;
   }
-  return start === undefined || processStart(pid) === start;
+  if (start === undefined) return true;
+  const now = processStart(pid, platform);
+  if (platform === "linux" || now === null || start.includes(IN_UTC)) return now === start;
+  const then = clockOf(start);
+  return then === undefined || then === clockOf(now);
+}
+
+/** This process, as a record names it that must tell it from a later one. */
+export function ownProcess(): OwnProcess {
+  return { pid: process.pid, start: processStart(process.pid), alive: processAlive };
 }
 
 type Liveness = Pick<DetachDeps, "alive" | "liveContainers" | "now">;
@@ -385,7 +486,7 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
     return { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, 400) };
   }
   if (cmd.help) return { ok: false, error: DETACHED_USAGE };
-  const { pr, repo, uncommitted, diff, base } = cmd;
+  const { pr, repo, uncommitted, diff, base, branch, withUncommitted } = cmd;
   if (diff !== undefined) {
     // a detached child has no stdin to read the diff from
     if (diff === "-")
@@ -420,7 +521,12 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
       label: `PR ${p.repo}#${p.number}`,
     };
   }
-  const r = uncommitted ? resolveUncommitted(cwd) : resolveBranch(cwd, base);
+  const r = uncommitted
+    ? resolveUncommitted(cwd)
+    : resolveBranch(cwd, base, {
+        ...(branch !== undefined ? { head: branch } : {}),
+        ...(withUncommitted ? { uncommitted: true } : {}),
+      });
   if (!r.ok) return { ok: false, error: r.error };
   const t = r.target;
   const key = targetKey({
@@ -430,7 +536,11 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
   });
   return uncommitted
     ? { ok: true, key, label: `uncommitted changes on ${t.branch}` }
-    : { ok: true, key, label: `${t.branch} against ${t.base}` };
+    : {
+        ok: true,
+        key,
+        label: `${t.branch} against ${t.base}${t.uncommitted ? ", with its uncommitted changes" : ""}`,
+      };
 }
 
 interface Observed {
@@ -438,10 +548,58 @@ interface Observed {
   dir: string;
   state: RunState;
   exitCode: number | null;
-  /** When it ended, ms since the epoch: its exit's or its stop's time (a run
-   * recorded before the exit carried one has none). */
+  /** When it ended, ms since the epoch: its exit's or its stop's time, or, of a finished
+   * review that recorded neither, when it printed its result (a run recorded before the
+   * exit carried a time has none). */
   endedAt: number | null;
   result: unknown;
+}
+
+const OUTPUT_FILE = "output.jsonl";
+
+/** What the run in `dir` printed last, past any stray line that is no JSON object; null
+ * when it printed none yet. No earlier one is looked for: with `--to terminal` the
+ * review's text is among those lines, and it quotes what the reviewed code says. */
+function lastPrinted(dir: string): unknown {
+  let lines: string[];
+  try {
+    lines = readFileSync(join(dir, OUTPUT_FILE), "utf8").split("\n").filter(Boolean);
+  } catch {
+    return null;
+  }
+  for (const line of lines.reverse()) {
+    try {
+      const v = JSON.parse(line) as unknown;
+      if (v !== null && typeof v === "object") return v;
+    } catch {
+      // a stray non-JSON line
+    }
+  }
+  return null;
+}
+
+/** Is what a run printed a whole review? */
+const wholeReview = (result: unknown): boolean => (result as { ok?: unknown } | null)?.ok === true;
+
+/** Is it one whose own post failed, and that can be posted still? Only a finished review
+ * posts, so it is whole. */
+function unpostedReview(result: unknown): boolean {
+  const r = result as { post_ready?: unknown; post?: { ok?: unknown } } | null;
+  return r?.post?.ok === false && typeof r.post_ready === "string";
+}
+
+/** Did the run finish its review, whatever became of the post? */
+const toldReview = (result: unknown): boolean => wholeReview(result) || unpostedReview(result);
+
+/** Say in a run's output why it ended without a review. One that is there was told
+ * already and stays the run's last word: what went wrong after it goes to the log. */
+function printEnd(dir: string, why: string): void {
+  if (toldReview(lastPrinted(dir))) {
+    console.error(why);
+    return;
+  }
+  const line = withSchemaVersion(REVIEW_SCHEMA_VERSION, { ok: false, errors: [why] });
+  appendFileSync(join(dir, OUTPUT_FILE), `${JSON.stringify(line)}\n`);
 }
 
 function observe(home: string, runId: string, deps: Liveness): Observed | null {
@@ -453,37 +611,32 @@ function observe(home: string, runId: string, deps: Liveness): Observed | null {
   const exit = readJson<{ code: number; at?: number }>(join(dir, "exit.json"));
   const stoppedAt = readJson<{ at?: number }>(join(dir, "stopped.json"));
   const stopped = stoppedAt !== null || existsSync(join(dir, "stopped.json"));
+  const alive = exit === null && !stopped && runIsAlive(run, deps);
+  const result = lastPrinted(dir);
+  // It is told before the driver has cleared up, which may take a minute: a run that is
+  // stopped or killed only then, or fails at it, has finished, whatever exit it recorded,
+  // and its target counts as reviewed.
+  const finished = !alive && toldReview(result);
   let state: RunState;
   // A run that was stopped and unwinds records a failing exit of its own on the
   // way out (an aborted turn has no result); `stop` is what ended it, so that
   // is what it reports. A run that finished cleanly stays done.
-  if (exit !== null && exit.code === 0) state = "done";
-  else if (stopped) state = "stopped";
-  else if (exit !== null) state = "failed";
-  else if (runIsAlive(run, deps)) state = "running";
-  else state = "failed";
-  let result: unknown = null;
-  try {
-    const lines = readFileSync(join(dir, "output.jsonl"), "utf8").split("\n").filter(Boolean);
-    for (let i = lines.length - 1; i >= 0 && result === null; i--) {
-      try {
-        const v = JSON.parse(lines[i]!) as unknown;
-        if (v !== null && typeof v === "object") result = v;
-      } catch {
-        // a stray non-JSON line
-      }
-    }
-  } catch {
-    // no output yet
-  }
+  // One that finished and could not post is failed, as if nobody had stopped it.
+  if (exit?.code === 0 || (finished && wholeReview(result))) state = "done";
+  else if (stopped && !finished) state = "stopped";
+  else state = alive ? "running" : "failed";
   const at = (v: unknown): number | null =>
     typeof v === "number" && Number.isFinite(v) ? v : null;
+  const printedAt = (): number | null => {
+    const ms = lstatSync(join(dir, OUTPUT_FILE), { throwIfNoEntry: false })?.mtimeMs;
+    return ms === undefined ? null : Math.round(ms);
+  };
   const endedAt =
     state === "running"
       ? null
       : state === "stopped"
         ? (at(stoppedAt?.at) ?? at(exit?.at))
-        : at(exit?.at);
+        : (at(exit?.at) ?? at(stoppedAt?.at) ?? (finished && exit === null ? printedAt() : null));
   return { run, dir, state, exitCode: exit?.code ?? null, endedAt, result };
 }
 
@@ -579,7 +732,30 @@ function progress(dir: string, now: number): Progress | null {
   return known ? { lenses_started: [...started], ...(live ? { live } : {}) } : null;
 }
 
-function view(o: Observed, now: number): Record<string, unknown> {
+/** Why a run that recorded no end is over. */
+function endUnrecorded(o: Observed): string {
+  return o.result === null
+    ? `the review process ended without a result; see ${join(o.dir, "driver.log")}`
+    : "the review had ended and printed its result; its process was killed while it cleared up";
+}
+
+/** The result a run printed, with whether a post of it would only be recorded: asked of
+ * the config now, since the run may have ended long before somebody is asked. */
+function resultNow(o: Observed, config: DetachDeps["config"]): unknown {
+  const result = o.result as { post_ready?: unknown } | null;
+  if (typeof result?.post_ready !== "string") return result;
+  try {
+    return config?.().dry_run === true ? { ...result, post_dry_run: true } : result;
+  } catch {
+    // The post itself says what is wrong with the config.
+    return result;
+  }
+}
+
+function view(
+  o: Observed,
+  { now, config }: Pick<DetachDeps, "now" | "config">,
+): Record<string, unknown> {
   return {
     ok: o.state === "running" || o.state === "done",
     run_id: o.run.run_id,
@@ -587,12 +763,12 @@ function view(o: Observed, now: number): Record<string, unknown> {
     target: o.run.label,
     started_at: o.run.started_at,
     ...(o.endedAt !== null ? { ended_at: o.endedAt } : {}),
-    elapsed_s: Math.max(0, Math.round(((o.endedAt ?? now) - o.run.started_at) / 1000)),
+    elapsed_s: Math.max(0, Math.round(((o.endedAt ?? now()) - o.run.started_at) / 1000)),
     exit_code: o.exitCode,
-    ...(o.state === "running" ? { progress: progress(o.dir, now) } : { result: o.result }),
-    ...(o.state === "failed" && o.exitCode === null
-      ? { errors: [`the review process ended without a result; see ${join(o.dir, "driver.log")}`] }
-      : {}),
+    ...(o.state === "running"
+      ? { progress: progress(o.dir, now()) }
+      : { result: resultNow(o, config) }),
+    ...(o.state === "failed" && o.exitCode === null ? { errors: [endUnrecorded(o)] } : {}),
   };
 }
 
@@ -612,6 +788,14 @@ function text(v: Record<string, unknown>): string {
   }
   const errs = v["errors"] as string[] | undefined;
   if (errs) bits.push(...errs);
+  // On another engine than pi: that the plan began to bill is one of these, and the driver
+  // heard it long after `start` had answered. A run on pi prints what it always did.
+  const { preview, warnings } = (v["result"] ?? {}) as {
+    preview?: { engine?: unknown };
+    warnings?: unknown;
+  };
+  if (preview?.engine !== undefined && Array.isArray(warnings))
+    bits.push(...warnings.map((w) => `warning: ${String(w)}`));
   return bits.join("\n");
 }
 
@@ -625,13 +809,13 @@ export interface RunView {
  * reports it: what a host re-attaches to after a restart. Throws when the
  * registry's runs cannot be read (allRuns). */
 export function listRunViews(home: string, deps: Liveness): RunView[] {
-  return allRuns(home, deps).map((o) => ({ view: view(o, deps.now()), argv: o.run.argv }));
+  return allRuns(home, deps).map((o) => ({ view: view(o, deps), argv: o.run.argv }));
 }
 
 /** One run as `status` reports it; null when there is no such run. */
 export function runView(home: string, runId: string, deps: Liveness): RunView | null {
   const o = observe(home, runId, deps);
-  return o === null ? null : { view: view(o, deps.now()), argv: o.run.argv };
+  return o === null ? null : { view: view(o, deps), argv: o.run.argv };
 }
 
 /** Run one `start | status | stop`; resolves its exit code. */
@@ -656,8 +840,12 @@ export async function runDetachedVerb(
     const msg = `${DETACHED_USAGE}\n(${why})`;
     return emit(2, msg, { ok: false, errors: [msg] });
   };
-  const refuse = (errors: string[]): number =>
-    emit(1, errors.map((e) => `✗ ${e}`).join("\n"), { ok: false, errors });
+  const refuse = (errors: string[], left: readonly string[] = []): number =>
+    emit(1, [...errors.map((e) => `✗ ${e}`), ...left].join("\n"), {
+      ok: false,
+      errors,
+      ...(left.length > 0 ? { warnings: left } : {}),
+    });
 
   if (verb === "start") return start(rest, deps, emit, usage, refuse);
 
@@ -686,7 +874,15 @@ export async function runDetachedVerb(
       `can't read the review runs in ${deps.home}: ${err instanceof Error ? err.message : String(err)}`,
     ]);
   }
-  if (o === null) return refuse([id ? `no review run ${id}` : "no review run to report on"]);
+  // A review that ran in a terminal is no run here, and may have been killed too.
+  if (o === null) {
+    const looks = verb === "status" ? swept(deps) : Promise.resolve([]);
+    const lines = timeout === undefined ? await looks : await withinBudget(looks, timeout * 1000);
+    return refuse(
+      [id ? `no review run ${id}` : "no review run to report on"],
+      "kind" in lines ? (lines.kind === "done" ? lines.value : []) : lines,
+    );
+  }
 
   if (verb === "stop") {
     if (o.state !== "running")
@@ -709,46 +905,95 @@ export async function runDetachedVerb(
     // stops the container after this.
     try {
       const pid = o.run.pid;
-      if (pid !== null && !existsSync(join(o.dir, "exit.json")) && deps.alive(pid, o.run.pid_start))
+      if (
+        pid !== null &&
+        !existsSync(join(o.dir, "exit.json")) &&
+        deps.alive(pid, startedAs(o.run))
+      )
         deps.kill(pid, "SIGTERM");
     } catch {
       // already gone
     }
     releaseLock(deps.home, o.run.key, o.run.run_id);
-    return emit(0, `Stopped review ${o.run.run_id}.`, {
+    // Only its clean-up was cut short.
+    const finished = toldReview(o.result);
+    const more = finished
+      ? ` It had finished: \`qcr review status ${o.run.run_id}\` shows it.`
+      : "";
+    return emit(0, `Stopped review ${o.run.run_id}.${more}`, {
       ok: true,
       run_id: o.run.run_id,
-      state: "stopped",
+      state: !finished ? "stopped" : wholeReview(o.result) ? "done" : "failed",
     });
   }
 
+  // Beside the wait, which ends when its caller said: an engine may take a minute for each
+  // session it is asked to clear.
+  let toClear: readonly string[] = [];
+  const clear = async (): Promise<void> => {
+    toClear = await swept(deps);
+  };
+  let clearing = clear();
+  const answer = (code: number, v: Record<string, unknown>, more: readonly string[] = []): number =>
+    emit(
+      code,
+      [text(v), ...more, ...toClear].join("\n"),
+      toClear.length > 0 ? { ...v, warnings: toClear } : v,
+    );
   let cur = o;
   const t0 = deps.now();
   const deadline = timeout !== undefined ? t0 + timeout * 1000 : undefined;
   while (wait && cur.state === "running") {
     const left = deadline === undefined ? POLL_MS : deadline - deps.now();
-    if (left <= 0) {
-      const v = view(cur, deps.now());
-      return emit(3, `${text(v)}\nstill running after ${timeout}s`, { ...v, timed_out: true });
-    }
+    if (left <= 0)
+      return answer(3, { ...view(cur, deps), timed_out: true }, [
+        `still running after ${timeout}s`,
+      ]);
     // A container run's listing is as old as this call: once its driver has
     // stopped beating, the wait cannot tell a container that is gone from one
     // that is busy, and gives up for a fresh call, with a fresh list, to ask.
-    if (cur.run.container !== undefined && containerBeatStale(cur.dir, t0, deps.now())) {
-      const v = view(cur, deps.now());
-      return emit(
-        3,
-        `${text(v)}\nstopped waiting: its driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, ` +
+    if (cur.run.container !== undefined && containerBeatStale(cur.dir, t0, deps.now()))
+      return answer(3, { ...view(cur, deps), timed_out: true }, [
+        `stopped waiting: its driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, ` +
           `and this call cannot see whether its container is still up; \`qcr review status ${cur.run.run_id}\` asks again`,
-        { ...v, timed_out: true },
-      );
-    }
+      ]);
     // The last sleep ends at the deadline, never a whole poll past it.
     await deps.sleep(Math.min(POLL_MS, left));
     cur = observe(deps.home, cur.run.run_id, deps) ?? cur;
   }
-  const v = view(cur, deps.now());
-  return emit(cur.state === "running" || cur.state === "done" ? 0 : 1, text(v), v);
+  // It was killed during the wait: what it left was not there for the look above.
+  if (cur !== o && cur.state !== "running" && cur.exitCode !== 0) clearing = clearing.then(clear);
+  if (deadline === undefined) await clearing;
+  else await withinBudget(clearing, deadline - deps.now());
+  // That may have taken its time, and what is told is how the run is now.
+  if (cur.state === "running") cur = observe(deps.home, cur.run.run_id, deps) ?? cur;
+  return answer(
+    cur.state === "running" || cur.state === "done" ? 0 : 1,
+    view(cur, deps),
+    whyFailed(cur),
+  );
+}
+
+/** Why a review on another engine than pi failed, in the review's own words. That
+ * the engine's login or its plan ended the run is found out by the driver, long
+ * after `start` has answered, so this is where a person at a terminal reads it. A
+ * run on pi prints what it always did; `--json` has the errors for both. */
+function whyFailed(o: Observed): readonly string[] {
+  if (o.state !== "failed" || takeEngineFlags(o.run.argv).flags.engine === undefined) return [];
+  const errors = (o.result as { errors?: unknown } | null)?.errors;
+  return Array.isArray(errors) ? errors.map(String) : [];
+}
+
+/** What is still to clear by hand after a killed run; a sweep that fails is one
+ * such line, and never the status's own failure. */
+async function swept(deps: Pick<DetachDeps, "sweep">): Promise<readonly string[]> {
+  try {
+    return (await deps.sweep?.()) ?? [];
+  } catch (err) {
+    return [
+      `what an earlier run left could not be cleared: ${err instanceof Error ? err.message : String(err)}`,
+    ];
+  }
 }
 
 function start(
@@ -776,6 +1021,8 @@ function start(
   } catch (err) {
     return usage(err instanceof Error ? err.message : String(err));
   }
+  if (deps.engineRefused !== undefined)
+    return emit(2, `✗ ${deps.engineRefused}`, { ok: false, errors: [deps.engineRefused] });
   // An unknown profile is refused here, in the run's own words and with its
   // exit code (2, as a foreground `qcr review --profile` refuses it), before
   // the target is claimed: a start that launched it would exit 0 and leave
@@ -843,7 +1090,7 @@ function start(
     JSON.stringify({
       ...run,
       pid: l.pid,
-      ...(l.pid !== null && l.start !== undefined ? { pid_start: l.start } : {}),
+      ...(l.pid !== null && l.start !== undefined ? startFields(l.pid, l.start) : {}),
       ...(l.container !== undefined ? { container: l.container } : {}),
     }),
   );
@@ -864,6 +1111,205 @@ function start(
     state: "running",
     target: id.label,
   });
+}
+
+// ---- the post ------------------------------------------------------------------
+
+export interface PostVerbDeps extends Liveness {
+  /** The registry directory. */
+  home: string;
+  /** The host-plugin contract the caller reads (`qcr --schema N`). */
+  contract?: number;
+  out: (line: string) => void;
+  /** This process, for the claim of the post it makes. */
+  own: OwnProcess;
+  /** Where its pid counts: this machine's name, which in a container is the
+   * container's own. Default: `os.hostname()`. */
+  host?: string;
+  /** The install's config: its dry_run decides whether anything is sent. */
+  config: () => { dry_run: boolean; github: { secrets_dir: string } };
+  /** Where a dry-run install records what it would have posted. */
+  dryrunDir: string;
+  /** The GitHub credential sources and where GitHub is (a test seam). */
+  github?: PostGithub;
+  log?: (line: string) => void;
+}
+
+/** The claim of a run's post: the first by this name, each later one numbered. */
+const claimFile = (n: number): string => (n === 1 ? "posting.json" : `posting.${n}.json`);
+const POSTED_FILE = "posted.json";
+/** How long a claim that names no process yet is taken to be one being written. */
+const CLAIM_WRITE_MS = 30_000;
+/** How long a claim made in another container holds: whether its process lives cannot
+ * be seen from here, and a post is over long before. */
+const FOREIGN_CLAIM_MS = 10 * 60_000;
+
+/**
+ * Claim the post of the run in `dir` for this process, or say that a living
+ * process holds it. A claim is a file made exclusively, so two calls at once
+ * never both have it. One whose process is gone is not taken over but followed
+ * by the next number, made exclusively too: two calls that both find it dead
+ * still end with one of them. A dead claim's file stays, so every call passes
+ * over the same ones. A file that is there no more was no dead claim but one its
+ * owner freed, and its number is the next to take: passed over, it would be left
+ * to another call beside this one. Each call of the release image is a container
+ * with processes of its own, so a claim says where it was made, and one made
+ * elsewhere is judged by its age. `free` frees the claim; `heldMs` is how long
+ * another's still holds, where only time can tell.
+ */
+function claimPost(
+  dir: string,
+  own: OwnProcess,
+  host: string,
+  at: number,
+): { free: () => void } | { free: null; heldMs?: number } {
+  let n = 1;
+  for (;;) {
+    const file = join(dir, claimFile(n));
+    try {
+      writeFileSync(file, JSON.stringify({ pid: own.pid, start: own.start, host, at }), {
+        flag: "wx",
+      });
+      return { free: () => rmSync(file, { force: true }) };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    const held = readJson<{ pid?: unknown; start?: unknown; host?: unknown; at?: unknown }>(file);
+    let living: boolean;
+    if (typeof held?.pid === "number" && held.host !== host) {
+      const heldMs = Number(held.at) + FOREIGN_CLAIM_MS - at;
+      if (heldMs > 0) return { free: null, heldMs };
+      living = false;
+    } else if (typeof held?.pid === "number")
+      living = own.alive(held.pid, typeof held.start === "string" ? held.start : undefined);
+    else {
+      const there = lstatSync(file, { throwIfNoEntry: false });
+      if (there === undefined) continue;
+      // It names no process: it is being written now, or was cut short long ago.
+      living = at - there.mtimeMs < CLAIM_WRITE_MS;
+    }
+    if (living) return { free: null };
+    n++;
+  }
+}
+
+/** A post whose answer never came, or came from a server that failed on it: it
+ * may be on the PR all the same. */
+const UNCLEAR_POST = /^could not post to |\(5\d\d\)/;
+
+/**
+ * `qcr review post RUN_ID`: post a finished PR review that was not posted. The
+ * run is named, always: the registry is one list for every repository, so the
+ * newest run could be another chat's. What is posted is the review the run kept
+ * (`post_ready`), as `--to pr` would have posted it, through the one gate with
+ * the install's dry_run; no flag moves that. `--record` says that the person agreed
+ * to a recording: where dry_run is off by now it is refused, and nothing is sent.
+ *
+ * A run whose own post failed (`--to pr`) is posted here too. Refused for a run that
+ * finished no review, that has no PR behind it, or that was posted already. Nothing is
+ * tried twice by itself. A second call a person makes after an unclear answer is safe:
+ * the post first reads what is on the PR and leaves that out. Exit codes: 0 posted or
+ * recorded, 1 refused or failed, 2 usage.
+ */
+export async function runPostVerb(
+  rest: readonly string[],
+  json: boolean,
+  deps: PostVerbDeps,
+): Promise<number> {
+  const emit: Emit = (code, human, data) => {
+    deps.out(json ? JSON.stringify(reviewForContract(deps.contract, data).data) : human);
+    return code;
+  };
+  const record = rest.includes("--record");
+  const [id, ...more] = rest.filter((a) => a !== "--record");
+  if (id === undefined || id.startsWith("-") || more.length > 0) {
+    const msg = `${DETACHED_USAGE}\n(post takes one run id: \`qcr review start\` printed it, and \`qcr review status\` shows it)`;
+    return emit(2, msg, { ok: false, errors: [msg] });
+  }
+  const refuse = (error: string): number =>
+    emit(1, `✗ ${error}`, { ok: false, run_id: id, errors: [error] });
+  const o = observe(deps.home, id, deps);
+  if (o === null) return refuse(`no review run ${id}`);
+  const result = (o.result ?? {}) as {
+    post_ready?: unknown;
+    post?: { ok?: unknown; dry_run?: unknown };
+    unchanged?: unknown;
+  };
+  const postFailed = o.state === "failed" && unpostedReview(o.result);
+  if (o.state !== "done" && !postFailed)
+    return refuse(
+      `review ${id} is not finished (${o.state}): only a finished review can be posted`,
+    );
+  if (result.post?.ok === true)
+    return refuse(
+      result.post.dry_run === true
+        ? `review ${id} was recorded and not posted, since dry_run was on when it ran, and it kept nothing to post now: run the review again`
+        : `review ${id} was already posted when it ran`,
+    );
+  if (typeof result.post_ready !== "string")
+    return refuse(
+      `review ${id} has nothing to post: ` +
+        (result.unchanged === true
+          ? "there was nothing new to review when it ran"
+          : "it is not of a pull request"),
+    );
+  const postedFile = join(o.dir, POSTED_FILE);
+  const already = (): string | null => {
+    if (!existsSync(postedFile)) return null;
+    const url = readJson<{ url?: unknown }>(postedFile)?.url;
+    return `review ${id} was already posted${typeof url === "string" ? `: ${url}` : ""}`;
+  };
+  const before = already();
+  if (before !== null) return refuse(before);
+  const claim = claimPost(o.dir, deps.own, deps.host ?? hostname(), deps.now());
+  if (claim.free === null)
+    return refuse(
+      `review ${id} is being posted by another call` +
+        (claim.heldMs === undefined
+          ? ""
+          : `. If that one was cut short, try again in ${Math.ceil(claim.heldMs / 60_000)} min`),
+    );
+  try {
+    // Posted by a call that ended between the look above and this claim.
+    const since = already();
+    if (since !== null) return refuse(since);
+    // Read once: what is checked is what the post goes by.
+    const config = deps.config();
+    if (record && !config.dry_run)
+      return refuse(
+        `nothing was sent: review ${id} was to be recorded only, and dry_run is off in this ` +
+          "install's config now, so a post would be public. Ask again, and post it without " +
+          "--record on a yes to that",
+      );
+    const outcome = await postSavedReview(result.post_ready, {
+      config,
+      dryrunDir: deps.dryrunDir,
+      ...(deps.github ? { github: deps.github } : {}),
+      ...(deps.log ? { log: deps.log } : {}),
+    });
+    if (outcome.failed) {
+      const why = outcome.post["error"];
+      const line =
+        typeof why === "string" && UNCLEAR_POST.test(why)
+          ? `${outcome.line}. Check the PR: it may have been posted`
+          : outcome.line;
+      return emit(1, `✗ ${line}`, {
+        ok: false,
+        run_id: id,
+        errors: [line],
+        post: outcome.post,
+      });
+    }
+    // A dry run sent nothing, so the review can still be posted.
+    if (outcome.post["dry_run"] !== true)
+      writeFileSync(
+        postedFile,
+        JSON.stringify({ at: deps.now(), url: outcome.post["url"] ?? null }),
+      );
+    return emit(0, outcome.line, { ok: true, run_id: id, post: outcome.post });
+  } finally {
+    claim.free();
+  }
 }
 
 // ---- the child -----------------------------------------------------------------
@@ -967,7 +1413,8 @@ export function driverSignals(io: {
 }
 
 /** The detached child's body: run the review, keep what it prints, record how it
- * ended and free the target. A throw is an exit code 1 with the error as output. */
+ * ended and free the target. A throw is an exit code 1 with the error as output, unless
+ * the review was printed before it (`printEnd`). */
 export async function runDetachedChild(o: {
   dir: string;
   key: string;
@@ -976,7 +1423,7 @@ export async function runDetachedChild(o: {
   proc?: Pick<NodeJS.Process, "on" | "off" | "exit">;
 }): Promise<void> {
   const proc = o.proc ?? process;
-  const outFile = join(o.dir, "output.jsonl");
+  const outFile = join(o.dir, OUTPUT_FILE);
   const out = (line: string): void => appendFileSync(outFile, `${line}\n`);
   const onSignal = driverSignals({
     exit: (code) => proc.exit(code),
@@ -989,14 +1436,7 @@ export async function runDetachedChild(o: {
   try {
     code = await o.run(out);
   } catch (err) {
-    out(
-      JSON.stringify(
-        withSchemaVersion(REVIEW_SCHEMA_VERSION, {
-          ok: false,
-          errors: [`the review crashed: ${String(err).slice(0, 300)}`],
-        }),
-      ),
-    );
+    printEnd(o.dir, `the review crashed: ${String(err).slice(0, 300)}`);
     code = 1;
   } finally {
     stopBeat();
@@ -1042,10 +1482,10 @@ export interface WatchdogDeps {
  * grace with a heartbeat that has stopped advancing, or one still there the stop grace
  * after `stop` marked the run (a stop is a request the driver must hear, and
  * a frozen one never does), and records that as the run's end (exit.json, an
- * output line, the target freed while it is still this run's). Resolves
- * "ended" when the driver records its exit or is gone. A driver that is past
- * its deadline but still beating, and was not stopped, is the in-process
- * budget's to stop, not this one's. */
+ * output line where no review is printed, the target freed while it is still
+ * this run's). Resolves "ended" when the driver records its exit or is gone. A
+ * driver that is past its deadline but still beating, and was not stopped, is
+ * the in-process budget's to stop, not this one's. */
 export async function runWatchdog(
   w: { dir: string; key: string; pid: number; start?: string },
   deps: WatchdogDeps,
@@ -1083,18 +1523,11 @@ export async function runWatchdog(
           // already gone
         }
       }
-      appendFileSync(
-        join(w.dir, "output.jsonl"),
-        `${JSON.stringify(
-          withSchemaVersion(REVIEW_SCHEMA_VERSION, {
-            ok: false,
-            errors: [
-              overdue
-                ? "the review stopped responding past its deadline and was killed by its watchdog"
-                : "the review did not stop when asked and was killed by its watchdog",
-            ],
-          }),
-        )}\n`,
+      printEnd(
+        w.dir,
+        overdue
+          ? "the review stopped responding past its deadline and was killed by its watchdog"
+          : "the review did not stop when asked and was killed by its watchdog",
       );
       writeFileSync(
         join(w.dir, "exit.json"),

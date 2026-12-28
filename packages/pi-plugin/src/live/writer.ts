@@ -138,6 +138,14 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+/** What a message says it cost (`cost`, read as a number), as `LiveUsage` has it: a
+ * cost it does not tell, or tells as unknown, is never written as a zero. */
+function costSaid(usage: unknown, cost: number): { cost_usd?: number | null } {
+  const said = record(usage)?.cost;
+  if (said === undefined) return {};
+  return { cost_usd: said === null || record(said)?.total === null ? null : cost };
+}
+
 /** The task-directory phases a wave slot may name (`LiveExecution.phase`). */
 const LIVE_PHASES: ReadonlyArray<NonNullable<LiveResult["phase"]>> = [
   "plan",
@@ -517,7 +525,7 @@ class Sink implements LiveSink {
               input: usage.input,
               output: usage.output,
               cache_read: usage.cacheRead,
-              cost_usd: usage.cost,
+              ...costSaid(message.usage, usage.cost),
             },
           }
         : {}),

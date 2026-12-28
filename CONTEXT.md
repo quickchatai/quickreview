@@ -5,8 +5,9 @@ to it, and reviews the whole codebase without a pull request. Driven by the
 operator's companion; the deterministic half is `src/setup/`. It also names
 the two packages, what a person meets first and the other coding-agent CLIs
 it installs into
-([ADR 0001](docs/adr/0001-plugin-and-app-nest.md)), and the model a run uses
-and what it may cost ([ADR 0002](docs/adr/0002-model-route.md)).
+([ADR 0001](docs/adr/0001-plugin-and-app-nest.md)), the model a run uses
+and what it may cost ([ADR 0002](docs/adr/0002-model-route.md)), and what runs
+that model ([ADR 0003](docs/adr/0003-cli-engines.md)).
 
 ## Language
 
@@ -149,7 +150,7 @@ Where a `qcr scan start` driver runs by default: a throwaway container from the 
 _Avoid_: scan container (it is one, but the term names the boundary), companion (the companion is the long-lived session)
 
 **Hard stop**:
-The dollar cap a run never spends past — for a scan, the estimate the operator approved (the calibration cap for a calibration run); for a review, twice its estimate where there is one (a measured model, or the repo's own rates) and the spend limit on an unmeasured model. Reaching it aborts what is in flight, and a scan's ledger holds only what finished. A run on an unpriced model has no hard stop, whatever estimate the repo's own rates give it: pi counts no cost there, so no dollar figure can hold it, and its time and turn limits do.
+The dollar cap a run never spends past — for a scan, the estimate the operator approved (the calibration cap for a calibration run); for a review, twice its estimate where there is one (a measured model, or the repo's own rates) and the spend limit on an unmeasured model. Reaching it aborts what is in flight, and a scan's ledger holds only what finished. A run on an unpriced model has no hard stop, whatever estimate the repo's own rates give it: pi counts no cost there, so no dollar figure can hold it, and its time and turn limits do. A run has none either when the person took it off (the spend limit setting `none`), or on an engine whose login was read as a flat subscription. On an engine that tells its cost only when a session ends, the stop is handed out in parts before sessions start. The parts never add up to more than the stop; each running session can pass its own by one reply. A scan's stop is there its estimate or, where that is more, twice the price of its dearest case.
 _Avoid_: budget (that is what the operator gives stage 2's proposal), estimate (the estimate is what a run is expected to cost; the stop is what holds it)
 
 **Deep-lens suggestion**:
@@ -189,8 +190,16 @@ A coding-agent CLI other than pi that QuickReview installs into, such as Claude 
 _Avoid_: client, agent (the reviewer's own sessions are agents too)
 
 **Host plugin**:
-The skills and manifests that let a host run reviews and scans through the app's `qcr`, written once with the plugin's own skills. "Plugin" alone is always the pi package.
+The skills and manifests that let a host run reviews and scans through the app's `qcr`, written once with the plugin's own skills. It holds no part of an engine: a host that is one too is started by `qcr`, not by its plugin. "Plugin" alone is always the pi package.
 _Avoid_: plugin (alone), extension, integration
+
+**Engine**:
+What runs a review's or a scan's model sessions: pi by default, or a host's own command on its own login, when a person names it. Everything around the sessions (the plan, the lenses, the validator, the post) is the same on every engine.
+_Avoid_: runtime, backend, provider (an engine reaches a model through its provider)
+
+**Adapter**:
+The one file that says how a host's command is driven as an engine: its arguments, its event lines, its login check, its failures, and what it cannot do.
+_Avoid_: driver (a scan has one), integration, plugin
 
 **Full review**:
 The review as shipped, on its default plan of lenses, as opposed to the `full` preset, which reviews the whole change again at the highest effort.
@@ -203,7 +212,7 @@ _Avoid_: the bot, live mode (dry-run and live are a separate switch)
 ### The model a run uses
 
 **Model route**:
-The provider and model a run uses, resolved once per run from pi's credentials, a pin, or a remembered choice.
+The provider and model a run uses, resolved once per run from pi's credentials, a pin, or a remembered choice. On another engine it is the login that engine has and the model it reports, or the model `--model` names.
 _Avoid_: login route, twin (the retired switch between two providers), provider (alone: a route names the model too)
 
 **Pin**:

@@ -30,6 +30,9 @@ The lines are slim on purpose. pi restates a whole transcript on every
 - for a lens tool, the arguments and the tasks the host resolved at call start
   (`executions`); for any other tool a one-line `preview`.
 
+The `usage` of a `message_end` has no `cost_usd` when that message does not say
+what it cost, and `null` when nobody knows. Neither is zero.
+
 Anything else flushes what is held first, so the file keeps the order events
 happened in. A write that fails is reported once and ignored: the log never
 costs the session it watches.

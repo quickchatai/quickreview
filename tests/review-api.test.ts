@@ -1567,6 +1567,35 @@ describe("review(): what the price is known from", () => {
     },
   );
 
+  // An engine has no estimate, and on a plan no dollar limit: once its model is
+  // agreed to, a review starts by itself, and only the key still says what the
+  // person was shown. On pi a key counts where the run needs a go, and there alone.
+  // MUTATION: drop `|| engine !== undefined` from the key's check (reviewapi.ts)
+  // — a stale key starts the review on whatever the branch is now, and this fails.
+  // MUTATION: check every key — pi refuses a start it takes today, and this fails.
+  it(
+    "on an engine a stale key starts nothing, also when the run needs no go",
+    { timeout: 30_000 },
+    async () => {
+      const acme = { id: "acme", name: "Acme Agent", version: "4.5.6" };
+      const started = async (opts: ReviewOptions, key: string): Promise<string> => {
+        expect(allowNoEstimate(opts.agentDir, "beta/other-model")).toEqual({ ok: true });
+        const r = await review({ kind: "branch" }, { ...opts, limits: { ...opts.limits, key } });
+        expect(r.exitCode).toBe(1);
+        return errorsOf(r)[0]!;
+      };
+      const on = priced("price-key-engine", { ...onUnmeasured(), engine: acme });
+      expect(await started(on, "0000000000000000")).toMatch(
+        /^--key 0000000000000000 does not match this review/,
+      );
+      const p = previewOf(await preview({ kind: "branch" }, on));
+      expect(p["auto"]).toBe(true);
+      expect(await started(on, p["key"] as string)).toMatch(RUNTIME_ASKED);
+      const onPi = priced("price-key-pi", onUnmeasured());
+      expect(await started(onPi, "0000000000000000")).toMatch(RUNTIME_ASKED);
+    },
+  );
+
   it(
     "the key moves with the stop: a preview under another --limit does not start this one",
     { timeout: 30_000 },

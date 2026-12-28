@@ -1,6 +1,6 @@
 ---
 status: accepted
-built: partly — the plugin side is built (FT-0666, FT-0667, FT-0668); the app's home is being built on the first-run-home map; of the amendment, the one skill source with its render for pi and every host, the `qcr plugin` installer for all seven hosts, and the move off Docker are built (FT-0707 to FT-0711), and only selfimprove as a core command is still to come, with the selfimprove loop (FT-0699)
+built: partly — the plugin side is built (FT-0666, FT-0667, FT-0668); the app's home is being built on the first-run-home map; of the amendment, the one skill source with its render for pi and every host, the `qcr plugin` installer for all seven hosts, and the move off Docker are built (FT-0707 to FT-0711), and selfimprove is built as the fourth command of every host plugin, with [ADR 0003](0003-cli-engines.md); the pi plugin's own `/qcr-selfimprove` is still to come (FT-0699)
 ---
 
 # The plugin and the app nest: each works without the one outside it
@@ -75,7 +75,10 @@ decisions.
   cannot drift apart.
 - **selfimprove becomes a core command,** of the plugin and of every host
   plugin, the fourth beside review, scan and setup. It moves out of the app's
-  own pi and is built with the selfimprove loop.
+  own pi and is built with the selfimprove loop. The host plugins have it.
+  The pi plugin does not yet: the loop writes its verdicts back as dismissals,
+  which are reviewer memory, and that is the app's. Until it does,
+  `/selfimprove` stays in the app's own pi.
 - **The app ships host plugins that run `qcr`.** `qcr plugin` installs them
   from the npm package, through each host's own installer where it has one.
   No Docker image, registry login or wrapper stands between a host and `qcr`:
@@ -84,7 +87,8 @@ decisions.
 
 The nesting holds. A host plugin is the app's, because it needs `qcr`; the
 plugin still knows nothing of hosts, and its skills are the one source's pi
-render.
+render. The same holds for a host as an engine, whose code is the app's
+([ADR 0003](0003-cli-engines.md)).
 
 ## Amendment: the plugin owns one file beside pi's logins
 

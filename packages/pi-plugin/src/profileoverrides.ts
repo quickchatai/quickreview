@@ -189,16 +189,17 @@ const GUARDED_KEY = /^(dry_run|github|secrets?(_dir)?|guard|bash_guard|gate|post
 const REPO_FILE_RE =
   /^(?:profile\.toml|heuristics\.toml|threat-model\.md|(?:addenda|agents|prompts)\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)$/;
 
-const GIT_ENV = {
+/** Read at each call: PATH may have been cleaned since this file was loaded. */
+const gitEnv = (): NodeJS.ProcessEnv => ({
   ...process.env,
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_TERMINAL_PROMPT: "0",
-};
+});
 
 function gitOut(gitDir: string, args: string[], maxBuffer = MAX_FILE_BYTES * 2): Buffer {
   return execFileSync("git", ["-C", gitDir, ...args], {
-    env: GIT_ENV,
+    env: gitEnv(),
     maxBuffer,
     stdio: ["ignore", "pipe", "pipe"],
   });

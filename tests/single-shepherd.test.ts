@@ -53,8 +53,34 @@ function allSrcFiles(): string[] {
   return SRC_DIRS.flatMap((d) => srcFiles(join(import.meta.dirname, "..", d)));
 }
 
+/** A source that holds a pi argv: pi as a program, the pi binary's path, or pi's
+ * own `--no-session`. A longer flag that begins with it is another program's: an
+ * engine's adapter passes `--no-session-persistence` to a host's command
+ * (docs/adr/0003-cli-engines.md), and that starts no pi. */
+const startsPi = (text: string): boolean =>
+  /["'`]pi["'`]\s*,|piBin|--no-session(?![-\w])/.test(text);
+
 describe("daemon topology", () => {
   const src = join(import.meta.dirname, "..", "src");
+
+  // MUTATION: drop the `(?![-\w])` of startsPi — the second list fails; end it after
+  // `--no-sess` or add a `\b` in front — the first one does.
+  it("S2: the scan for a pi argv reads pi's own flag, and no longer one", () => {
+    for (const yes of [
+      `spawn(bin, ["-p", "--no-session", "-ne"])`,
+      `"pi -p --no-session"`,
+      `args.push('--no-session')`,
+      `spawn("pi", args)`,
+      `spawn(o.piBin, args)`,
+    ])
+      expect(startsPi(yes), yes).toBe(true);
+    for (const no of [
+      `turn.session === null ? ["--no-session-persistence"] : []`,
+      `"--no-sessions"`,
+      `const PI = "pi";`,
+    ])
+      expect(startsPi(no), no).toBe(false);
+  });
 
   it("S1: only sessions.ts and the replay may birth a pi session", () => {
     // sessions.ts owns the one DAEMON-OWNED kind. replay.ts is an
@@ -219,7 +245,7 @@ describe("daemon topology", () => {
       .filter((f) => !allowed.includes(f.slice(f.lastIndexOf("/") + 1)))
       .filter((f) => !allowedPaths.some((p) => f.endsWith(p)))
       .filter((f) => !verbListOnly(f))
-      .filter((f) => /["'`]pi["'`]\s*,|piBin|--no-session/.test(readFileSync(f, "utf8")));
+      .filter((f) => startsPi(readFileSync(f, "utf8")));
     expect(offenders).toEqual([]);
     // The case runner's allowance holds only while no daemon module can reach
     // it: src/setup/ is imported from src/setup/ and the companion's
@@ -277,8 +303,11 @@ describe("daemon topology", () => {
       .filter((f) => !f.endsWith("/src/scancli.ts"))
       .filter((f) => /["'][^"']*\/caserunner-sdk\.js["']/.test(readFileSync(f, "utf8")));
     expect(reachesSdkLeaves).toEqual([]);
+    // src/engine/cli/checks.ts is the doctor of a scan on an engine: it asks there
+    // whether git can read the checkout, and starts nothing. Only the verbs that open
+    // an engine load it, `qcr scan` among them (tests/fences-cli-engine.test.ts).
     const reachesScanBox = allSrcFiles()
-      .filter((f) => !f.endsWith("/src/scancli.ts"))
+      .filter((f) => !f.endsWith("/src/scancli.ts") && !f.endsWith("/src/engine/cli/checks.ts"))
       .filter((f) => /["'][^"']*\/scanbox\.js["']/.test(readFileSync(f, "utf8")));
     expect(reachesScanBox).toEqual([]);
     const reachesSetup = allSrcFiles()

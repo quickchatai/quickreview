@@ -370,7 +370,10 @@ case "$verb" in
 esac
 if [ -n "$schema" ]; then
   verb="${1:-}"
-  case "$verb" in review | scan | version) ;; *) verb=--schema ;; esac
+  case "$verb:${2:-}" in
+    review:* | scan:* | version:* | setup:check | setup:profile) ;;
+    *) verb=--schema ;;
+  esac
 fi
 if [ "$verb" = update ]; then
   shift
@@ -433,6 +436,8 @@ case "$verb" in
       fi
     done
     ;;
+  # The brief for a repo profile is made from the checkout alone.
+  setup) [ "${2:-}" != profile ] || split=0 ;;
   version | --version | -V | help | --help | -h | install) split=0 ;;
   --schema)
     split=0

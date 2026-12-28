@@ -1,0 +1,45 @@
+{
+  "schema_version": 2,
+  "ok": true,
+  "preview": {
+    "key": "0000000000000000",
+    "mode": "threat-model",
+    "sha": "0000000000000000000000000000000000000000",
+    "why": "[scan] threat_model is off: the scan never drafts a threat model",
+    "existing": null,
+    "estimate_usd": null,
+    "cap_usd": null,
+    "tier": "standard",
+    "inventory": "## Security facts (computed from the repository, not by a model)\n\nLine parsers over the repository's files, run before this pass. A `found` line is a lead to verify in the code, never a finding on its own; a `clear` line covers only what its check reads; an `unknown` line is a check that could not run, not one that found nothing.\n\n- `route-inventory` (pass-sec-authn-coverage): clear — no route registration found in the 0 route-like file(s) read from the tree",
+    "blockers": ["[scan] threat_model is off: the scan never drafts a threat model"],
+    "model": {
+      "spec": "acme-cli/model-a",
+      "provider": "acme-cli",
+      "id": "model-a",
+      "provider_name": "Acme Agent",
+      "source": "only-credential",
+      "pick": "engine-default",
+      "pi_default": null,
+      "custom": false,
+      "moved_from": null,
+      "priced": true,
+      "ask": false,
+      "credential": {
+        "kind": "oauth",
+        "origin": "stored",
+        "subscription": true
+      }
+    },
+    "alternatives": [],
+    "engine": {
+      "id": "acme",
+      "name": "Acme Agent",
+      "version": "4.5.6",
+      "sign_in": "signed in with your Acme subscription"
+    },
+    "notes": ["Acme Agent keeps its own instructions"],
+    "spend_limit": "none",
+    "when_billed": "stop"
+  },
+  "start": null
+}

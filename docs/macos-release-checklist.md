@@ -6,8 +6,9 @@ the host wrapper (`scripts/qcr-host.sh`) is the part that behaves differently
 on macOS: its temp directory, its tools (BSD `mktemp`, no `timeout`), and the
 Docker Desktop VM between the wrapper and the kernel.
 
-It costs nothing: no model is called, no GitHub token is needed, and nothing
-is pushed. Allow about ten minutes, plus the image build if you build it.
+Steps 1 to 5 cost nothing: no model is called, no GitHub token is needed, and
+nothing is pushed. Allow about ten minutes, plus the image build if you build
+it. Step 6 runs small reviews on your own logins, about ten minutes more.
 
 Record the outcome in the release notes or the release ticket: macOS version,
 chip, Docker Desktop version, the `ptrace_scope` value from step 4, and a pass
@@ -19,9 +20,12 @@ or a failure per step. A failed step blocks the tag.
   an Apple silicon Mac exercises the `linux/arm64` image natively, an Intel Mac
   the `linux/amd64` one. If you can, run both once per release series.
 - The commit you are about to tag, checked out clean.
-- No model login or API key is needed. Do not set `OPENAI_API_KEY` or any other
-  model key in this shell: the run below must not reach a model, and with no key
-  and no login it cannot.
+- No model login or API key is needed for steps 1 to 5. Do not set
+  `OPENAI_API_KEY` or any other model key in this shell: the run in step 5
+  must not reach a model, and with no key and no login it cannot.
+- For step 6, Node 22.19 or later, Claude Code signed in, and an account that pi
+  can sign in to. The step has the login: one made with the wrapper's `qcr login`
+  is kept in a Docker volume, where a review outside the image never looks.
 
 ## 1. The image
 
@@ -175,9 +179,66 @@ Pass:
   read-only;
 - the clean-up check at the end of step 3 now passes.
 
+Then `cd -`. Step 6 uses the repo once more.
+
+## 6. Reviews on Claude Code, and an update in the middle of one
+
+The image holds pi only, so this step runs the commit itself, from the checkout.
+On macOS a running review is known by what `ps` says of its process, which is
+the part Linux cannot check.
+
+```sh
+checkout="$PWD"
+npm ci && npm run build
+new() { node "$checkout/bin/qcr.js" "$@"; }
+runs="${XDG_STATE_HOME:-$HOME/.local/state}/qcr/default/tmp"   # the folders of running reviews
+
+cd "$repo"
+new setup check --engine claude
+new review --engine claude --preset quick --limit 2
+ls -A "$runs"
+```
+
+Pass: the check ends in `Ready.`, the review ends with a verdict, and `ls`
+prints nothing.
+
+Then a review that is stopped at its work:
+
+```sh
+new review start --engine claude --preset quick --limit 2 --full
+sleep 15
+new review status                   # running
+new review stop
+sleep 15
+new review status                   # stopped
+ls -A "$runs"
+```
+
+Pass: the two states are as noted, and `ls` prints nothing.
+
+Last, a review on pi that the release before this one started, looked at and
+stopped by this one, as after an update. Use a terminal with your own language
+and time zone, not one set to English and UTC:
+
+```sh
+new login                           # only if pi is not signed in on this Mac yet
+npx -y @quickchatai/quickreview@<the last release> review start --limit 2 --full
+new review status                   # running
+new review start --limit 2 --full   # refused: already running
+new review stop
+new review status                   # stopped
+```
+
+Pass: each line answers as noted. A status of `failed` while the review runs
+means that this release takes the other one's review for dead: nobody can stop
+it then, and a second one is paid for beside it. That blocks the tag. Ask
+`new review status --json` first: with this fault, `errors` says that the process
+ended without a result. A review that failed by itself has its own words in
+`result.errors`; where they name a login or a model, sign in and start again.
+
 Then `cd -` and `rm -rf "$repo"`.
 
-## 6. Clean up and record
+## 7. Clean up and record
 
 ```sh
 docker rmi qcr-mac:check
@@ -185,6 +246,6 @@ rm -f "$HOME/.local/bin/qcr"        # only if it was not there before this check
 ```
 
 Write down: macOS version, chip, Docker Desktop version, the `ptrace_scope`
-value, each step's result, and anything you had to change on the Mac to make a
+value, `claude --version`, each step's result, and anything you had to change on the Mac to make a
 step pass (a file-sharing entry, a missing tool). A step that passed only after
 a Mac-side change is a finding for the user docs, even though the tag may go.

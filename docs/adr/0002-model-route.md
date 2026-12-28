@@ -106,6 +106,9 @@ too short is refused as such, never moved.
 There is one inventory, and it is pi's: a stored login, a stored key, a
 runtime key, an environment key under any name pi knows, a `models.json` key
 and an ambient cloud credential all count, because pi's registry counts them.
+(Amended by [ADR 0003](0003-cli-engines.md): that is the inventory of a run on
+pi. A run on another engine, which a person names, has an inventory of one
+entry: the login that engine has, and the model it reports.)
 
 A stored login that cannot last the run on this surface is left out before
 the route is chosen. It is then never picked, never offered in a question and
@@ -162,6 +165,11 @@ token mix depends on the pack. A run has one price basis:
 
 Where a route resolves, the repo's own rates win over the other bases, for
 any model.
+
+(Amended by [ADR 0003](0003-cli-engines.md): the person can take the dollar
+stop off any run, with `[engine] spend_limit` or `--spend-limit`, and a run on
+an engine whose login is a flat subscription has none. The question, the word
+on an unmeasured model and the time limits stay.)
 
 Spend is counted from pi's own per-call cost. The JSON contract gains a
 second review schema with a nullable estimate and the route's fields; the

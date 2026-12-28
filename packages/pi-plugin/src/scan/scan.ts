@@ -471,10 +471,17 @@ export interface ScanRate {
   cases: number;
   lines: number;
   cost_usd: number;
+  /** The least a case is priced at, however short it is: set where the limit is
+   * handed out before a case starts (handout.ts). Absent: its lines alone price
+   * it. */
+  usd_per_case?: number;
 }
 
-export function caseEstimate(lines: number, rate: Pick<ScanRate, "usd_per_kline">): number {
-  return (Math.max(lines, 1) / 1000) * rate.usd_per_kline;
+export function caseEstimate(
+  lines: number,
+  rate: Pick<ScanRate, "usd_per_kline" | "usd_per_case">,
+): number {
+  return Math.max((Math.max(lines, 1) / 1000) * rate.usd_per_kline, rate.usd_per_case ?? 0);
 }
 
 /**

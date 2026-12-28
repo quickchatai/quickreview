@@ -30,7 +30,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   REVIEW_SCHEMA_VERSION,
@@ -246,6 +246,15 @@ describe.skipIf(!BUILT)("the packed CLI (needs `npm run build`)", () => {
       ...BENCH_KEPT.map((m) => `package/dist/src/bench/${m}.js`),
     ])
       expect(entries, want).toContain(want);
+    // All of the skill's source, by what is in the folder: npm leaves some names out of
+    // every package, whatever `files` says.
+    // MUTATION: rename a note to notes/claude.md - on npm its host's skills have none.
+    const source = join(ROOT, "plugins", "qcr", "templates");
+    for (const f of readdirSync(source, { recursive: true, withFileTypes: true }))
+      if (f.isFile())
+        expect(entries).toContain(
+          `package/${relative(ROOT, join(f.parentPath, f.name)).split(sep).join("/")}`,
+        );
     const bad = entries.filter(
       (e) =>
         (e.startsWith("package/tests/") && !SHIPPED_FIXTURES.includes(e)) ||

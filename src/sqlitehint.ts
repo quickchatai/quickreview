@@ -8,7 +8,8 @@
 // stack trace.
 
 /** The verbs that run without the state database, each on its own route in
- * the bin's front door. The hint names them, and the routes fence walks them. */
+ * the bin's front door (of `setup`, the two named here; the rest of it is the
+ * app's). The hint names them, and the routes fence walks them. */
 export const SQLITE_FREE_VERBS = [
   "review",
   "scan",
@@ -19,6 +20,8 @@ export const SQLITE_FREE_VERBS = [
   "update",
   "plugin",
   "github-token",
+  "setup check",
+  "setup profile",
 ] as const;
 
 /** Is `err` the SQLite driver failing to load (the package missing, or its

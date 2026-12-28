@@ -130,11 +130,14 @@ function resolvedForFence(path: string, abs: string): string {
 }
 
 /** The real path of `p`, which need not exist: the longest existing prefix is
- * resolved, and a dangling symlink is followed to where it would lead. */
+ * resolved, and a dangling symlink is followed to where it would lead. The native
+ * call, here and for the fence's own folders: where a file system takes `/Repo` and
+ * `/repo` for one folder (a Mac's), it gives the spelling on disk, and the plain one
+ * hands back the spelling it was given. */
 function realOrIntended(p: string, links = 0): string {
   if (links > MAX_LINKS) throw new Error(`${p}: too many levels of symbolic links`);
   try {
-    return realpathSync(p);
+    return realpathSync.native(p);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
@@ -188,7 +191,7 @@ export function createToolFence(
     for (const r of [...FENCED_PATHS, ...(o.dirs ?? [])]) {
       out.add(r);
       try {
-        out.add(realpathSync(r));
+        out.add(realpathSync.native(r));
       } catch {
         // not there: the lexical form is all there is
       }

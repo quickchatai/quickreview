@@ -787,6 +787,28 @@ describe("the other verbs", () => {
     }
   });
 
+  // The check asks for the token a review would read with.
+  // MUTATION: drop `setup:check` from the verbs behind --schema in qcr-host.sh: the image
+  // is asked with no token, says that there is none, and this fails.
+  it("--schema N setup check is the call its verb would be, with the token; no other setup verb has one", () => {
+    const r = rig();
+    r.run(["--schema", "3", "setup", "check"], { env: { GITHUB_TOKEN: TOKEN } });
+    r.run(["--schema", "3", "setup", "commit"], { env: { GITHUB_TOKEN: TOKEN } });
+    r.run(["--schema", "3", "setup", "profile"], { env: { GITHUB_TOKEN: TOKEN } });
+    const [check, commit, profile] = r.calls();
+    expect(check!.slice(check!.indexOf(IMAGE))).toEqual([
+      IMAGE,
+      "cli",
+      "--schema=3",
+      "setup",
+      "check",
+    ]);
+    expect(r.token(0)).toMatchObject({ dirMode: "700", fileMode: "600", content: TOKEN });
+    expect(check!.join(" ")).not.toContain(TOKEN);
+    expect([commit!.at(-1), profile!.at(-1)]).toEqual(["commit", "profile"]);
+    expect([r.token(1), r.token(2)]).toEqual([null, null]);
+  });
+
   it("a verb that shares a mode's name cannot select that mode: the wrapper always says cli", () => {
     const r = rig();
     for (const verb of ["daemon", "worker", "mint", "companion"]) r.run([verb]);

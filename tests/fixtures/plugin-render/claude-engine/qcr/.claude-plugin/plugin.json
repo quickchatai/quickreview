@@ -1,0 +1,10 @@
+{
+  "name": "qcr",
+  "version": "0.0.0-golden",
+  "description": "QuickReview, an open-source AI code reviewer for your coding agent. Adds commands to review your changes or a pull request, scan a whole repository, fix what a scan finds and scan again, and check the setup. Each one runs the qcr command-line tool on this machine.",
+  "author": {
+    "name": "Quickchat AI"
+  },
+  "homepage": "https://github.com/quickchatai/quickreview",
+  "license": "MIT"
+}

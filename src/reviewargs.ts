@@ -2,16 +2,28 @@
 // command, in a module of their own. The terminal verb (src/reviewcli.ts) and
 // the detached registry (src/reviewdetach.ts) both read them, and the
 // registry's callers (the app's home) never import the review's runtime.
+import {
+  isPresetName,
+  REVIEW_PRESET_NAMES,
+  type ReviewPresetName,
+} from "@quickchatai/pi-quickreview/src/plugin/args.js";
 import { parseDestinations, type Destination } from "@quickchatai/pi-quickreview/src/reviewdest.js";
+import { engineFlagsOf, readEngineFlag, type EngineFlags } from "./engineflag.js";
 
 export const REVIEW_USAGE =
-  "usage: qcr review start|status|stop (detached runs, see `qcr review start --help`) | qcr review [branch | --uncommitted | --diff FILE|- | <PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preview] [--key K] [--limit USD] [--model MODEL] [--full] [--security] [--state-machines] [--profile NAME] [--to DEST] [--out FILE] [--debug-pi] [--json] | --help";
+  "usage: qcr review start|status|stop (detached runs, see `qcr review start --help`) | qcr review post RUN_ID [--record] | qcr review [branch | --branch NAME | --with-uncommitted | --uncommitted | --diff FILE|- | <PR number|URL>] [--repo OWNER/NAME] [--base REF] " +
+  `[--preset ${REVIEW_PRESET_NAMES.join("|")}] [--preview] [--key K] [--limit USD] [--spend-limit on|none] [--engine NAME] [--model MODEL] [--full] [--security] [--state-machines] [--profile NAME] [--to DEST] [--out FILE] [--debug-pi] [--json] | --help`;
 
 export type ReviewCommand =
   | { help: true }
   | {
       help: false;
       uncommitted: boolean;
+      /** `--branch NAME`: that branch's commits instead of the current one's. */
+      branch?: string;
+      /** `--with-uncommitted`: the current branch and its uncommitted changes,
+       * as one review. */
+      withUncommitted?: true;
       /** `--diff`: a file to read the diff from, or "-" for stdin. */
       diff?: string;
       pr?: string;
@@ -35,6 +47,12 @@ export type ReviewCommand =
       /** `--profile`: the profile this run reviews under, as `/qcr-review
        * --profile NAME` does — for this run only; the config's stays. */
       profile?: string;
+      /** `--preset`: one of /qcr-review's presets, by its name. */
+      preset?: ReviewPresetName;
+      /** `--engine`: what runs the sessions (src/engineflag.ts). Absent: pi. */
+      engine?: string;
+      /** `--spend-limit`: over `[engine] spend_limit`, for this run. */
+      spendLimit?: "on" | "none";
       to?: Destination[];
       out?: string;
       /** `--debug-pi`: the round runs inside interactive pi. */
@@ -50,6 +68,10 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
   let uncommitted = false;
   /** The positional `branch`, never an option's value that reads so. */
   let branch = false;
+  let named: string | undefined;
+  let withUncommitted = false;
+  let preset: ReviewPresetName | undefined;
+  const engine: EngineFlags = {};
   let diff: string | undefined;
   let preview = false;
   let full = false;
@@ -72,7 +94,14 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
   };
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
-    if (a === "--help" || a === "-h") help = true;
+    let taken: boolean;
+    try {
+      taken = readEngineFlag(rest, i, engine);
+    } catch (err) {
+      throw usage(err instanceof Error ? err.message : String(err));
+    }
+    if (taken) i++;
+    else if (a === "--help" || a === "-h") help = true;
     else if (a === "--preview") preview = true;
     else if (a === "--full") full = true;
     else if (a === "--security") security = true;
@@ -102,7 +131,17 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
       if (!Number.isFinite(n) || n <= 0)
         throw usage("--limit must be a positive number of dollars");
       limit = n;
+    } else if (a === "--preset") {
+      const v = value(i++, a);
+      if (!isPresetName(v)) throw usage(`--preset is one of ${REVIEW_PRESET_NAMES.join(", ")}`);
+      preset = v;
+    } else if (a === "--branch") {
+      const v = value(i++, a);
+      // git takes no branch by such a name, and would read it as an option
+      if (v.startsWith("-")) throw usage(`${v} is not a branch name`);
+      named = v;
     } else if (a === "branch") branch = true;
+    else if (a === "--with-uncommitted") withUncommitted = true;
     else if (a === "--uncommitted") uncommitted = true;
     else if (/^#?\d+$/.test(a) || /^https?:\/\//.test(a)) {
       if (pr !== undefined) throw usage("one PR at a time");
@@ -110,6 +149,20 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
     } else throw usage(`unknown argument ${a}`);
   }
   if (help) return { help: true };
+  // The two newer branch targets are each a whole target, as the others are.
+  for (const flag of [
+    ...(named !== undefined ? ["--branch NAME"] : []),
+    ...(withUncommitted ? ["--with-uncommitted"] : []),
+  ]) {
+    if (uncommitted || pr !== undefined || diff !== undefined)
+      throw usage(`choose one target: ${flag}, --uncommitted, --diff or a PR`);
+  }
+  if (named !== undefined && withUncommitted)
+    throw usage(
+      "a named branch is its commits alone: --with-uncommitted goes with the current one",
+    );
+  if (named !== undefined && branch)
+    throw usage("choose one target: branch (the current one) or --branch NAME");
   if (uncommitted && base !== undefined)
     throw usage("--uncommitted reviews against HEAD; --base does not apply");
   if (uncommitted && branch) throw usage("choose one target: branch or --uncommitted");
@@ -125,9 +178,14 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
   if (debugPi && to?.includes("pr")) throw usage("a debug round posts nothing: drop --to pr");
   if (pr !== undefined && base !== undefined) throw usage("--base applies to a branch, not a PR");
   if (pr === undefined && repo !== undefined) throw usage("--repo goes with a PR number or URL");
+  if (limit !== undefined && engine.spendLimit === "none")
+    throw usage("--limit and --spend-limit none contradict each other: give one of them");
+  const flags = engineFlagsOf(engine);
   return {
     help: false,
     uncommitted,
+    ...(named !== undefined ? { branch: named } : {}),
+    ...(withUncommitted ? { withUncommitted: true as const } : {}),
     ...(diff !== undefined ? { diff } : {}),
     ...(pr !== undefined ? { pr } : {}),
     ...(repo !== undefined ? { repo } : {}),
@@ -141,6 +199,8 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
     ...(limit !== undefined ? { limit } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(profile !== undefined ? { profile } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    ...flags,
     ...(to !== undefined ? { to } : {}),
     ...(out !== undefined ? { out } : {}),
   };

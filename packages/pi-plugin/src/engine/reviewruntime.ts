@@ -54,7 +54,21 @@ export function lazyEngineRuntime(
 ): LazyReviewRuntime {
   const wave = new LensWave();
   let built: Promise<ReviewSdkRuntime> | undefined;
-  const get = (): Promise<ReviewSdkRuntime> => (built ??= load(wave));
+  /** What `built` came to, for `stopped`, which has no time to wait for it. */
+  let ready: ReviewSdkRuntime | undefined;
+  const get = (): Promise<ReviewSdkRuntime> => {
+    if (built !== undefined) return built;
+    const loading = load(wave);
+    built = loading;
+    loading.then(
+      (rt) => {
+        if (built === loading) ready = rt;
+      },
+      // Whoever asked for the session hears it.
+      () => {},
+    );
+    return loading;
+  };
   const engineLens: EngineRoute | undefined =
     plannedWave === undefined
       ? undefined
@@ -67,9 +81,11 @@ export function lazyEngineRuntime(
     create: async (spec) => (await get()).create(spec),
     resume: async (file, spec) => (await get()).resume(file, spec),
     ...(engineLens ? { engineLens } : {}),
+    stopped: () => ready?.stopped?.() ?? null,
     dispose: async () => {
       const b = built;
       built = undefined;
+      ready = undefined;
       if (b !== undefined) await (await b).dispose();
     },
   };

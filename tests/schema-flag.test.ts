@@ -4,19 +4,24 @@
 // (runBin) and at the image's entry (src/cli.ts `main`), which the image's
 // wrapper reaches instead. The update notice is faked to be always due, so a
 // run that printed it would show it here.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CONTRACTS,
   REVIEW_PRINTABLE_VERSIONS,
+  ENGINE_CONTRACT,
   REVIEW_SCHEMA_VERSION,
+  SCAN_PRINTABLE_VERSIONS,
   SCAN_SCHEMA_VERSION,
+  SETUP_SCHEMA_VERSION,
   VERSION_SCHEMA_VERSION,
   reviewVersionFor,
+  scanVersionFor,
   supportedContracts,
 } from "@quickchatai/pi-quickreview/src/contract.js";
+import { dropHandedToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { main } from "../src/cli.js";
 import { binRoute, runBin } from "../src/qcrbin.js";
 import {
@@ -44,31 +49,44 @@ describe("the contracts", () => {
     expect(CONTRACTS[2]).toEqual({ review: 2, scan: 1, version: 1 });
   });
 
+  // MUTATION: give contract 3 scan version 1 — its reader would take a null cap
+  // for a payload that broke its promise, and this fails.
+  it("contract 3 adds the setup family and scan v2, and is the first that can state an engine", () => {
+    expect(CONTRACTS[3]).toEqual({ review: 2, scan: 2, version: 1, setup: 1 });
+    expect(ENGINE_CONTRACT).toBe(3);
+  });
+
   // The rule: a contract is supported when every family version it fixes is
-  // one the code can print. The review family prints its own version and the
-  // one before it, by projection; the scan and version families print one.
+  // one the code can print. The review and scan families print their own
+  // version and the one before it; the version and setup families print one.
   // MUTATION: bump REVIEW_SCHEMA_VERSION to 3 without a new contract (and
   // without a projection for 2) — contract 2 is no longer printable, and this
   // fails. MUTATION: put the old rule back in supportedContracts
   // (`c.review === REVIEW_SCHEMA_VERSION`) — contract 1 is dropped, and this fails.
   it("every contract listed is one this build can print", () => {
-    expect(supportedContracts()).toEqual([1, 2]);
+    expect(supportedContracts()).toEqual([1, 2, 3]);
     expect(supportedContracts()).toEqual(Object.keys(CONTRACTS).map(Number));
     expect(REVIEW_PRINTABLE_VERSIONS).toEqual([1, 2]);
     expect(REVIEW_PRINTABLE_VERSIONS).toContain(REVIEW_SCHEMA_VERSION);
+    expect(SCAN_PRINTABLE_VERSIONS).toEqual([1, 2]);
+    expect(SCAN_PRINTABLE_VERSIONS).toContain(SCAN_SCHEMA_VERSION);
     for (const n of supportedContracts()) {
       const c = CONTRACTS[n]!;
       expect(REVIEW_PRINTABLE_VERSIONS, `contract ${n}`).toContain(c.review);
-      expect(c.scan, `contract ${n}`).toBe(SCAN_SCHEMA_VERSION);
+      expect(SCAN_PRINTABLE_VERSIONS, `contract ${n}`).toContain(c.scan);
       expect(c.version, `contract ${n}`).toBe(VERSION_SCHEMA_VERSION);
       // the review version a caller on this contract reads is the one it fixes
       expect(reviewVersionFor(n)).toBe(c.review);
+      expect(scanVersionFor(n)).toBe(c.scan);
     }
+    // no contract named, or one this build does not know: the code's own
+    expect([scanVersionFor(undefined), scanVersionFor(99)]).toEqual([2, 2]);
     // the newest contract is the code's own versions
     expect(CONTRACTS[Math.max(...supportedContracts())]).toEqual({
       review: REVIEW_SCHEMA_VERSION,
       scan: SCAN_SCHEMA_VERSION,
       version: VERSION_SCHEMA_VERSION,
+      setup: SETUP_SCHEMA_VERSION,
     });
   });
 });
@@ -172,6 +190,8 @@ describe("at the front door", () => {
     "QCR_CONFIG_HOME",
     "QCR_CONFIG",
     "QCR_NO_UPDATE_NOTICE",
+    "QCR_HOST_CHECKOUT",
+    "QCR_GH_TOKEN_FILE",
   ];
   let out: string[];
   let err: string[];
@@ -206,7 +226,7 @@ describe("at the front door", () => {
     expect(process.exitCode ?? 0).toBe(0);
     const v = JSON.parse(out.join("\n")) as Record<string, unknown>;
     expect(v["schema_version"]).toBe(CONTRACTS[1]!.version);
-    expect(v["contracts"]).toEqual([1, 2]);
+    expect(v["contracts"]).toEqual([1, 2, 3]);
     expect((v["schemas"] as Record<string, unknown>)["review"]).toBe(REVIEW_SCHEMA_VERSION);
     expect(err).toEqual([]);
   });
@@ -217,7 +237,9 @@ describe("at the front door", () => {
     expect(process.exitCode).toBe(3);
     expect(out).toEqual([]);
     expect(err).toHaveLength(1);
-    expect(err[0]).toMatch(/^qcr --schema: this qcr does not print contract 9 \(it prints 1, 2\)/);
+    expect(err[0]).toMatch(
+      /^qcr --schema: this qcr does not print contract 9 \(it prints 1, 2, 3\)/,
+    );
   });
 
   it("a verb with no versioned payload runs nothing and is usage", async () => {
@@ -258,21 +280,30 @@ describe("at the front door", () => {
     },
   );
 
-  it("a scan in contract 1 carries the scan version", { timeout: HEAVY_TIMEOUT_MS }, async () => {
-    process.env.QCR_IN_SCAN_SANDBOX = "1";
-    process.env.QCR_REVIEWED_REPO = join(dir, "repo");
-    await runBin(["--schema", "1", "scan", "status"]);
-    const status = JSON.parse(out.join("\n")) as Record<string, unknown>;
-    expect(status["schema_version"]).toBe(CONTRACTS[1]!.scan);
-    expect(err).not.toContain(NOTICE);
-  });
+  // MUTATION: leave `contract` out of the scan verbs' deps in src/scancli.ts —
+  // every contract reads the code's own version, and this fails.
+  it(
+    "a scan carries the scan version of the contract it was asked in",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      process.env.QCR_IN_SCAN_SANDBOX = "1";
+      process.env.QCR_REVIEWED_REPO = join(dir, "repo");
+      for (const n of [1, 2, 3]) {
+        out.length = 0;
+        await runBin(["--schema", String(n), "scan", "status"]);
+        const status = JSON.parse(out.join("\n")) as Record<string, unknown>;
+        expect(status["schema_version"], `contract ${n}`).toBe(CONTRACTS[n]!.scan);
+      }
+      expect(err).not.toContain(NOTICE);
+    },
+  );
 
   // The image's wrapper runs dist/src/cli.js, never the front door.
   // MUTATION: drop the parseSchemaFlag call from src/cli.ts main — this fails.
   it("the image's entry reads the flag the same way", { timeout: HEAVY_TIMEOUT_MS }, async () => {
     await main(["--schema", "1", "version"]);
     expect(process.exitCode ?? 0).toBe(0);
-    expect(JSON.parse(out.join("\n"))).toMatchObject({ schema_version: 1, contracts: [1, 2] });
+    expect(JSON.parse(out.join("\n"))).toMatchObject({ schema_version: 1, contracts: [1, 2, 3] });
     out.length = 0;
     await main(["--schema", "9", "version"]);
     expect(process.exitCode).toBe(3);
@@ -281,5 +312,35 @@ describe("at the front door", () => {
     await main(["--schema", "1", "status"]);
     expect(process.exitCode).toBe(2);
     expect(out).toEqual([]);
+  });
+
+  // What the wrapper's container has: the token as a file, and the checkout's path outside.
+  // MUTATION: drop the two setup verbs from src/cli.ts main: the app's own `setup` refuses
+  // them with its usage, and this fails.
+  it("the image's entry answers both setup verbs", { timeout: HEAVY_TIMEOUT_MS }, async () => {
+    const file = join(dir, "gh-token");
+    writeFileSync(file, "not-a-real-token");
+    process.env.QCR_GH_TOKEN_FILE = file;
+    process.env.QCR_HOST_CHECKOUT = "/somewhere/else";
+    try {
+      await main(["--schema", "3", "setup", "check"]);
+    } finally {
+      dropHandedToken();
+    }
+    const check = JSON.parse(out.join("\n")) as { checks: { id: string; ok: boolean }[] };
+    expect(check).toMatchObject({ schema_version: 1, engine: "pi" });
+    expect(check.checks).toContainEqual(
+      expect.objectContaining({
+        id: "github_credential",
+        ok: true,
+        detail: expect.stringMatching(/handed over/),
+      }),
+    );
+    expect(out.join("\n")).not.toContain("not-a-real-token");
+    out.length = 0;
+    await main(["--schema", "3", "setup", "profile"]);
+    const { brief } = JSON.parse(out.join("\n")) as { brief: string };
+    expect(brief).toContain("for this repo (/somewhere/else)");
+    expect(brief).toMatch(/in QuickReview's image, not on this machine/);
   });
 });

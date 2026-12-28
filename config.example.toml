@@ -435,12 +435,28 @@ session_dir = "state/pi-sessions"
 #                          instead); a second timeout fails that pass alone;
 #                          0 = no deadline (default 15: two attempts fit
 #                          inside [daemon] round_passes_max_min)
+# Whether a review or a scan you start stops at a price (the bot's rounds have
+# their own limits):
+#   spend_limit            "auto": every dollar stop holds, except on a CLI
+#                          engine (--engine) signed in with a flat
+#                          subscription, where dollar figures are list prices
+#                          and not a bill; "on": every stop holds there too;
+#                          "none": no dollar limit on any engine. The time
+#                          limits stay: a review's, and those of each part a
+#                          scan reads (a whole scan has none).
+#                          --spend-limit on|none says it for one run, and a
+#                          limit named with --limit holds over this.
+#                          With "none" on a key or an account that is billed
+#                          by use, nothing stops a run at a price. A repo's
+#                          profile cannot set it. A scan that is started from
+#                          the companion keeps its stop, whatever stands here.
 # [engine]
 # runtime = "sdk"
 # lens_max_concurrency = 4
 # lens_cache_group = 32
 # lens_cache_stagger_ms = 2500
 # lens_pass_deadline_min = 15
+# spend_limit = "auto"
 
 [home]
 # The home: a bare `qcr` opens the app's own pinned pi, on your own pi login

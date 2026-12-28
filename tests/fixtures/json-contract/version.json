@@ -6,9 +6,9 @@
   },
   "schemas": {
     "review": 2,
-    "scan": 1
+    "scan": 2
   },
-  "contracts": [1, 2],
+  "contracts": [1, 2, 3],
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
     "version": "1.10.0"

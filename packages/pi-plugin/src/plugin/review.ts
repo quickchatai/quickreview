@@ -484,6 +484,8 @@ async function reviewJob(
               inventory: routed.inventory,
               ...(routed.prefer !== undefined ? { prefer: routed.prefer } : {}),
               surface: "plugin" as const,
+              // The person's own word in their config: no dollar limit.
+              ...(config.engine.spend_limit === "none" ? { spendLimit: "none" as const } : {}),
               facts: { needMs: REVIEW_TIMEOUT_MS, configPath, nameOf: routed.nameOf },
               notes,
             };

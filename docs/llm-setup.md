@@ -1,10 +1,15 @@
 # Models and credentials
 
-Every review is produced by **pi** sessions, and a review runs on any model
+By default a review is produced by **pi** sessions. It runs on any model
 provider pi supports, on the credential you already have. The shipped config
 names no model. Which provider and model a run uses is its **model route**: it
 is resolved once per run, from pi's own view of the credentials, a pin, or a
 remembered choice, and it is stated before anything is spent.
+
+From the next release a review can also run in Claude Code, on the login you
+have there. You name that engine yourself, with `--engine claude`:
+[On Claude Code's own login](#on-claude-codes-own-login). The rest of this
+page is about pi, except where it says otherwise.
 
 With one credential there is nothing to choose. With several, a terminal asks
 once and remembers. `qcr model` shows the route, why, and what else is usable.
@@ -166,7 +171,7 @@ config that names models keeps running on them with nothing to migrate.
 
 ## Credentials pi reads
 
-There is one inventory, and it is pi's. All of these count:
+For a run on pi there is one inventory, and it is pi's. All of these count:
 
 - a **login** stored by pi's `/login` (a subscription, or a provider's OAuth);
 - an **API key** stored by pi's `/login`;
@@ -231,6 +236,34 @@ specially. Two things follow from the plan rather than from QuickReview:
   answers that the account's usage limit is reached, the bot stops taking
   rounds and says so, because waiting minutes does not cure it.
 
+## On Claude Code's own login
+
+`qcr review --engine claude`, `qcr scan … --engine claude` and a plugin
+installed with `--engine claude` run on the Claude Code you have, signed in as
+you are there. What that needs, what it leaves on your disk and what differs
+is in [plugin.md](plugin.md#reviews-on-claude-code-itself). For models and
+credentials:
+
+- **There is one login, so there is no question.** No provider is picked and
+  nothing is remembered. pi's logins, keys and remembered choice are not read.
+- **The model is Claude Code's default for your account.** A free check at the
+  start learns its name, and the whole run then stays on it, also if the
+  default moves meanwhile. The route names it as `claude-cli/<model>`.
+- **`--model` names another for one run,** in Claude Code's own words: `opus`,
+  or a full model id. A name Claude Code refuses ends the run on the first
+  request.
+- **Pins in `[models]` are left out,** since they are pi's `provider/id`s. The
+  tiers keep their levels: `medium` and `high` are asked for as Claude Code's
+  effort. The preview says how many pins were left out.
+- **Which key pays.** `ANTHROPIC_API_KEY` in your environment is used by
+  Claude Code when it is set, and then the preview says `on your API key`.
+  The keys in QuickReview's secrets folder are for pi's providers and never
+  reach Claude Code. Neither does any other `*_API_KEY` of your shell, nor a
+  GitHub token.
+
+`qcr setup check --engine claude` checks all of this and makes no paid call.
+With `--model MODEL` it checks for that model.
+
 ## Price
 
 The dollar estimate was fitted on recorded reviews of one model. A run has
@@ -253,6 +286,22 @@ one price basis, shown in the preview and as `price_basis` in `--json`:
   the stop), and so is a start with the key of a preview a host skill showed
   you. With nobody to ask and none of these, the run refuses and says how to
   start it.
+- **You decide whether a review or a scan you start stops at a price.**
+  `[engine] spend_limit` in `config.toml`, or `--spend-limit on|none` for one
+  run, both from the next release. The bot's rounds keep their own limits, and
+  a scan that you start from the companion keeps its stop.
+
+  | Value | What it means |
+  |---|---|
+  | `auto` (shipped) | the stops of the table above. One exception: a run on Claude Code, signed in with a Claude Pro, Max or Ultra plan, has none, because its dollar figures are list prices and not your bill |
+  | `on` | the stops of the table above, on every login |
+  | `none` | no dollar limit, on any engine. Every dollar is spent on your word, and on an API key it is billed |
+
+  A limit you name for the run (`--limit`) always holds. `none` takes the stop
+  away and not the question: a review on an unmeasured model still asks once,
+  and a scan still starts only with the key of a preview. The time limits hold,
+  but a scan has them for each part it reads and none for the whole. A
+  repository's profile cannot set this: it must not decide what you spend.
 - **A run names the models that have no estimate.** A measured route with
   one tier or lens pinned to another model is unmeasured, and the preview,
   the question and the remembered yes name that other model, not the route's.
@@ -421,5 +470,7 @@ migrated rather than abandoned: see
 | go back to automatic | `qcr model reset`, and remove `model` from `[models]` |
 | sign in | `qcr login`, or `/login` in pi |
 | give a container a key | `<secrets dir>/model-env/<ENV_NAME>` |
+| run one review on Claude Code | `qcr review --engine claude` |
+| take the dollar limit off one run | `--spend-limit none` |
 | raise the stop on an unmeasured model | `--limit <usd>`, or `unmeasured_limit_usd` in `.git/qcr-review.json` |
 | see what the bot runs on | `qcr status` |

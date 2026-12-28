@@ -48,14 +48,15 @@ home that holds `<install>/secrets/`. The gh config and
 
 A call that can reach a model or GitHub starts as root with only `CAP_SETUID`
 and `CAP_SETGID` and drops to your uid inside, so the model's tools run as
-another uid (`docker/entrypoint.sh`). `version`, `help`, `install`, the home,
-`tui` and `login` start as you.
+another uid (`docker/entrypoint.sh`). `version`, `help`, `install`,
+`setup profile`, the home, `tui` and `login` start as you.
 
 A host plugin's `qcr --schema N <verb> …` is the call its verb would be: the
 wrapper reads the verb past the flag and hands the flag to the image, which
-answers in contract N or refuses (`src/schemaflag.ts`). With any other verb
-after it, the call is a plain one the image refuses. Such a call prints no
-update notice.
+answers in contract N or refuses (`src/schemaflag.ts`). The verbs are `review`,
+`scan`, `version`, `setup check`, which gets the GitHub token as a review does,
+and `setup profile`, which gets none. With any other verb after it, the call is
+a plain one the image refuses. Such a call prints no update notice.
 
 ## The TUI and its companion
 
@@ -150,6 +151,10 @@ target, then `docker stop -t <grace>` and `docker kill`: the driver gets the gra
 whose loop is frozen, which no signal reaches, is killed with its container at
 the grace's end. With no id it stops the newest review container that is up. A
 review that is not detached (`qcr review …`) is unchanged.
+
+`qcr review post RUN_ID` is a throwaway container too. One that is cut short
+holds its review for ten minutes, since the next container cannot see whether
+it still runs; the refusal says when to try again.
 
 ## The login
 

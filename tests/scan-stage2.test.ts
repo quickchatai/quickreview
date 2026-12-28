@@ -936,8 +936,8 @@ describe("a proposal priced at pi's zero (a model it has no price for)", () => {
     const p = await propose(s, [CROSS]);
     expect(p.cap_usd).toBeGreaterThan(0);
     expect(renderProposal(storedProposal())).toContain(
-      `estimate $${p.cap_usd.toFixed(2)} (the run stops hard there)`,
+      `estimate $${p.cap_usd!.toFixed(2)} (the run stops hard there)`,
     );
-    expect(clickStartStage2(stateDir, p.key).line).toContain(`hard stop $${p.cap_usd.toFixed(2)}`);
+    expect(clickStartStage2(stateDir, p.key).line).toContain(`hard stop $${p.cap_usd!.toFixed(2)}`);
   });
 });

@@ -1,15 +1,14 @@
 // The Claude Code arm of the AACR-Bench harness — a BENCHMARKED REVIEWER only.
 //
-// The project never spawns `claude`, with one sanctioned exception
-// (the no-Claude-Code rule): Claude Code may run as a benchmarked reviewer inside
-// the locked-down bench/aacr docker sandbox (`bench.sh --arm claude`), never on
-// the host, never in the daemon/TUI/companion/review rounds, never as a tool
-// our reviewer calls. So this module never spawns `claude` itself: it spawns
-// bench/aacr/claude_driver.py, which calls the AACR harness's OWN runner
-// (`evaluation/reviewers/claude.py`, pinned in the image) — and that runner is
-// what runs `claude`. `in-container.sh claude-review` is the only way in
-// (tests/bench-claude.test.ts fences the chain, and that no host path spawns
-// `claude` at all).
+// This is Claude Code measured as a reviewer of its own, not Claude Code as an
+// engine of QuickReview (src/engine/cli/, docs/adr/0003-cli-engines.md); the
+// two share nothing. The arm runs only inside the locked-down bench/aacr docker
+// sandbox (`bench.sh --arm claude`), never on the host. So this module never
+// spawns `claude` itself: it spawns bench/aacr/claude_driver.py, which calls
+// the AACR harness's OWN runner (`evaluation/reviewers/claude.py`, pinned in
+// the image) — and that runner is what runs `claude`. `in-container.sh
+// claude-review` is the only way in (tests/bench-claude.test.ts fences the
+// chain, and which host code may start `claude` at all).
 //
 // What is the harness's, exactly (reviewers/claude.py `run_claude_review` +
 // `save_result`, pipeline.py `apply_defaults`):

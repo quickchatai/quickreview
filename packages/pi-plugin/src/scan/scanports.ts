@@ -49,6 +49,9 @@ export interface CaseSpec {
   agent: string;
   files: string[];
   prompt: string;
+  /** The most this call may spend, in dollars. Set only for a runner that
+   * holds the limit itself (`CaseRunner.holdsCap`), under a run that has one. */
+  budget_usd?: number;
 }
 
 /** How a case ended: the lens's final answer and what it cost (null when
@@ -72,7 +75,14 @@ export type CaseOutcome =
        * transcript directory; absent when it kept none. */
       transcript?: string;
     }
-  | { ok: false; reason: string; cost_usd?: number | null; transcript?: string };
+  | {
+      ok: false;
+      reason: string;
+      cost_usd?: number | null;
+      transcript?: string;
+      /** It ended because it used up its `budget_usd`. */
+      capped?: true;
+    };
 
 /** Runs cases as background subagents (survey, scan). The
  * engine decides what runs when and how many at once; the runner runs one
@@ -81,6 +91,12 @@ export type CaseOutcome =
  * running cost each time the runner learns more of it, so a caller with a
  * hard cap can abort a case mid-flight rather than after the fact. */
 export interface CaseRunner {
+  /** The runner learns what a case cost only when it ends, so nothing can stop
+   * it while it runs: it must be told before each call what the call may spend
+   * (`CaseSpec.budget_usd`), and it ends the call there. The engine then hands
+   * a run's limit out before a case starts instead of watching what is spent.
+   * Read when a run starts. */
+  readonly holdsCap?: true;
   run(
     spec: CaseSpec,
     signal: AbortSignal,

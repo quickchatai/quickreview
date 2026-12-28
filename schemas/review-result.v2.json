@@ -146,7 +146,11 @@
     },
     "post_ready": {
       "type": "string",
-      "description": "A finished PR review that was not posted: the file it is kept in, which a host that asks the person later posts through the gate exactly as `--to pr` would have."
+      "description": "A finished PR review that was not posted, or whose post failed (post.ok is false): the file it is kept in, which a host that asks the person later posts through the gate exactly as `--to pr` would have."
+    },
+    "post_dry_run": {
+      "const": true,
+      "description": "In the result that a detached run's status gives, beside post_ready: this install has `dry_run = true` now, so a post would be recorded and nothing sent. It is read at each status, since the setting can change after the review ended. Absent there: a post would be sent. A review's own answer never has it."
     },
     "run_id": {
       "type": "string",
@@ -423,7 +427,7 @@
         },
         "price_basis": {
           "enum": ["unknown", "repo", "measured", "unpriced", "unmeasured"],
-          "description": "What the price is known from. measured: every model the run uses is the one the estimate was fitted on. repo: the repo's own rates (.git/qcr-review.json). unmeasured: pi prices the model and no estimate exists, so the run is held by a spend limit (cap_usd). unpriced: pi has no price for the model, so there is no dollar stop. unknown: no model route resolves."
+          "description": "What the price is known from. measured: every model the run uses is the one the estimate was fitted on. repo: the repo's own rates (.git/qcr-review.json). unmeasured: pi prices the model and no estimate exists, so the run is held by a spend limit (cap_usd) unless it has none (spend_limit). unpriced: pi has no price for the model, so there is no dollar stop. unknown: no model route resolves."
         },
         "estimate_usd": {
           "type": ["number", "null"],
@@ -431,11 +435,11 @@
         },
         "cap_usd": {
           "type": ["number", "null"],
-          "description": "The hard stop: twice the estimate where there is one, the spend limit on an unmeasured model. Null where there is none: the Action route without --limit, an unpriced model, no model route."
+          "description": "The hard stop: twice the estimate where there is one, the spend limit on an unmeasured model. Null where there is none: the Action route without --limit, an unpriced model, no model route, or a review with no dollar limit (spend_limit)."
         },
         "limit_usd": {
           "type": ["number", "null"],
-          "description": "With an estimate: the estimate up to which the review runs without asking. On an unmeasured model: the spend limit (equal to cap_usd). Null where neither applies."
+          "description": "With an estimate: the estimate up to which the review runs without asking. On an unmeasured model: the spend limit (equal to cap_usd). Null where neither applies, a review with no dollar limit on an unmeasured model included."
         },
         "auto": {
           "type": "boolean",
@@ -450,6 +454,50 @@
         },
         "credential": {
           "type": "string"
+        },
+        "engine": {
+          "$ref": "#/$defs/engine",
+          "description": "What the review's sessions run on, when it is not pi. Absent: pi."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only with engine: what is different on it, what of the config does not apply there, and what an earlier run left behind, a sentence each. Absent: nothing."
+        },
+        "spend_limit": {
+          "const": "none",
+          "description": "The review has no dollar limit: nothing stops it at a price, and its time limit holds. cap_usd is null then. Absent: what cap_usd says holds."
+        },
+        "when_billed": {
+          "enum": ["stop", "go"],
+          "description": "On a login that is a flat plan: what the review does when the plan starts to bill for more use. stop: it ends there. go: it goes on and is billed, up to cap_usd where there is one. The key of a preview that says stop starts no run that would go on where it is billed, on this login or another. Absent: no such plan, or pi."
+        },
+        "cap_note": {
+          "type": "string",
+          "description": "How the engine holds the limit in cap_usd, when it is not to the cent. Show it beside the limit."
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "required": ["id", "name", "version"],
+      "description": "A coding agent's own command that runs the sessions, on the login the person has there.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "As --engine takes it."
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sign_in": {
+          "type": "string",
+          "description": "How it is signed in, in words that follow its name: the plan, key or account the work is paid with. Never a value."
         }
       }
     },
@@ -623,7 +671,8 @@
           "description": "What decided the route: --model, the config's pin, a stated or remembered choice, the only credential, the provider pi itself is on, or the credential order."
         },
         "pick": {
-          "enum": ["pinned", "newest", "pi-default"]
+          "enum": ["pinned", "newest", "pi-default", "engine-default"],
+          "description": "How the model was picked: a pin named it, it is the newest version, pi's own default, or the default of the engine the review runs on."
         },
         "pi_default": {
           "type": ["string", "null"],

@@ -29,6 +29,20 @@ describe("docs/macos-release-checklist.md", () => {
     expect(text).toContain("review --preview --json");
   });
 
+  it("covers the engine on a Mac, and a review that is going during an update", () => {
+    const step = text.slice(text.indexOf("## 6."), text.indexOf("## 7."));
+    for (const line of [
+      "new setup check --engine claude",
+      "new review --engine claude",
+      "new review stop",
+      "new login",
+      "quickreview@<the last release> review start",
+    ])
+      expect(step).toContain(line);
+    // `qcr` is the wrapper here, and its login is not one for the reviews of this step.
+    expect(step).not.toMatch(/^qcr login/m);
+  });
+
   it("asks for no real token and no model key", () => {
     expect(text).toContain("not-a-real-token");
     expect(text).not.toMatch(/gh auth token/);

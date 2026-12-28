@@ -683,7 +683,8 @@ and spend is the cost pi reports for each call.
 (`"state/pi-sessions"`), `lens_runtime`, `engine_wave`. The lens tool's width, cache group and deadline are
 `[engine] lens_max_concurrency` (`4`), `lens_cache_group` (`32`),
 `lens_cache_stagger_ms` and `lens_pass_deadline_min`; the old `[pi] subagent_*`
-keys are refused.
+keys are refused. `[engine]` also has `runtime` (`"sdk"`) and `spend_limit`
+(`"auto"`: whether a review or a scan a person starts stops at a price).
 
 **`[memory]`** — `context_tokens` (`2000`), `context_timeout_ms` (`9000`;
 clamped 100…15000), `case_embed_tail_ms` (`4000` a case, clamped 0…30000 —

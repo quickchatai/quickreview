@@ -267,7 +267,7 @@ describe("the stage 2 tools", () => {
     const key = /scan_stage2_start with key (\w+)/.exec(proposal)![1]!;
     const stored = scan.stage2Proposal().proposal!;
     const row2 = stored.rows.find((r) => r.id === "row-2")!;
-    expect(row2.estimate_usd).toBeLessThan(stored.cap_usd);
+    expect(row2.estimate_usd).toBeLessThan(stored.cap_usd!);
 
     // Every bad subset is refused, and nothing starts.
     expect(await call(defs, "scan_stage2_start", { key, rows: ["row-9"] })).toMatch(

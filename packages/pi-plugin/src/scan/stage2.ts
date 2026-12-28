@@ -115,6 +115,7 @@ import {
   type UnreadableReason,
   underPath,
 } from "./scan.js";
+import type { CasePrice, HadSpent } from "./handout.js";
 import { depthOf, measuredRate, rateWhere, sameTier, type LedgerEntry } from "./ledger.js";
 import { assign, splitUnit, type CaseBudget, type UnitCut } from "./unitcut.js";
 
@@ -350,6 +351,9 @@ export interface Stage2Row {
   estimate_usd: number;
   price: RowPrice;
   status: Stage2RowStatus;
+  /** Set when a case of the row used up this much of a limit before it finished
+   * (handout.ts), so no budget this small reads it. */
+  cut_off_usd?: number;
   /** A deep proposal's floor row (`floor-<n>`), not one the companion asked
    * for. Absent on the companion's rows. */
   floor?: true;
@@ -383,6 +387,12 @@ export interface Stage2PlanInput {
   /** The price of a lens at a tier and effort, or null when nothing measured
    * can price it. */
   price: (lens: string, tier: PassTier, effort: string) => RowPrice | null;
+  /** What one case costs at such a price. Absent: its lines at the rate
+   * (`caseEstimate`). */
+  casePrice?: CasePrice;
+  /** What a case over these files had spent when it used up its part of a limit
+   * (handout.ts). Absent: none did. */
+  hadSpent?: HadSpent;
   /** Fit the runnable rows to this many dollars; null = no budget. */
   budgetUsd: number | null;
   /** A deep proposal's floor lenses (`[scan] deep_lenses`, in order); absent
@@ -426,7 +436,8 @@ export type Stage2Plan =
   | {
       ok: true;
       rows: Stage2Row[];
-      /** The rows that run, and their total — the hard stop. */
+      /** The rows that run, and their total — the hard stop, or below it where
+       * the limit is handed out (handout.ts `handedStop`). */
       runnable: number;
       total_usd: number;
       /** Rows the budget left out, and what they would have cost. */
@@ -735,6 +746,15 @@ export function planStage2(input: Stage2PlanInput): Stage2Plan {
     const isCovered =
       all.every((f) => cover.has(coverKey(f.path, f.blob))) ||
       (ranges !== undefined && ranges.length === 0);
+    const had = input.hadSpent?.({ lens: readKey, tier: spec.tier, files: all }) ?? 0;
+    const costOf = (n: number): number =>
+      input.casePrice?.({
+        lines: n,
+        rate: price.rate,
+        lens: readKey,
+        tier: spec.tier,
+        files: all,
+      }) ?? caseEstimate(n, price.rate);
     return {
       id: spec.id,
       lens,
@@ -750,10 +770,11 @@ export function planStage2(input: Stage2PlanInput): Stage2Plan {
       estimate_usd: isCovered
         ? 0
         : ranges !== undefined
-          ? ranges.reduce((n, r) => n + caseEstimate(rangeCaseLines(r, pairedLines), price.rate), 0)
-          : caseEstimate(rowLines, price.rate),
+          ? ranges.reduce((n, r) => n + costOf(rangeCaseLines(r, pairedLines)), 0)
+          : costOf(rowLines),
       price,
       status: isCovered ? "covered" : "run",
+      ...(had > 0 ? { cut_off_usd: had } : {}),
       ...(spec.floor ? { floor: true as const } : {}),
       ...(spec.strategy ? { strategy: spec.strategy } : {}),
     };
@@ -968,7 +989,11 @@ export function planStage2(input: Stage2PlanInput): Stage2Plan {
   let over = 0;
   for (const r of rows) {
     if (r.status !== "run") continue;
-    if (input.budgetUsd !== null && total + r.estimate_usd > input.budgetUsd + 1e-9) {
+    if (
+      input.budgetUsd !== null &&
+      (total + r.estimate_usd > input.budgetUsd + 1e-9 ||
+        (r.cut_off_usd ?? 0) >= input.budgetUsd - 1e-9)
+    ) {
       r.status = "over-budget";
       over += r.estimate_usd;
       continue;

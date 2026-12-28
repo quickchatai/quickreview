@@ -46,6 +46,14 @@ the index before a change that moves code between packages or adds a surface.
   that names no model means "the run's route", and the tiers are `light`,
   `standard` and `deep`. Read it before a change that names a model, reads a
   credential or prices a run.
+- [ADR 0003](docs/adr/0003-cli-engines.md): **CLI engines.** A review or a
+  scan may run on a host's own command, on the person's login there; Claude
+  Code is the first. The core asks a host for sessions
+  (`packages/pi-plugin/src/engine/sessionhost.ts`), one adapter in
+  `src/engine/cli/adapters/` says how a command is driven, and no other file
+  under `src/engine/cli/` names one. Read it before a change to either side of
+  that seam. [docs/add-a-cli.md](docs/add-a-cli.md) is how the next one is
+  added.
 
 ## Build, test, typecheck
 
@@ -154,6 +162,16 @@ All three must be green before you commit. Notes that will bite otherwise:
   The one exception is a record under `docs/adr/` that rules otherwise:
   [ADR 0001](docs/adr/0001-plugin-and-app-nest.md) drops the plugin's
   unprefixed pi commands.
+- **A host's command is started in two places only.** (A host is a coding
+  agent other than pi, [`CONTEXT.md`](CONTEXT.md). pi is started where it
+  always was.) An engine's runs through `src/engine/cli/process.ts`, and only
+  `src/reviewcli.ts`, `src/scancli.ts` and `src/setupcli.ts` open an engine, on
+  a person's own command. `src/plugincli.ts` runs a host's own plugin verbs.
+  Never start one from the daemon, the home, the TUI, the companion, a bot
+  round or an extension; a reviewing session cannot (the shell guard refuses
+  it), and the release image has none. (The benchmark runs `claude` as a
+  measured reviewer inside its own image, `bench/aacr/`, and nowhere else.)
+  `tests/fences-cli-engine.test.ts` and `tests/bench-claude.test.ts` hold this.
 
 ## Invariants an agent must never break
 
@@ -190,8 +208,10 @@ the fence.
    (`profiles/<name>/addenda/`, loaded by `packages/pi-plugin/src/profiles.ts`). Both are the same
    mechanism — a pack extends the registry rather than bypassing it. There is no
    third path.
-5. **The reviewer reads code; it never executes it.** Five independent layers
-   hold that boundary — a git config-scope pin on the session argv
+5. **The reviewer reads code; it never executes it.** On every engine: a
+   host's command that runs a review has its own tools switched off and gets
+   ours, behind the same guard and fence. Five independent layers
+   hold that boundary for the bot — a git config-scope pin on the session argv
    (`src/sessions.ts`), a command guard (`packages/pi-plugin/extensions/bash-guard.ts`), a write
    veto over git's configuration surface *and* this system's own policy surface,
    a round-boundary integrity fingerprint (`src/execboundary.ts`), and an
@@ -255,7 +275,8 @@ the fence.
 | The home (a bare `qcr`) | `src/home/launch.ts` (the pinned pi, quiet, on the person's own pi home), `extensions/home.ts` (`createHome` over the ports; every action a key and a `home_*` tool), `src/home/model.ts` (state and actions, the review button), `src/home/panel.ts` (the overlay), `src/home/review.ts` (a review's progress model), `src/home/ports.ts` + `src/home/adapters.ts` + `src/home/reviews.ts` (the reviews port: preview, the detached registry's start/status/stop, the review state, the daemon's rounds, the post of a kept review) |
 | The pi plugin | `packages/pi-plugin/src/plugin/` (the entry `index.ts`, the commands, `versiongate.ts` for the `^1.4.0` pi range, `login.ts` for the borrowed host login), `packages/pi-plugin/src/reviewapi.ts`, [`packages/pi-plugin/README.md`](packages/pi-plugin/README.md) |
 | Host plugins | `plugins/qcr/templates/` (the one skill source), `plugins/qcr/render.mjs` (its renderer, for every host and the Plugin's gitignored `skills/`), `src/plugincli.ts` (`qcr plugin`: a host's render in the data home, `src/homes.ts` `dataHome`, pointed at through the host's own verbs, or copied, with a record of each file written, where Cursor and opencode have none), [`docs/plugin.md`](docs/plugin.md) |
-| The npm CLI | `bin/qcr.js` → `src/qcrbin.ts` (the bin's front door: bare `qcr`, `review`, `scan`, `login`, `pi`, `update`, `version`, `plugin`), `src/schemaflag.ts` (`qcr --schema N`, a host plugin's contract, `CONTRACTS` in `packages/pi-plugin/src/contract.ts`), `src/npmverbs.ts`, `src/updatenotice.ts`; every other verb goes to `src/cli.ts` |
+| CLI engines | `src/engine/cli/` (the shared engine: `host.ts` and `session.ts` are the seam's other side, `toolserver.ts` and `tools.ts` give the command our tools, `process.ts` starts it, `path.ts` and `env.ts` say what it sees, `purse.ts` hands out a dollar limit, `leftovers.ts` clears what it kept), `src/engine/cli/adapters/` (one file per command), `src/engineflag.ts` (`--engine`, `--spend-limit`, and where an engine is refused), `src/setupcli.ts` (`qcr setup check`, `qcr setup profile`), [`docs/add-a-cli.md`](docs/add-a-cli.md) |
+| The npm CLI | `bin/qcr.js` → `src/qcrbin.ts` (the bin's front door: bare `qcr`, `review`, `scan`, `setup check`, `login`, `pi`, `update`, `version`, `plugin`), `src/schemaflag.ts` (`qcr --schema N`, a host plugin's contract, `CONTRACTS` in `packages/pi-plugin/src/contract.ts`), `src/npmverbs.ts`, `src/updatenotice.ts`; every other verb goes to `src/cli.ts` |
 
 `agents/`, `prompts/`, `skills/companion/` and `extensions/` are shipped bot
 content (what the reviewer and companion sessions load); `.claude/` is
@@ -265,7 +286,7 @@ Per-concern architecture documents — one mechanism per page, each naming the
 modules it describes — live under
 [`docs/architecture/`](docs/architecture/).
 
-## How to make the four common changes
+## How to make the five common changes
 
 **Add or change a lens rule.** Add an entry to `PASS_ADDENDA` in
 `packages/pi-plugin/src/include.ts` (scope `"all"`, `"lenses"`, or a named lens list; declaration
@@ -301,6 +322,12 @@ the daemon (`src/postops.ts`), never a shell route: the session shims only
 hand the daemon their result files ([`scripts/AGENTS.md`](scripts/AGENTS.md)),
 and the guard cases for it go in `tests/guards.test.ts`, which runs them
 through the real gate.
+
+**Add a CLI engine.** One adapter, its id in two lists, a fake command, its
+test and the pages. [`docs/add-a-cli.md`](docs/add-a-cli.md) names every file
+and goes through it step by step. If shared code has to change for it, that is
+a change to the contract (`src/engine/cli/contract.ts`), in a commit of its own
+that the other adapters follow.
 
 ## Two more things to know
 

@@ -21,16 +21,17 @@ export const LOCAL_FACT_READS_MAX = 4 * SECURITY_FACTS_MAX_FILES;
 /** A commit or tree object name; anything else reads as nothing. */
 const OBJECT_RE = /^[0-9a-f]{7,64}$/i;
 
-const GIT_ENV = {
+/** Read at each call: PATH may have been cleaned since this file was loaded. */
+const gitEnv = (): NodeJS.ProcessEnv => ({
   ...process.env,
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_TERMINAL_PROMPT: "0",
-};
+});
 
 function git(gitDir: string, args: string[], maxBuffer: number): Buffer {
   return execFileSync("git", ["-C", gitDir, ...args], {
-    env: GIT_ENV,
+    env: gitEnv(),
     maxBuffer,
     stdio: ["ignore", "pipe", "ignore"],
   });

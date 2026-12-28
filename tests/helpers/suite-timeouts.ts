@@ -83,6 +83,10 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/ci-clone-smoke.test.ts",
   "tests/ci-image-smoke.test.ts",
   "tests/cli-bin.test.ts",
+  "tests/cli-engine-claude.test.ts", // the shared engine over a fake claude: a process a turn, with a real tool server
+  "tests/cli-engine-open.test.ts", // the login check and the model probe of fake commands
+  "tests/cli-engine-parts.test.ts", // the shared engine's own process starter over real children
+  "tests/cli-engine.test.ts", // the shared engine over a fake command: a process a turn, stops and kills included
   "tests/cli-install-smoke.test.ts", // npm pack of both packages, an offline npm install and the installed qcr
   "tests/collect-secrets.test.ts",
   "tests/commit-verdict-shell.test.ts",
@@ -173,6 +177,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/review-delta.test.ts",
   "tests/review-destinations.test.ts",
   "tests/review-detached.test.ts",
+  "tests/review-engine-cli.test.ts", // a whole `qcr review` on a fake claude: the driver, its lenses, stops and kills
   "tests/review-post-cli.test.ts",
   "tests/review-pr-target.test.ts",
   "tests/review-route.test.ts",
@@ -180,10 +185,13 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/reviewrender.test.ts",
   "tests/reviewstore.test.ts",
   "tests/scan-auth.test.ts",
+  "tests/scan-engine-cli.test.ts", // a whole `qcr scan` on a fake claude
   "tests/scan-run.test.ts",
   "tests/scan-sandbox.test.ts",
   "tests/scan-tree.test.ts",
   "tests/selfimprove.test.ts", // git for each fake host's scratch repo
+  "tests/session-host.test.ts", // a real bash call through the tool runner
+  "tests/setup-cli.test.ts", // `qcr setup check` on a fake claude, git in a scratch repo
   "tests/setup-extension.test.ts",
   "tests/setup-interview.test.ts",
   "tests/setup-replay.test.ts",
