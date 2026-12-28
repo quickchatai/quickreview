@@ -608,9 +608,12 @@ describe("a review", () => {
   const overScript = (
     over: Partial<ReviewRouted>,
     limits: Partial<ReviewOptions["limits"]> = {},
+    reply: () =>
+      | ReturnType<typeof fauxAssistantMessage>
+      | Promise<ReturnType<typeof fauxAssistantMessage>> = () =>
+      fauxAssistantMessage("still reading"),
   ): ReviewOptions => {
     const faux = pricedFaux(() => 9, { provider: "faux", models: [{ id: "m" }] });
-    const reply = () => fauxAssistantMessage("still reading");
     faux.appendResponses([reply, reply, reply]);
     return {
       ...options(
@@ -656,6 +659,29 @@ describe("a review", () => {
     expect(r.data["cost_usd"]).toBeGreaterThan(5);
     expect(r.text).not.toMatch(/[Ss]topped at/);
   });
+
+  // MUTATION: drop `ranLong` from why a review did not finish (reviewapi.ts): on an engine
+  // too, one that ran out of time reads like one that forgot to write its findings.
+  it(
+    "a review on an engine that ran out of time says so",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const why = async (over: Partial<ReviewRouted>): Promise<string> => {
+        const late = () =>
+          new Promise<ReturnType<typeof fauxAssistantMessage>>((done) => {
+            setTimeout(() => done(fauxAssistantMessage("still reading")), 2500);
+          });
+        const o = overScript({ spendLimit: "none", ...over }, { timeoutMs: 1000 }, late);
+        const r = await review(target, o, { confirm: async () => true });
+        expect(r.data).toMatchObject({ ok: false, partial: false });
+        return errorsOf(r)[0]!;
+      };
+      expect(await why({ engine: ENGINE })).toMatch(
+        /^the review reached its \d+-minute limit before it finished\. A smaller target .* --preset quick$/,
+      );
+      expect(await why({})).toBe("the review wrote no findings record");
+    },
+  );
 
   // An engine whose limit is handed out in parts stops before the sum of them
   // is spent, so "stopped at the cap shown" would read as a wrong figure.
@@ -1862,6 +1888,12 @@ describe("a scan", () => {
     expect(again.proposal).toMatchObject({ runnable: 0, rows: [{ status: "over-budget" }] });
     expect(renderProposal(again.proposal, CLI_VERBS, again)).toContain(
       "OVER BUDGET (it used up $0.50 before it finished, left out)",
+    );
+    // A file read in ranges is priced as the sum of them, and only one was cut off.
+    // MUTATION: print `estimate_usd` there (scanrender.ts).
+    const ranges = again.proposal.rows.map((r) => ({ ...r, estimate_usd: 1.5 }));
+    expect(renderProposal({ ...again.proposal, rows: ranges }, CLI_VERBS, again)).toContain(
+      "(it used up $0.50 before it finished, left out)",
     );
     // with a larger one it is, or with none
     expect((await propose(0.6)).proposal).toMatchObject({ runnable: 1, cap_usd: 0.6 });

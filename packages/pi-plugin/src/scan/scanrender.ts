@@ -743,7 +743,7 @@ export function renderProposal(
           ? ""
           : r.status === "covered"
             ? " — COVERED (already read at this content, free)"
-            : ` — OVER BUDGET (${usedUpBudget(r) ? `it used up ${usd(r.estimate_usd)} before it finished` : usd(r.estimate_usd)}, left out)`;
+            : ` — OVER BUDGET (${usedUpBudget(r) ? `it used up ${usd(r.cut_off_usd!)} before it finished` : usd(r.estimate_usd)}, left out)`;
       const price = priceLabel(r.price);
       return [
         `  ${r.id}: ${rowLensKey(r.lens, r.strategy)} at ${tierName(r.tier)} over ${r.units.join(" + ")}${r.units.length > 1 ? " (cross-module)" : ""} — ${r.files.length} file(s)` +

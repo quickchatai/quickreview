@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "scan-result.v2.json",
   "title": "qcr scan --json, version 2",
-  "description": "One JSON object per `qcr scan <verb> --json`. schema_version leads every payload; ok says whether the call succeeded. Fields beyond those named may appear without a version change; a caller ignores what it does not know and refuses a schema_version it does not know. A refusal is {ok:false, errors:[…]}. Verbs not named here (stage2, units, doctor, dismiss, match, suggestions) carry their own fields beside ok and schema_version. Version 2 differs from version 1 in one thing: a scan may run with no dollar limit, so the cap_usd of a started run and of the threat-model stage may be null.",
+  "description": "One JSON object per `qcr scan <verb> --json`. schema_version leads every payload; ok says whether the call succeeded. Fields beyond those named may appear without a version change; a caller ignores what it does not know and refuses a schema_version it does not know. A refusal is {ok:false, errors:[…]}. Verbs not named here (stage2, units, doctor, dismiss, match, suggestions) carry their own fields beside ok and schema_version. Version 2 differs from version 1 in what may be null. A scan may run with no dollar limit, so the cap_usd of a started run and of the threat-model stage may be. And a cost that nobody told is unknown: the ledger's cost_usd may be null too, and its unpriced_cases counts the cases a sum leaves out.",
   "type": "object",
   "required": ["schema_version", "ok"],
   "properties": {

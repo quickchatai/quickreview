@@ -491,6 +491,8 @@ export function engineScan(o: {
       const none = (refusal: string): ScanRouted => ({
         result: { ok: false, refusal: { code: "no-model", providers: [o.engine] } },
         surface: "app",
+        // The code's own words are pi's, about pi's credentials; `refusal` has the reason.
+        modelLines: ["model: none"],
         refusal,
         notes,
       });

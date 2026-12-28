@@ -29,9 +29,11 @@
 //
 // The scan family is at version 2 as well: a scan may run with no dollar
 // limit, so a started run's `cap_usd` and the threat-model preview's may be
-// null there, which version 1 promised never to be. Nothing else moved, so a
-// payload under version 1 is the same object with the older number on it. The
-// two it cannot state never reach it: a run with no dollar limit, and one on
+// null there, which version 1 promised never to be. So may the ledger's
+// `cost_usd`, where no finished case told its cost, and `unpriced_cases` counts
+// what a sum leaves out; version 1 gets the plain sum. Nothing else moved, so
+// any other payload under version 1 is the same object with the older number
+// on it. The two it cannot state never reach it: a run with no dollar limit, and one on
 // an engine other than pi, need ENGINE_CONTRACT, and a caller on an older
 // contract is refused before anything starts (`engineContractRefusal`).
 //

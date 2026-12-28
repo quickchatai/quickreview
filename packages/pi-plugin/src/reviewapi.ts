@@ -1783,8 +1783,14 @@ async function runPipeline(
     );
   }
   if (shot.error !== undefined || !recordUsable || timedOutShort) {
+    const ranLong =
+      engine !== undefined && timedOutShort
+        ? `the review reached its ${Math.round(opts.limits.timeoutMs / 60_000)}-minute limit before it finished. ` +
+          "A smaller target takes less: a branch with a part of the change, or --preset quick"
+        : undefined;
     const why =
       shot.error ??
+      ranLong ??
       (shot.findings === undefined
         ? "the review wrote no findings record"
         : !recordUsable

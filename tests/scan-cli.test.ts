@@ -1247,6 +1247,28 @@ describe("the scan's route, resolved where the login is (scanRoutePort)", () => 
     await scan.close();
   });
 
+  // MUTATION: leave `modelLines` out of what engineScan answers where the engine cannot run:
+  // the plan then says that pi has a credential for it and no model of it that fits.
+  it("an engine that cannot run is no refusal of pi's in the plan's model line", async () => {
+    const { world: w } = world({});
+    const why = "Acme is not signed in: run `acme login`.";
+    const scan = engineScan({
+      open: async () => ({ ok: false, code: "no-credential", text: why }),
+      engine: "acme",
+      flags: { engine: "acme" },
+      root: w.root,
+      env: w.env,
+      tmpDir: join(dir, "tmp"),
+      onHost: true,
+      note: () => {},
+    });
+    expect(await scan.route({ run: false, ask: false })).toMatchObject({
+      result: { ok: false },
+      modelLines: ["model: none"],
+      refusal: why,
+    });
+  });
+
   it("reads --model early, for the config the scan is assembled over", () => {
     expect(modelFlagOf(["preview", "--model", "p/m", "--sha", "x"])).toBe("p/m");
     expect(modelFlagOf(["preview"])).toBeUndefined();
