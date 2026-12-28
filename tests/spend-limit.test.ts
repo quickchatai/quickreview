@@ -1303,6 +1303,17 @@ describe("a scan", () => {
     );
   });
 
+  // MUTATION: ask only `cap_usd !== null` in priceWords or scanStatusLine.
+  it("a stop of zero, for a model nobody has a price for, is never said to stop anything", () => {
+    const rate = { usd_per_kline: 0, cases: 3, lines: 300, cost_usd: 0 } as ScanPreview["rate"];
+    expect(priceWords({ cap_usd: 0, estimate_usd: 0, rate })).toBe(
+      "with no estimate and no dollar stop, since there is no price for its model",
+    );
+    const run = { cap_usd: 0, spent_usd: 0, cases: [], findings: [] } as unknown as ScanRun;
+    expect(scanStatusLine(run, 0, 5000)).toContain(hardStopWords(0));
+    expect(scanStatusLine(run, 0, 5000)).not.toContain("$");
+  });
+
   it("an engine is named where pi was, and says how it holds a limit beside every stop", async () => {
     const s = scanner(handed(() => ({ cost_usd: 0.1 })));
     const p = await planned(s, { model: onEngine({ capNote: CAP_NOTE }) });
@@ -1960,6 +1971,8 @@ describe("a scan", () => {
       );
     };
     expect(await ended([])).toMatchObject({ ok: false, capped: true, cost_usd: 0 });
+    // The stream's header comes before the turn is asked for.
+    expect(await ended([{ type: "session", id: "s1" }])).toMatchObject({ cost_usd: 0 });
     const untold = { role: "assistant", content: [], usage: { cost: { total: null } } };
     expect(await ended([{ type: "message_end", message: untold }])).toMatchObject({
       capped: true,

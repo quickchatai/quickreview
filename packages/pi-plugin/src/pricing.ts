@@ -52,15 +52,20 @@ export function usedTokens(usage: unknown): boolean {
  * used, at a cost of exactly 0? `cost` is a number (a lens child's sum) or an
  * assistant message's `{ total }`. A call with no tokens (one that failed
  * before the model answered) cost nothing, and a usage with no cost recorded
- * says nothing either way. A cost of null is an engine's own word that it does
- * not know: unpriced, whatever the tokens say. */
-export function isUnpricedUsage(usage: unknown): boolean {
-  if (typeof usage !== "object" || usage === null) return false;
+ * says nothing either way. */
+export const isZeroPriced = (usage: unknown): boolean =>
+  costOf(usage) === 0 && usedTokens(usage);
+
+/** The same, for the sessions of any engine: a cost of null is an engine's own word
+ * that it does not know, so that is unpriced, whatever the tokens say. */
+export const isUnpricedUsage = (usage: unknown): boolean =>
+  costOf(usage) === null || isZeroPriced(usage);
+
+/** The cost in a `usage` object as it stands there; undefined when it has none. */
+function costOf(usage: unknown): unknown {
+  if (typeof usage !== "object" || usage === null) return undefined;
   const raw = (usage as Record<string, unknown>)["cost"];
-  const cost = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
-  if (cost === null) return true;
-  if (cost !== 0) return false;
-  return usedTokens(usage);
+  return typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
 }
 
 /** Dollar rendering for the whole scan/setup family; a missing measurement

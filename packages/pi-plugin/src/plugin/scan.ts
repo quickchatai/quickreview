@@ -46,7 +46,7 @@ import {
   stateHome,
 } from "../homes.js";
 import { refusalText, type ModelChoice, type RouteInput } from "../modelroute.js";
-import { NO_DOLLAR_LIMIT, scanSpentWords } from "../pricing.js";
+import { NO_DOLLAR_LIMIT, NO_PRICE_NO_STOP, scanSpentWords } from "../pricing.js";
 import { isPinned, splitModelSpec, stripPins, tierSpec, type CoreConfig } from "../reviewconfig.js";
 import { PASS_TIER_ORDER, type PassTier } from "../types.js";
 import { scanConfigOf } from "../scan/scanagents.js";
@@ -514,8 +514,11 @@ async function scanRoute(
 
 const usd = (n: number | null): string => (n === null ? "an unknown price" : `$${n.toFixed(2)}`);
 
-/** A planned scan's price and what stops it there, as the question puts it. */
+/** A planned scan's price and what stops it there, as the question puts it. A stop of
+ * zero is none: it is the sum of readings that pi had no price for. */
 export function priceWords(p: Pick<ScanPreview, "estimate_usd" | "cap_usd" | "rate">): string {
+  if (p.cap_usd === 0 && unpricedEstimate(p))
+    return "with no estimate and no dollar stop, since there is no price for its model";
   if (p.cap_usd !== null)
     return `for about ${p.estimate_usd === null ? "the price of a calibration run" : usd(p.estimate_usd)}; it stops hard at ${usd(p.cap_usd)}`;
   const nothingStops = `${NO_DOLLAR_LIMIT}: nothing stops it at a price`;
@@ -527,10 +530,14 @@ export function priceWords(p: Pick<ScanPreview, "estimate_usd" | "cap_usd" | "ra
 /** The same of the threat-model stage, whose estimate is what the last one
  * cost. */
 const stage0PriceWords = (p: Pick<ThreatModelPreview, "estimate_usd" | "cap_usd">): string =>
-  (p.estimate_usd === null || (p.cap_usd === null && p.estimate_usd === 0)
+  (p.estimate_usd === null || p.estimate_usd === 0
     ? "no price measured yet"
     : `about ${usd(p.estimate_usd)}`) +
-  (p.cap_usd === null ? `, with ${NO_DOLLAR_LIMIT}` : `, stopped hard at ${usd(p.cap_usd)}`);
+  (p.cap_usd === null
+    ? `, with ${NO_DOLLAR_LIMIT}`
+    : p.cap_usd === 0
+      ? `, ${NO_PRICE_NO_STOP}`
+      : `, stopped hard at ${usd(p.cap_usd)}`);
 
 const elapsed = (ms: number): string => {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -548,7 +555,9 @@ export function scanStatusLine(run: ScanRun | null, startedAt: number, now: numb
     `QuickReview: scanning ${done}/${run.cases.length} case${run.cases.length === 1 ? "" : "s"}` +
     (run.cap_usd === null
       ? ` · ${scanSpentWords(run)}, ${NO_DOLLAR_LIMIT}`
-      : ` · ${usd(run.spent_usd)} of ${usd(run.cap_usd)}`) +
+      : run.cap_usd === 0
+        ? ` · ${NO_PRICE_NO_STOP}`
+        : ` · ${usd(run.spent_usd)} of ${usd(run.cap_usd)}`) +
     `${found > 0 ? ` · ${found} finding${found === 1 ? "" : "s"}` : ""} · ${since}`
   );
 }
@@ -892,7 +901,7 @@ export async function runScanCommand(
   if ("preview" in r) return say(ui, r.preview);
   inBackground(host, ui, engine, sessions);
   ui.notify(
-    `QuickReview is scanning ${host.cwd} in the background (${r.run.cases.length} case${r.run.cases.length === 1 ? "" : "s"}, ${r.run.cap_usd === null ? NO_DOLLAR_LIMIT : `hard stop ${usd(r.run.cap_usd)}`}). Keep chatting: the findings arrive here; /qcr-scan stop stops it.`,
+    `QuickReview is scanning ${host.cwd} in the background (${r.run.cases.length} case${r.run.cases.length === 1 ? "" : "s"}, ${r.run.cap_usd === null ? NO_DOLLAR_LIMIT : r.run.cap_usd === 0 ? NO_PRICE_NO_STOP : `hard stop ${usd(r.run.cap_usd)}`}). Keep chatting: the findings arrive here; /qcr-scan stop stops it.`,
     "info",
   );
 }

@@ -32,7 +32,7 @@ import {
   lensIdOf,
   type LensLedgerLine,
 } from "@quickchatai/pi-quickreview/src/lensresult.js";
-import { isUnpricedUsage, usedTokens } from "@quickchatai/pi-quickreview/src/pricing.js";
+import { isZeroPriced, usedTokens } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import {
   normalizeRedirections,
@@ -139,7 +139,7 @@ export interface LineUsage {
   /** pi's own `usage.cost.total`, when the record carries a finite one. */
   cost: number | null;
   /** pi's stamp on a model it has no price for: tokens used at a cost of
-   * exactly 0 (`isUnpricedUsage`, the worker's rule). */
+   * exactly 0 (`isZeroPriced`, the worker's rule). */
   unpriced: boolean;
   /** Tokens used (`usedTokens`) and no finite cost recorded. */
   uncosted: boolean;
@@ -233,7 +233,7 @@ function ledgerUsageOf(line: LensLedgerLine): LineUsage {
     tout: line.usage.output,
     cache: line.usage.cacheRead,
     cost: line.usage.cost,
-    unpriced: isUnpricedUsage(line.usage),
+    unpriced: isZeroPriced(line.usage),
     uncosted: false, // a ledger line's cost is always a number (`lensUsageOf`)
     lensId: line.id,
   };
@@ -274,7 +274,7 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
       tout: num(usage.output),
       cache: num(usage.cacheRead),
       cost,
-      unpriced: isUnpricedUsage(usage),
+      unpriced: isZeroPriced(usage),
       uncosted: cost === null && usedTokens(usage),
       ...(lensId !== null ? { lensId } : {}),
     });
@@ -300,7 +300,7 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
     tout: num(usage.output) + num(usage.reasoning), // reasoning is output we paid for
     cache: num(usage.cacheRead),
     cost,
-    unpriced: isUnpricedUsage(usage),
+    unpriced: isZeroPriced(usage),
     uncosted: cost === null && usedTokens(usage),
   };
 }

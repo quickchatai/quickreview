@@ -448,7 +448,8 @@ session_dir = "state/pi-sessions"
 #                          limit named with --limit holds over this.
 #                          With "none" on a key or an account that is billed
 #                          by use, nothing stops a run at a price. A repo's
-#                          profile cannot set it.
+#                          profile cannot set it. A scan that is started from
+#                          the companion keeps its stop, whatever stands here.
 # [engine]
 # runtime = "sdk"
 # lens_max_concurrency = 4

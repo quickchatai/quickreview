@@ -46,8 +46,8 @@
   and the preview says so. It ends when the plan starts to bill for more use;
   with `none` it goes on, and the preview says which. `none` takes the dollar limit off every review and
   scan you start, `on` keeps it on every login, and a `--limit` you name always
-  holds. The time limits stay, and so do the bot's own limits
-  ([docs/llm-setup.md](docs/llm-setup.md#price)).
+  holds. The time limits stay, and so do the bot's own limits and the stop of a
+  scan started from the companion ([docs/llm-setup.md](docs/llm-setup.md#price)).
 
 - **`qcr review` takes what `/qcr-review` takes in pi.** `--preset quick`,
   `full`, `security` or `state-machines`; `--branch NAME` for a branch you are

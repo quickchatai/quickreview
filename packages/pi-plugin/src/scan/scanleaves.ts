@@ -231,10 +231,11 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
             cost_usd: 0,
           };
         }
-        // Nothing of a turn that was refused its part of the limit is ever heard.
+        // Of a turn that was refused its part of the limit nothing is ever heard but the
+        // stream's header, which is written before the turn is asked for.
         let heard = false;
         session.subscribe((event) => {
-          heard = true;
+          heard ||= (event as { type?: unknown }).type !== "session";
           keep(event);
           readout.feed(event);
         });

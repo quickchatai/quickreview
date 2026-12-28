@@ -288,7 +288,8 @@ one price basis, shown in the preview and as `price_basis` in `--json`:
   start it.
 - **You decide whether a review or a scan you start stops at a price.**
   `[engine] spend_limit` in `config.toml`, or `--spend-limit on|none` for one
-  run, both from the next release. The bot's rounds keep their own limits.
+  run, both from the next release. The bot's rounds keep their own limits, and
+  a scan that you start from the companion keeps its stop.
 
   | Value | What it means |
   |---|---|
