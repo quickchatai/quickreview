@@ -441,6 +441,9 @@ const NO_CONTAINER =
 /** The state home an engine's own folder is under, told to a detached driver: the
  * scan's own (`QCR_STATE_HOME`, which it is told too) is one repository's. */
 const ENGINE_STATE_HOME_ENV = "QCR_ENGINE_STATE_HOME";
+/** Where the call that launched a driver stood. A driver stands in qcr's own folder, which
+ * says nothing of the code under review, and has to clean the same PATH the same way. */
+const ENGINE_STARTED_IN_ENV = "QCR_ENGINE_STARTED_IN";
 
 /**
  * A scan on another engine than pi: the verbs' route port, the runner of its
@@ -1089,9 +1092,8 @@ async function scanEngine(
   // The scanned checkout is not always the one the call stands in. Both places
   // that may name another are read here without asking git.
   const appRoot = process.env.QCR_ROOT?.trim() || sandboxRoot();
-  const named = process.env.QCR_REVIEWED_REPO?.trim() ?? "";
   const reviewed = [
-    named,
+    process.env.QCR_REVIEWED_REPO?.trim(),
     scanOwnConfig(process.env, appRoot)?.companion.reviewed_repo_dir.trim(),
   ].filter((dir): dir is string => dir !== undefined && dir !== "");
   return namedEngine({
@@ -1101,9 +1103,7 @@ async function scanEngine(
     installKind: detectInstall(sandboxRoot(), process.env).kind,
     load: () => import("./engine/cli/index.js"),
     env: process.env,
-    cwd: process.cwd(),
-    // A driver is started there and told the checkout, which may be this very folder.
-    inOwnFolder: named !== "" && resolvePath(process.cwd()) === resolvePath(appRoot),
+    cwd: process.env[ENGINE_STARTED_IN_ENV]?.trim() || process.cwd(),
     reviewed,
     home: homedir(),
     stateHome: engineStateHome(process.env),
@@ -1125,6 +1125,7 @@ function enginePorts(
   const driverEnv: NodeJS.ProcessEnv = {
     ...env,
     [ENGINE_STATE_HOME_ENV]: engineStateHome(process.env),
+    [ENGINE_STARTED_IN_ENV]: process.cwd(),
   };
   if (here.ownPath === undefined) delete driverEnv["PATH"];
   else driverEnv["PATH"] = here.ownPath;

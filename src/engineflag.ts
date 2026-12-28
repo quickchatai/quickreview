@@ -230,21 +230,25 @@ export interface EngineHere<Adapter, Opened> {
 }
 
 /** The checkout `dir` stands in, as spelled and as resolved; none when it is in
- * no checkout. Git is not asked: which program answers to its name is what the
- * folders found here decide. */
+ * no checkout. A link to a folder of one is looked at from both its ends, since git
+ * follows it. Git is not asked: which program answers to its name is what the folders
+ * found here decide. */
 export function checkoutAbove(dir: string): string[] {
-  for (let d = resolve(dir); ; d = dirname(d)) {
-    if (existsSync(join(d, ".git"))) {
-      let real = d;
-      try {
-        real = realpathSync(d);
-      } catch {
-        // the spelled one stands alone
-      }
-      return real === d ? [d] : [d, real];
+  const real = (d: string): string => {
+    try {
+      return realpathSync(d);
+    } catch {
+      return d;
     }
-    if (dirname(d) === d) return [];
-  }
+  };
+  const above = (from: string): string[] => {
+    for (let d = from; ; d = dirname(d)) {
+      if (existsSync(join(d, ".git"))) return [d, real(d)];
+      if (dirname(d) === d) return [];
+    }
+  };
+  const spelled = resolve(dir);
+  return [...new Set([spelled, real(spelled)].flatMap(above))];
 }
 
 /**
@@ -267,10 +271,9 @@ export async function namedEngine<Adapter extends { readonly id: string }, Opene
     /** The process's own environment. It is changed as said above. */
     env: Record<string, string | undefined>;
     platform?: NodeJS.Platform;
+    /** Where the person's call stands: for a process it started elsewhere, not that one's
+     * own folder. */
     cwd: string;
-    /** `cwd` is qcr's own folder and no code under review, as for the driver of a scan.
-     * What lies above it is where qcr is installed, often beside the command. */
-    inOwnFolder?: boolean;
     /** Folders of the code under review, beside the one the call stands in. */
     reviewed?: readonly string[];
     home: string;
@@ -296,9 +299,7 @@ export async function namedEngine<Adapter extends { readonly id: string }, Opene
   const { path, dropped } = modules.cleanPath({
     path: ownPath ?? "",
     cwd: o.cwd,
-    roots: [...(o.inOwnFolder === true ? [] : [o.cwd]), ...(o.reviewed ?? [])].flatMap(
-      checkoutAbove,
-    ),
+    roots: [o.cwd, ...(o.reviewed ?? [])].flatMap(checkoutAbove),
   });
   // An empty PATH means the working folder, which is the code under review; none
   // at all means the system's own folders.

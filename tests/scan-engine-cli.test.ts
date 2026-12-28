@@ -287,6 +287,28 @@ describe("qcr scan on an engine", () => {
     expect(m.claude.starts()).toHaveLength(before);
   });
 
+  // The driver stands in qcr's own folder, where npm may have put the command, too.
+  // MUTATION: drop ENGINE_STARTED_IN_ENV from enginePorts' `driverEnv` in src/scancli.ts:
+  // what lies beside qcr is lost, and what the checkout of the call brings is run.
+  it("the driver cleans PATH as the call that launched it did", async () => {
+    const theirs = join(m.repo, "tools");
+    const beside = join(import.meta.dirname, "..", "node_modules", ".bin");
+    const env = { PATH: [theirs, beside, m.env["PATH"]].join(delimiter) };
+    m.write(...UNITS);
+    const before = cases().length;
+    const first = await planned();
+    m.claude.plays(
+      ...UNITS.map((u) => reads(u, { say: `FINDINGS pass-scan SCAN ${u} @sha\nNONE` })),
+    );
+    const args = ["scan", "start", ...first.list, "--json"];
+    const ran = await m.qcr(args, { cwd: m.repo, env });
+    expect(ran.code, ran.out).toBe(0);
+    expect((await m.scan("status", "--wait")).code).toBe(0);
+    const path = cases(before)[0]!.start.env["PATH"]!.split(delimiter);
+    expect(path).toContain(beside);
+    expect(path).not.toContain(theirs);
+  });
+
   // MUTATION: drop `{ record: true }` from engineScan's `onStop`: the run ends as one a
   // person stopped, without the reason.
   it("a plan that is used up stops the run with its reason, and the next start goes on", async () => {

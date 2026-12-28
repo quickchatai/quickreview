@@ -231,10 +231,7 @@ describe("a process made ready for an engine", () => {
 
   type Opened = { ok: true; saw: Record<string, string | undefined>; pin?: string };
   /** One run of `namedEngine` over a fake engine; `log` is what happened, in order. */
-  const ready = (
-    env: Record<string, string | undefined>,
-    more: { contract?: number; inOwnFolder?: boolean; reviewed?: string[] } = {},
-  ) => {
+  const ready = (env: Record<string, string | undefined>, more: { contract?: number } = {}) => {
     const log: string[] = [];
     const modules: EngineModules<{ id: string }, Opened> = {
       ADAPTERS: [{ id: "acme" }],
@@ -275,16 +272,6 @@ describe("a process made ready for an engine", () => {
       ok: true,
       here: { agentDir: join(tmp, "state", "engine", "acme"), ownPath: expect.any(String) },
     });
-  });
-
-  // The driver of a scan stands in qcr's own folder, which npm may have put into the same
-  // tree as the command. MUTATION: count `cwd` as reviewed whatever `inOwnFolder` says.
-  it("keeps what lies beside qcr's own folder, and nothing of the reviewed code", async () => {
-    const other = join(tmp, "other");
-    mkdirSync(join(other, ".git"), { recursive: true });
-    const env = { PATH: `${repo}/node_modules/.bin:${other}/bin:/usr/bin` };
-    await ready(env, { inOwnFolder: true, reviewed: [other] }).named;
-    expect(env.PATH).toBe(`${repo}/node_modules/.bin:/usr/bin`);
   });
 
   // A pi login the person moved is learned from this variable alone.
@@ -349,6 +336,10 @@ describe("a process made ready for an engine", () => {
     symlinkSync(repo, link);
     expect(checkoutAbove(join(repo, "packages", "a"))).toEqual([repo]);
     expect(checkoutAbove(join(link, "packages"))).toEqual([link, repo]);
+    // MUTATION: climb from the spelled folder alone: git finds a checkout there, and we none.
+    const inside = join(tmp, "link-inside");
+    symlinkSync(join(repo, "packages", "a"), inside);
+    expect(checkoutAbove(inside)).toEqual([repo]);
     expect(checkoutAbove(tmp).filter((d) => d.startsWith(tmp))).toEqual([]);
   });
 });
