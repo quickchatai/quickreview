@@ -34,7 +34,9 @@ import {
   processAlive,
   processStart,
   runIsAlive,
+  startFields,
   startFromProcStat,
+  startedAs,
   targetKey,
   driverSignals,
   runDetachedChild,
@@ -393,6 +395,13 @@ describe("status", () => {
     finish(h, "run1", 0, { ok: true });
     expect(await runDetachedVerb("status", wait, true, h.deps)).toBe(0);
     expect(json(h)).toMatchObject({ state: "done" });
+  });
+
+  // MUTATION: wait for `swept` alone where there is no run: this never ends.
+  it("gives up on that at its --timeout too where there is no run", async () => {
+    const h = harness({ sweep: () => new Promise(() => {}) });
+    expect(await runDetachedVerb("status", ["--wait", "--timeout", "1"], true, h.deps)).toBe(1);
+    expect(json(h).errors).toEqual(["no review run to report on"]);
   });
 
   // MUTATION: drop the second `clear` in runDetachedVerb: what the run left, which was
@@ -791,6 +800,32 @@ describe("a pid the system reused", () => {
     writeFileSync(join(bin, "ps"), `#!/bin/sh\necho ${text}\n`, { mode: 0o755 });
     vi.stubEnv("PATH", `${bin}:${process.env["PATH"]}`);
   }
+
+  // Two releases can look at one home: a terminal still has the older one open.
+  // MUTATION: record the new text as `pid_start`: a released qcr, which compares the two
+  // texts letter for letter, calls every living review of this one dead.
+  it("is recorded as a released qcr reads it, and beside that as this one does", () => {
+    fakePs('"czw. 24 gru 15.25.16 2026"');
+    try {
+      const start = processStart(process.pid, "darwin")!;
+      const fields = startFields(process.pid, start);
+      expect(fields).toEqual({ pid_start: "czw. 24 gru 15.25.16 2026", pid_start_utc: start });
+      expect(startedAs(fields)).toBe(start);
+      expect(startFields(process.pid, start, () => null)).toEqual({
+        pid_start: start,
+        pid_start_utc: start,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    // Linux tells it as a number, which is the same for everybody.
+    expect(startFields(1, "12345")).toEqual({ pid_start: "12345" });
+    expect(startedAs({ pid_start: "12345" })).toBe("12345");
+    const asked: (string | undefined)[] = [];
+    const alive = (_pid: number, start?: string): boolean => asked.push(start) > 0;
+    runIsAlive({ pid: 1, pid_start: "theirs", pid_start_utc: "ours" }, { alive });
+    expect(asked).toEqual(["ours"]);
+  });
 
   // MUTATION: drop `run.pid_start` from runIsAlive's alive call — the process
   // now holding the dead driver's pid reads as the driver, status says

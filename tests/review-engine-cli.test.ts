@@ -1381,6 +1381,41 @@ describe("qcr review post", () => {
     expect(stub.posts).toEqual([]);
   });
 
+  // MUTATION: take only a run that ended by itself in runPostVerb, or let `printEnd` write
+  // over what this run printed: what was paid for can never be posted.
+  it("posts a review whose own post failed, though its clean-up was cut short", async () => {
+    const own = (id: string): string => {
+      const output = join(m.runs, id, "output.jsonl");
+      const result = JSON.parse(readFileSync(output, "utf8"));
+      const post = { ok: false, error: "HTTP 503" };
+      writeFileSync(output, `${JSON.stringify({ ...result, ok: false, post })}\n`);
+      rmSync(join(m.runs, id, "exit.json"));
+      return id;
+    };
+    const stopped = own(another());
+    writeFileSync(join(m.runs, stopped, "stopped.json"), JSON.stringify({ at: Date.now() }));
+    const { code, json } = await post(m, [stopped], stub);
+    expect(code, JSON.stringify(json)).toBe(0);
+    expect(stub.posts).toHaveLength(1);
+
+    const failed = own(another());
+    const dir = join(m.runs, failed);
+    const said = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = readFileSync(join(dir, "output.jsonl"), "utf8").trim();
+      rmSync(join(dir, "output.jsonl"));
+      await runDetachedChild({
+        dir,
+        key: "k",
+        run: (out) => (out(result), Promise.reject(new Error("EACCES"))),
+      });
+    } finally {
+      said.mockRestore();
+    }
+    const again = await post(m, [failed], stub);
+    expect(again.code, JSON.stringify(again.json)).toBe(0);
+  });
+
   // What comes after the result says how the clean-up went, and never hides the review.
   // MUTATION: append the line whatever is there in reviewdetach.ts `printEnd`, or ask for
   // no exit in `observe`'s `finished`: the review is failed or stopped, nobody can post it,

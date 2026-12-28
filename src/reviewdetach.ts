@@ -189,6 +189,9 @@ interface RunRecord {
    * Absent: the launch could not read it (or the run predates it), and the
    * pid alone stands for the driver. */
   pid_start?: string;
+  /** The same in a form that no language and no time zone changes, where the system gives
+   * none by itself (`startFields`). */
+  pid_start_utc?: string;
   /** The container that is this run, when it is one (the release image). */
   container?: string;
   /** The contract the start named, when it named one: the run's driver
@@ -216,7 +219,13 @@ export function liveContainersFromEnv(
 
 /** Whether a run is still going, by the pid it has or by the container it is. */
 export function runIsAlive(
-  run: { pid: number | null; pid_start?: string; container?: string; started_at?: number },
+  run: {
+    pid: number | null;
+    pid_start?: string;
+    pid_start_utc?: string;
+    container?: string;
+    started_at?: number;
+  },
   deps: Pick<DetachDeps, "alive" | "liveContainers"> & { now?: () => number },
 ): boolean {
   if (run.container !== undefined) {
@@ -237,8 +246,14 @@ export function runIsAlive(
       deps.now() - run.started_at < CONTAINER_START_GRACE_MS
     );
   // the process that has the pid now, only when it is the one the launch started
-  return deps.alive(run.pid, run.pid_start);
+  return deps.alive(run.pid, startedAs(run));
 }
+
+/** The start of a run's process as this release compares it: its own field, else the
+ * released one (Linux writes no other). */
+export const startedAs = (
+  run: Pick<RunRecord, "pid_start" | "pid_start_utc">,
+): string | undefined => run.pid_start_utc ?? run.pid_start;
 
 /** The start time of a `/proc/<pid>/stat` line (its 22nd field), read after
  * the command name, which may itself hold spaces and parentheses. */
@@ -277,6 +292,31 @@ export function processStart(
 
 /** What tells a start as `ps` writes it for us from one an older release recorded. */
 const IN_UTC = " UTC";
+
+/** A process's start as a run records it. Releases up to 1.8.1 compare `pid_start` with
+ * what `ps` tells them, letter for letter, and may look at this run too: a home that is
+ * still open, or another installed `qcr`. So that field keeps their text, and ours has
+ * one of its own. */
+export function startFields(
+  pid: number,
+  start: string,
+  released: (pid: number) => string | null = releasedStart,
+): Pick<RunRecord, "pid_start" | "pid_start_utc"> {
+  if (!start.includes(IN_UTC)) return { pid_start: start };
+  return { pid_start: released(pid) ?? start, pid_start_utc: start };
+}
+
+function releasedStart(pid: number): string | null {
+  try {
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "" ? null : out;
+  } catch {
+    return null;
+  }
+}
 
 /** The time of day in a start an older release recorded, as far as it is the same in every
  * language and time zone: zones lie whole quarters of an hour apart. */
@@ -541,10 +581,18 @@ function lastPrinted(dir: string): unknown {
 /** Is what a run printed a whole review? */
 const wholeReview = (result: unknown): boolean => (result as { ok?: unknown } | null)?.ok === true;
 
+/** Is it one whose own post failed, and that can be posted still? Only a finished review
+ * posts, so it is whole. */
+function unpostedReview(result: unknown): boolean {
+  const r = result as { post_ready?: unknown; post?: { ok?: unknown } } | null;
+  return r?.post?.ok === false && typeof r.post_ready === "string";
+}
+
 /** Say in a run's output why it ended without a review. One that is there was told
  * already and stays the run's last word: what went wrong after it goes to the log. */
 function printEnd(dir: string, why: string): void {
-  if (wholeReview(lastPrinted(dir))) {
+  const said = lastPrinted(dir);
+  if (wholeReview(said) || unpostedReview(said)) {
     console.error(why);
     return;
   }
@@ -824,11 +872,14 @@ export async function runDetachedVerb(
     ]);
   }
   // A review that ran in a terminal is no run here, and may have been killed too.
-  if (o === null)
+  if (o === null) {
+    const looks = verb === "status" ? swept(deps) : Promise.resolve([]);
+    const lines = timeout === undefined ? await looks : await withinBudget(looks, timeout * 1000);
     return refuse(
       [id ? `no review run ${id}` : "no review run to report on"],
-      verb === "status" ? await swept(deps) : [],
+      "kind" in lines ? (lines.kind === "done" ? lines.value : []) : lines,
     );
+  }
 
   if (verb === "stop") {
     if (o.state !== "running")
@@ -851,7 +902,11 @@ export async function runDetachedVerb(
     // stops the container after this.
     try {
       const pid = o.run.pid;
-      if (pid !== null && !existsSync(join(o.dir, "exit.json")) && deps.alive(pid, o.run.pid_start))
+      if (
+        pid !== null &&
+        !existsSync(join(o.dir, "exit.json")) &&
+        deps.alive(pid, startedAs(o.run))
+      )
         deps.kill(pid, "SIGTERM");
     } catch {
       // already gone
@@ -1032,7 +1087,7 @@ function start(
     JSON.stringify({
       ...run,
       pid: l.pid,
-      ...(l.pid !== null && l.start !== undefined ? { pid_start: l.start } : {}),
+      ...(l.pid !== null && l.start !== undefined ? startFields(l.pid, l.start) : {}),
       ...(l.container !== undefined ? { container: l.container } : {}),
     }),
   );
@@ -1177,9 +1232,8 @@ export async function runPostVerb(
     post?: { ok?: unknown; dry_run?: unknown };
     unchanged?: unknown;
   };
-  // Only a finished review posts, so one whose own post failed is whole.
-  const postFailed =
-    o.state === "failed" && result.post?.ok === false && typeof result.post_ready === "string";
+  // Stopped or killed, it was only its clean-up that was cut short.
+  const postFailed = o.state !== "running" && unpostedReview(o.result);
   if (o.state !== "done" && !postFailed)
     return refuse(
       `review ${id} is not finished (${o.state}): only a finished review can be posted`,

@@ -25,6 +25,7 @@ import {
   listLiveRounds,
   type LiveRoundRef,
 } from "@quickchatai/pi-quickreview/src/live/read.js";
+import { startedAs } from "./reviewdetach.js";
 
 export const LIVE_USAGE =
   "usage: qcr live [RUN_ID | DIR] [--lens ID] [--round N] [--follow] [--json]";
@@ -298,14 +299,18 @@ function resolveTarget(
   const id = arg ?? newestRun(deps.home);
   const run =
     id !== undefined && RUN_ID.test(id)
-      ? readJson<{ pid: number | null; pid_start?: string; container?: string }>(
-          join(deps.home, "runs", id, "run.json"),
-        )
+      ? readJson<{
+          pid: number | null;
+          pid_start?: string;
+          pid_start_utc?: string;
+          container?: string;
+        }>(join(deps.home, "runs", id, "run.json"))
       : null;
   if (run !== null && id !== undefined) {
     runDir = join(deps.home, "runs", id);
     pid = run.pid;
-    pidStart = typeof run.pid_start === "string" ? run.pid_start : undefined;
+    const start: unknown = startedAs(run);
+    pidStart = typeof start === "string" ? start : undefined;
     container = run.container;
     roots = runRoots(runDir);
   } else if (arg !== undefined && existsSync(join(arg, LIVE_MAIN_FILE))) {

@@ -7,7 +7,7 @@
 // it stopped, and clearing what the CLI kept of it. A host is disposed by its owner,
 // and by a stop signal too (it registers itself for that), so that a run which is
 // stopped leaves neither processes nor transcripts behind.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { onLastStep } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
 import {
@@ -66,8 +66,9 @@ export interface CliHostOptions {
   log?: (line: string) => void;
 }
 
-/** How many clean-ups run at once: one beside a run, more when it only waits for them. */
-const CLEAN_UPS = { beside: 1, after: 3 } as const;
+/** How many clean-ups run at once: one beside a run, more when it only waits for them; and
+ * how long it then goes on starting any. */
+const CLEAN_UPS = { beside: 1, after: 3, forMs: 60_000 } as const;
 
 const messageOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -102,6 +103,9 @@ export class CliHost implements SessionHost {
    * way as well. */
   private readonly notYet = new Set<string>();
   private forgetting = 0;
+  /** When a run that is over stops asking for more: its result is told, and who waits for
+   * the end of the run waits for this. */
+  private until = Number.POSITIVE_INFINITY;
   private idle = (): void => {};
   private gone: Promise<void> | undefined;
   private readonly release: () => void;
@@ -247,13 +251,19 @@ export class CliHost implements SessionHost {
       const sessions = [...this.live];
       for (const session of sessions) session.dispose();
       for (const session of sessions) await session.closed;
+      this.until = performance.now() + CLEAN_UPS.forMs;
       await new Promise<void>((resolve) => {
         this.idle = resolve;
         this.forgetNext();
       });
       removeSocketDir(this.socketDir);
-      this.drop(this.noSession);
-      this.release();
+      try {
+        // A record is all that leads to the folder, so the last one goes after it.
+        rmSync(this.o.scratch, { recursive: true, force: true });
+        this.drop(this.noSession);
+      } finally {
+        this.release();
+      }
     })();
     return this.gone;
   }
@@ -361,6 +371,13 @@ export class CliHost implements SessionHost {
 
   private forgetNext(): void {
     const most = this.gone === undefined ? CLEAN_UPS.beside : CLEAN_UPS.after;
+    if (performance.now() >= this.until && this.toForget.length > 0) {
+      const n = this.toForget.splice(0).length;
+      this.log(
+        `${this.o.adapter.name} is slow to delete what it kept: ${n} session(s) of this run are ` +
+          "left to the next run on it, or to `qcr review status`",
+      );
+    }
     while (this.forgetting < most && this.toForget.length > 0) {
       this.forgetting++;
       void this.forget(this.toForget.shift()!).then(() => {

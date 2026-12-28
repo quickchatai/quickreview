@@ -3,7 +3,15 @@
 // whatever the CLIs in the product can do. Then its tool server by itself, spoken to
 // directly, and the shim a CLI starts to reach it.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -332,7 +340,9 @@ describe("the tool server", { timeout: TIMEOUT }, () => {
   });
 
   it("says so when the rest of a long result cannot be kept", async () => {
-    const { server, calls } = await serve({ overflowDir: "/proc/nowhere" });
+    // Below a file no folder can be made. (Not below /proc: some Node versions never end there.)
+    writeFileSync(join(dir, "a-file"), "");
+    const { server, calls } = await serve({ overflowDir: join(dir, "a-file", "results") });
     const c = await client(server);
     c.ask(1, "tools/call", held());
     await waitFor(() => calls.length === 1, "the call");

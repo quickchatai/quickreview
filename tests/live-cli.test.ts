@@ -37,7 +37,13 @@ function writeLog(roundDir: string, key: string): void {
 
 /** A registry home with one run whose work dir holds a live round. */
 function registry(
-  opts: { settle?: boolean; exit?: boolean; container?: string; pidStart?: string } = {},
+  opts: {
+    settle?: boolean;
+    exit?: boolean;
+    container?: string;
+    pidStart?: string;
+    pidStartUtc?: string;
+  } = {},
 ): {
   home: string;
   runId: string;
@@ -59,6 +65,7 @@ function registry(
       pid: opts.container !== undefined ? null : 4242,
       ...(opts.container !== undefined ? { container: opts.container } : {}),
       ...(opts.pidStart !== undefined ? { pid_start: opts.pidStart } : {}),
+      ...(opts.pidStartUtc !== undefined ? { pid_start_utc: opts.pidStartUtc } : {}),
       started_at: 1,
     }),
   );
@@ -395,6 +402,18 @@ describe("qcr live", () => {
       },
     });
     expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+  });
+
+  // MUTATION: ask with `pid_start` alone in resolveTarget: the text for older releases is
+  // in the language of whoever started the run.
+  it("asks for the driver by the start this release records, where there are two", async () => {
+    const { home, runId } = registry({ pidStart: "theirs", pidStartUtc: "ours" });
+    const asked = new Set<string | undefined>();
+    const { deps } = cliDeps(home, {
+      alive: (_pid, start) => (asked.add(start), false),
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect([...asked]).toEqual(["ours"]);
   });
 
   it("refuses clearly: no run, no log yet, bad arguments", async () => {

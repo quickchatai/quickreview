@@ -13,9 +13,10 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -378,6 +379,34 @@ describe("what a CLI still keeps, on record", () => {
     await sweep("999");
     expect(asked.sort()).toEqual(works);
     removeSocketDir(socketDirFor(paths().scratch));
+  });
+
+  // MUTATION: ask `alive` whatever host a record names: a sweep in a container that shares
+  // the state home takes a run on its host for dead, and removes the folders it works in.
+  it("of another host is left alone until no run could still go on there", async () => {
+    const works = killed();
+    const { openDir, scratch } = paths();
+    const files = list(openDir).map((f) => join(openDir, f));
+    for (const f of files) {
+      const record = JSON.parse(readFileSync(f, "utf8")) as { host: string };
+      expect(record.host).toBe(hostname());
+      writeFileSync(f, JSON.stringify({ ...record, host: "another" }));
+    }
+    const asked: string[] = [];
+    const sweep = () =>
+      sweepLeftovers({
+        tmpDir: tmpDir(),
+        openDir,
+        proc: facts(),
+        forget: (w) => Promise.resolve(void asked.push(w)).then(() => null),
+      });
+    expect(await sweep()).toEqual([]);
+    expect([asked, list(openDir).length, existsSync(scratch)]).toEqual([[], 2, true]);
+    const longAgo = Date.now() / 1000 - 4 * 24 * 60 * 60;
+    for (const f of files) utimesSync(f, longAgo, longAgo);
+    expect(await sweep()).toEqual([]);
+    expect(asked.sort()).toEqual(works);
+    expect([list(openDir), existsSync(scratch)]).toEqual([[], false]);
   });
 
   it("stays when it cannot be cleared, and the person is told", async () => {

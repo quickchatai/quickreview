@@ -5,7 +5,7 @@
 // No model is called here, so a preview may open an engine. What a run that was killed
 // left with the CLI is cleared on the way.
 import { existsSync, readdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { loginSourceDirs } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import type {
   EngineName,
@@ -252,8 +252,8 @@ function moreLoginsOf(a: CliAdapter, paths: readonly string[]): string[] {
   });
 }
 
-/** Every login folder there is: this fence keeps the reviewer out of all of them, not
- * only out of the one that runs. And the engines' own folder, whose records say what a
+/** Every login folder there is, the GitHub CLI's too: this fence keeps the reviewer out
+ * of all of them, not only out of the one that runs. And the engines' own folder, whose records say what a
  * later run deletes. */
 export function loginPathsOf(
   adapters: readonly CliAdapter[],
@@ -267,20 +267,26 @@ export function loginPathsOf(
       }),
       join(o.home, ".pi"),
       ...loginSourceDirs({ ...o.env }),
+      // A review of a pull request may be reading with this one.
+      ...[
+        o.env["GH_CONFIG_DIR"] ?? "",
+        join(o.env["XDG_CONFIG_HOME"] ?? "", "gh"),
+        join(o.home, ".config", "gh"),
+      ].filter(isAbsolute),
       join(o.stateHome, "engine"),
     ]),
   ];
 }
 
-/** How long a run that is about to start clears up behind dead ones before it starts no
- * further call for that, and how long one such call may take. */
+/** How long a run that is about to start, or a look at one, clears up behind dead ones
+ * before it starts no further call for that, and how long one such call may take. */
 export const SWEEP_MS = { all: 15_000, call: 15_000 } as const;
 
 /** Clear what dead runs left with one CLI. Resolves with the lines a person must act
  * on, and never rejects: an old run's rest must not stand in the way of a new one, nor
- * hold it up, so with `known`, the command a run is about to start on, the time is
- * bounded (`SWEEP_MS`). Without it the command is looked for, and only when there is
- * something to clear; who calls then bounds its own wait. */
+ * hold anybody up, so its time is bounded (`SWEEP_MS`); the rest stays on record. Without
+ * `known`, the command a run is about to start on, that is looked for, and only when
+ * there is something to clear. */
 async function sweep(adapter: CliAdapter, o: Machine, known?: string): Promise<readonly string[]> {
   const { name } = adapter;
   let exe = known;
@@ -289,7 +295,7 @@ async function sweep(adapter: CliAdapter, o: Machine, known?: string): Promise<r
     openDir: openDirOf(o.stateHome, adapter.id),
     tmpDir: tmpDirOf(o.stateHome),
     proc: o.proc,
-    ...(known !== undefined ? { late: () => performance.now() >= until } : {}),
+    late: () => performance.now() >= until,
     async forget(work, recorded) {
       if (adapter.forget === undefined) return null;
       if (exe === undefined) {
@@ -303,14 +309,11 @@ async function sweep(adapter: CliAdapter, o: Machine, known?: string): Promise<r
       const told = (adapter.keepsIn ?? []).filter((v) => v in recorded);
       const vars = Object.fromEntries(told.map((v) => [v, recorded[v] ?? undefined]));
       const once = onceWith(adapter, exe, { ...o, env: { ...o.env, ...vars } });
-      const run: RunOnce =
-        known === undefined
-          ? once
-          : Object.assign(
-              (...[args, given]: Parameters<RunOnce>) =>
-                once(args, { timeoutMs: SWEEP_MS.call, ...given }),
-              { dir: once.dir },
-            );
+      const run: RunOnce = Object.assign(
+        (...[args, given]: Parameters<RunOnce>) =>
+          once(args, { timeoutMs: SWEEP_MS.call, ...given }),
+        { dir: once.dir },
+      );
       const left = await adapter.forget(run, work);
       return left === null
         ? null

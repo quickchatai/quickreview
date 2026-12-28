@@ -14,10 +14,11 @@ import {
   readdirSync,
   rmSync,
   rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import type { Env } from "./contract.js";
 import { realPath } from "./path.js";
@@ -42,6 +43,8 @@ export interface Leftovers {
 }
 
 interface OpenRecord {
+  /** The machine or container its pid counts in. */
+  host: string;
   start: string | null;
   scratch: string;
   work: string;
@@ -110,6 +113,7 @@ export function recordLeftovers(o: {
       mkdirSync(o.openDir, { recursive: true, mode: 0o700 });
       const file = join(o.openDir, `${o.proc.pid}-${randomUUID()}.json`);
       const record: OpenRecord = {
+        host: hostname(),
         start: o.proc.start,
         scratch: realPath(o.scratch),
         work,
@@ -133,6 +137,7 @@ function readRecord(file: string): OpenRecord | null {
     const r = JSON.parse(readFileSync(file, "utf8")) as Partial<OpenRecord>;
     if (typeof r.scratch !== "string" || typeof r.work !== "string") return null;
     return {
+      host: typeof r.host === "string" ? r.host : hostname(),
       start: typeof r.start === "string" ? r.start : null,
       scratch: r.scratch,
       work: r.work,
@@ -145,6 +150,12 @@ function readRecord(file: string): OpenRecord | null {
     return null;
   }
 }
+
+/** Longer ago than any run goes on. */
+const isOld = (file: string): boolean => {
+  const at = statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  return at !== undefined && Date.now() - at > 3 * 24 * 60 * 60_000;
+};
 
 const list = (dir: string): string[] => {
   try {
@@ -198,7 +209,11 @@ export async function sweepLeftovers(o: {
     if (!Number.isSafeInteger(pid)) continue;
     const file = join(o.openDir, name);
     const r = readRecord(file);
-    if (o.proc.alive(pid, r?.start ?? undefined)) continue;
+    // Whether a process lives cannot be seen from another machine or container that has the
+    // same state home. A host's name can change, though, so its records do not stay for good.
+    const dead =
+      r === null || r.host === hostname() ? !o.proc.alive(pid, r?.start ?? undefined) : isOld(file);
+    if (!dead) continue;
     if (r !== null && ofARun(r, o.tmpDir))
       runs.set(r.scratch, [...(runs.get(r.scratch) ?? []), { file, r }]);
     // One that cannot be read: the process died while it wrote it, before any start.

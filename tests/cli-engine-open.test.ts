@@ -359,8 +359,13 @@ describe("opening a CLI that lacks things", () => {
 });
 
 describe("what a dead run left with an engine", () => {
-  /** A review session that ran: the engine keeps something of it, and its host is there. */
-  async function ran(cli: FakeInstall, env: Record<string, string> = {}, log?: string[]) {
+  /** Review sessions that ran: the engine keeps something of each, and their host is there. */
+  async function ran(
+    cli: FakeInstall,
+    env: Record<string, string> = {},
+    log?: string[],
+    sessions = 1,
+  ) {
     cli.plays({ steps: [{ say: "ok" }] });
     const engine = await opened(claude, { env });
     const scratch = join(stateHome, "tmp", "review-1");
@@ -372,13 +377,15 @@ describe("what a dead run left with an engine", () => {
       billed: "stop",
       ...(log ? { log: (line: string) => void log.push(line) } : {}),
     });
-    const session = await host.makeSession({
-      cwd: repo,
-      env: { PATH: process.env["PATH"], HOME: home },
-      systemPrompt: "You review code.",
-      tools: ["read"],
-    });
-    await session.prompt("go");
+    for (let i = 0; i < sessions; i++) {
+      const session = await host.makeSession({
+        cwd: repo,
+        env: { PATH: process.env["PATH"], HOME: home },
+        systemPrompt: "You review code.",
+        tools: ["read"],
+      });
+      await session.prompt("go");
+    }
     return host;
   }
   /** One whose process was then killed: its record and its transcript stand, since the host
@@ -408,6 +415,54 @@ describe("what a dead run left with an engine", () => {
     expect(cli.keeps()).toEqual([work]);
     expect(await sweepEngines({ ...machine(), proc: dead })).toEqual([]);
     expect(cli.keeps()).toEqual([]);
+  });
+
+  // MUTATION: give `late` to a run that starts alone: `qcr review status` waits for all of it.
+  it("holds up a look at a run's status no longer than that", async () => {
+    const cli = install(claudeFake);
+    const work = await killedRun(cli);
+    let at = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (at += SWEEP_MS.all));
+    try {
+      expect(await sweepEngines({ ...machine(), proc: dead })).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(cli.keeps()).toEqual([work]);
+  });
+
+  // MUTATION: leave `until` out of host.ts: a review that has told its result still counts as
+  // running until its last session is deleted, however slowly the command does that.
+  it("is left on record by a run that is over, when the command is slow to delete it", async () => {
+    const cli = install(claudeFake);
+    const log: string[] = [];
+    const host = await ran(cli, {}, log, 5);
+    let at = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (at += 10 * 60_000));
+    try {
+      await host.dispose();
+    } finally {
+      clock.mockRestore();
+    }
+    // Those under way when the last session closed were waited for, and no other was begun.
+    const left = 5 - cli.starts("forget").length;
+    expect(left).toBeGreaterThan(0);
+    expect(log.join()).toContain(`${left} session(s) of this run are left to the next run`);
+    expect(cli.keeps()).toHaveLength(left);
+    expect(await sweepEngines({ ...machine(), proc: dead })).toEqual([]);
+    expect(cli.keeps()).toEqual([]);
+    expect(readdirSync(join(stateHome, "tmp"))).toEqual([]);
+  });
+
+  // MUTATION: in host.ts `dispose`, drop the last record and leave the folder to the caller:
+  // a process that ends in between leaves a folder that nothing leads to.
+  it("no record of a run is gone before its folder is", async () => {
+    const cli = install(claudeFake);
+    const host = await ran(cli);
+    await host.dispose();
+    expect(cli.keeps()).toEqual([]);
+    expect(readdirSync(join(stateHome, "engine", "claude", "open"))).toEqual([]);
+    expect(readdirSync(join(stateHome, "tmp"))).toEqual([]);
   });
 
   it("is cleared when the engine is opened, and only what belongs to the dead", async () => {
@@ -553,14 +608,14 @@ describe("what a dead run left with an engine", () => {
 });
 
 describe("the hosts an engine makes", () => {
-  // MUTATION: in engine.ts `loginPathsOf`, leave out one of the five places.
+  // MUTATION: in engine.ts `loginPathsOf`, leave out one of the places.
   it("keep the reviewer out of every engine's login and of pi's, moved ones too, and of the records", async () => {
     install(claudeFake);
     const moved = join(dir, "moved-pi");
     const engine = await openEngine({
       adapter: claude,
       adapters: [plain],
-      ...machine({ PI_CODING_AGENT_DIR: moved }),
+      ...machine({ PI_CODING_AGENT_DIR: moved, GH_CONFIG_DIR: join(dir, "moved-gh") }),
     });
     if (!engine.ok) throw new Error(engine.text);
     const host = engine.engine.host({
@@ -576,6 +631,8 @@ describe("the hosts an engine makes", () => {
       join(home, ".plain", "token"),
       join(home, ".pi", "agent", "auth.json"),
       join(moved, "auth.json"),
+      join(home, ".config", "gh", "hosts.yml"),
+      join(dir, "moved-gh", "hosts.yml"),
       join(engine.engine.agentDir, "open", "1-a.json"),
     ])
       expect(() => host.fence.check(path), path).toThrow("access refused");
