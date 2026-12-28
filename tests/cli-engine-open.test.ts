@@ -15,7 +15,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ADAPTERS } from "../src/engine/cli/adapters/index.js";
 import { claude } from "../src/engine/cli/adapters/claude.js";
 import { engineDoctor, engineSetupSteps } from "../src/engine/cli/checks.js";
@@ -26,6 +26,7 @@ import {
   versionRange,
   type CliEngine,
   type OpenedEngine,
+  SWEEP_MS,
 } from "../src/engine/cli/engine.js";
 import { socketDirFor, type ProcessFacts } from "../src/engine/cli/leftovers.js";
 import { cleanPath } from "../src/engine/cli/path.js";
@@ -389,6 +390,25 @@ describe("what a dead run left with an engine", () => {
     return work!;
   }
   const dead = facts({ alive: () => false });
+
+  // MUTATION: drop `late` from engine.ts `sweep`: a run that is about to start waits for
+  // the clean-up of every dead one, a minute for each session if the command is slow.
+  it("holds up a run that is about to start for a short time only", async () => {
+    const cli = install(claudeFake);
+    const work = await killedRun(cli);
+    let at = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => (at += SWEEP_MS.all));
+    try {
+      const engine = await openEngine({ adapter: claude, ...machine(), proc: dead });
+      expect(engine).toMatchObject({ ok: true, engine: { notes: [] } });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(cli.starts("forget")).toEqual([]);
+    expect(cli.keeps()).toEqual([work]);
+    expect(await sweepEngines({ ...machine(), proc: dead })).toEqual([]);
+    expect(cli.keeps()).toEqual([]);
+  });
 
   it("is cleared when the engine is opened, and only what belongs to the dead", async () => {
     const cli = install(claudeFake);

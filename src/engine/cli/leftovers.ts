@@ -171,10 +171,13 @@ function ofARun(r: OpenRecord, tmpDir: string): boolean {
 
 /**
  * Clear what dead processes left: ask the CLI to `forget` each session it kept, then
- * remove the run's folders and the record. Resolves with the lines a person must act
- * on; what could not be forgotten stays on record and is tried again. A record that
+ * remove the run's folders and then its records. Resolves with the lines a person must
+ * act on; what could not be forgotten stays on record and is tried again. A record that
  * names no folders of a run is only removed. The folders of single calls go as well.
  * Where nothing ever ran it is two looks for a folder.
+ *
+ * A record is all that leads to a run's folders, so it goes after them, run by run: a
+ * sweep may be cut short at any point, by `late` or with its process.
  */
 export async function sweepLeftovers(o: {
   openDir: string;
@@ -183,37 +186,41 @@ export async function sweepLeftovers(o: {
   proc: ProcessFacts;
   /** `vars`: what the record says of the variables that name the CLI's folder. */
   forget: (work: string, vars: OpenRecord["vars"]) => Promise<string | null>;
+  /** Has this taken long enough? Asked before each `forget`; what is not reached stays on
+   * record for the next sweep. Omitted: it never has. */
+  late?: () => boolean;
 }): Promise<readonly string[]> {
   const lines: string[] = [];
-  /** Runs with a session the CLI still keeps something of: their folder stays. */
-  const held = new Set<string>();
-  const cleared = new Set<string>();
+  /** The sessions of each dead run, by its folder. */
+  const runs = new Map<string, { file: string; r: OpenRecord }[]>();
   for (const name of list(o.openDir)) {
     const pid = Number(RECORD.exec(name)?.[1]);
     if (!Number.isSafeInteger(pid)) continue;
     const file = join(o.openDir, name);
     const r = readRecord(file);
     if (o.proc.alive(pid, r?.start ?? undefined)) continue;
-    if (r !== null && ofARun(r, o.tmpDir)) {
+    if (r !== null && ofARun(r, o.tmpDir))
+      runs.set(r.scratch, [...(runs.get(r.scratch) ?? []), { file, r }]);
+    // One that cannot be read: the process died while it wrote it, before any start.
+    else rmSync(file, { force: true });
+  }
+  for (const [scratch, sessions] of runs) {
+    removeSocketDir(socketDirFor(scratch));
+    const forgotten: string[] = [];
+    for (const { file, r } of sessions) {
+      if (r.kept && o.late?.() === true) break;
       let left: string | null;
       try {
         left = r.kept ? await o.forget(r.work, r.vars) : null;
       } catch (e) {
         left = `could not clear ${r.work}: ${e instanceof Error ? e.message : String(e)}`;
       }
-      if (left !== null) {
-        lines.push(left);
-        held.add(r.scratch);
-        continue;
-      }
-      cleared.add(r.scratch);
+      if (left === null) forgotten.push(file);
+      else lines.push(left);
     }
-    // One that cannot be read: the process died while it wrote it, before any start.
-    rmSync(file, { force: true });
-  }
-  for (const scratch of cleared) {
-    removeSocketDir(socketDirFor(scratch));
-    if (!held.has(scratch)) rmSync(scratch, { recursive: true, force: true });
+    // While the CLI still keeps something of a session, the run's folder stays.
+    if (forgotten.length === sessions.length) rmSync(scratch, { recursive: true, force: true });
+    for (const file of forgotten) rmSync(file, { force: true });
   }
   for (const name of list(o.tmpDir)) {
     const pid = Number(ONCE_DIR.exec(name)?.[1]);

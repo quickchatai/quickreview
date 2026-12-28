@@ -404,6 +404,61 @@ describe("what a CLI still keeps, on record", () => {
     expect(existsSync(scratch)).toBe(false);
   });
 
+  // A record is all that leads to a run's folder, and a sweep can end at any moment: a wait
+  // gives up, or the person presses Ctrl-C.
+  // MUTATION: remove each record as soon as its session is forgotten, or the folders only
+  // once every run was gone through: the first run's folder stays, and nothing names it.
+  it("cut short, leaves no folder that no record leads to", async () => {
+    const first = killed();
+    const { openDir, scratch } = paths();
+    const second = join(tmpDir(), "review-second");
+    const work = join(second, "cli", "1", "work");
+    mkdirSync(work, { recursive: true });
+    recordLeftovers({ openDir, scratch: second, proc: facts({ pid: 4243 }) }).add(work, true);
+    const named = (): string[] => [
+      ...new Set(
+        list(openDir).map(
+          (f) =>
+            (JSON.parse(readFileSync(join(openDir, f), "utf8")) as { scratch: string }).scratch,
+        ),
+      ),
+    ];
+    const here = (): string[] => list(tmpDir()).map((d) => join(tmpDir(), d));
+    const seen: string[] = [];
+    // Each call is a moment at which the process could end.
+    const forget = (w: string): Promise<null> => {
+      seen.push(w);
+      expect(named().sort()).toEqual(here().sort());
+      return Promise.resolve(null);
+    };
+    expect(await sweepLeftovers({ tmpDir: tmpDir(), openDir, proc: facts(), forget })).toEqual([]);
+    expect(seen.sort()).toEqual([...first, work].sort());
+    expect([existsSync(scratch), existsSync(second), list(openDir)]).toEqual([false, false, []]);
+  });
+
+  // MUTATION: leave out `late`: a run waits a minute for each session of every dead one.
+  it("that is not reached in time is left for the next sweep", async () => {
+    const works = killed();
+    const { openDir, scratch } = paths();
+    const asked: string[] = [];
+    const sweep = (late?: () => boolean) =>
+      sweepLeftovers({
+        tmpDir: tmpDir(),
+        openDir,
+        proc: facts(),
+        forget: (w) => Promise.resolve(void asked.push(w)).then(() => null),
+        ...(late ? { late } : {}),
+      });
+    expect(await sweep(() => asked.length > 0)).toEqual([]);
+    expect(asked).toHaveLength(1);
+    // The run's folder goes only with its last session, and so its records stay.
+    expect(existsSync(scratch)).toBe(true);
+    expect(list(openDir)).not.toEqual([]);
+    await sweep();
+    expect(new Set(asked)).toEqual(new Set(works));
+    expect([existsSync(scratch), list(openDir)]).toEqual([false, []]);
+  });
+
   // MUTATION: make `ofARun` return true, leave out one of its three questions, or ask with
   // the paths as they are spelled. A record here names only folders of this test, never the
   // root or a home folder: code that is broken would delete them.

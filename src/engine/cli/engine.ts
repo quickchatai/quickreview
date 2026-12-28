@@ -272,16 +272,24 @@ export function loginPathsOf(
   ];
 }
 
+/** How long a run that is about to start clears up behind dead ones before it starts no
+ * further call for that, and how long one such call may take. */
+export const SWEEP_MS = { all: 15_000, call: 15_000 } as const;
+
 /** Clear what dead runs left with one CLI. Resolves with the lines a person must act
- * on, and never rejects: an old run's rest must not stand in the way of a new one. The
- * command is looked for only when there is something to clear. */
+ * on, and never rejects: an old run's rest must not stand in the way of a new one, nor
+ * hold it up, so with `known`, the command a run is about to start on, the time is
+ * bounded (`SWEEP_MS`). Without it the command is looked for, and only when there is
+ * something to clear; who calls then bounds its own wait. */
 async function sweep(adapter: CliAdapter, o: Machine, known?: string): Promise<readonly string[]> {
   const { name } = adapter;
   let exe = known;
+  const until = performance.now() + SWEEP_MS.all;
   const swept = sweepLeftovers({
     openDir: openDirOf(o.stateHome, adapter.id),
     tmpDir: tmpDirOf(o.stateHome),
     proc: o.proc,
+    ...(known !== undefined ? { late: () => performance.now() >= until } : {}),
     async forget(work, recorded) {
       if (adapter.forget === undefined) return null;
       if (exe === undefined) {
@@ -294,7 +302,15 @@ async function sweep(adapter: CliAdapter, o: Machine, known?: string): Promise<r
       // a record, a file others can write, only the adapter's own names are believed.
       const told = (adapter.keepsIn ?? []).filter((v) => v in recorded);
       const vars = Object.fromEntries(told.map((v) => [v, recorded[v] ?? undefined]));
-      const run = onceWith(adapter, exe, { ...o, env: { ...o.env, ...vars } });
+      const once = onceWith(adapter, exe, { ...o, env: { ...o.env, ...vars } });
+      const run: RunOnce =
+        known === undefined
+          ? once
+          : Object.assign(
+              (...[args, given]: Parameters<RunOnce>) =>
+                once(args, { timeoutMs: SWEEP_MS.call, ...given }),
+              { dir: once.dir },
+            );
       const left = await adapter.forget(run, work);
       return left === null
         ? null
