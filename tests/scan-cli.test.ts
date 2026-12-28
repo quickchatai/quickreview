@@ -13,6 +13,7 @@ import { RUN_FILE, SCAN_STOP_FILE } from "../src/setup/scanreport.js";
 import {
   SCAN_ROUTE_SCRIPT,
   detachDriver,
+  engineScan,
   foregroundSignals,
   modelFlagOf,
   parseScanArgs,
@@ -28,11 +29,13 @@ import { configHome } from "../src/install.js";
 import { SCANBOX_SCRATCH } from "../src/scanbox.js";
 import { SCAN_MODEL_ENV } from "../src/setup/scanbuild.js";
 import type { ScanRouteAnswer } from "../src/engine/caserunner-sdk.js";
+import type { OpenedEngine } from "../src/engine/cli/engine.js";
 import type { ModelRoute } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import type { ScanRouteAsk } from "@quickchatai/pi-quickreview/src/scan/scanverbs.js";
 import { renderProposal } from "@quickchatai/pi-quickreview/src/scan/scanrender.js";
 import type { DockerResult } from "../src/tui/companion.js";
 import { scanToolDefinitions } from "../extensions/setup-scan.js";
+import { SCAN_SCHEMA_VERSION } from "@quickchatai/pi-quickreview/src/contract.js";
 import { SCAN_USAGE } from "@quickchatai/pi-quickreview/src/scan/scanverbs.js";
 import type { ScanRouted, ScanRunner } from "../src/setup/scanrun.js";
 import { SHA, SHA2, FILES, scanRig, type Rig } from "./helpers/scan-cli-rig.js";
@@ -178,7 +181,7 @@ describe("preview and start", () => {
     const stale = await h.run(["start", "--key", "stale"], true);
     expect(stale.code).toBe(1);
     expect(stale.json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: false,
       errors: [expect.stringMatching(/^the plan changed since that preview \(key stale/)],
     });
@@ -336,7 +339,7 @@ describe("stop", () => {
     const r = await h.run(["stop"], true);
     expect(r.code).toBe(1);
     expect(r.json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: false,
       errors: ["no scan is recorded as running"],
     });
@@ -358,7 +361,7 @@ describe("stop", () => {
     const r = await h.run(["stop"], true);
     expect(r.code).toBe(0);
     expect(r.json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: true,
       run: started.run.id,
       answer: `scan ${started.run.id} stopped — what finished is in the ledger`,
@@ -431,7 +434,11 @@ describe("findings", () => {
     expect((await h.run(["findings", "--limit", "1"], true)).json.findings).toHaveLength(1);
     const bad = await h.run(["findings", "--state", "bogus"], true);
     expect(bad.code).toBe(2);
-    expect(bad.json).toEqual({ schema_version: 1, ok: false, errors: ['Unknown state "bogus".'] });
+    expect(bad.json).toEqual({
+      schema_version: SCAN_SCHEMA_VERSION,
+      ok: false,
+      errors: ['Unknown state "bogus".'],
+    });
     expect((await h.run(["findings", "--lens", "pass-scan"])).text).toMatch(
       /^- \[P2\] app\/a\.py:1-2 \(app, bug, new, unvalidated\) it breaks \[[0-9a-f]{12}\]$/m,
     );
@@ -447,7 +454,7 @@ describe("dismiss", () => {
     const r = await h.run(["dismiss", a!.slice(0, 12), b!, "--reason", "test fixture"], true);
     expect(r.code).toBe(0);
     expect(r.json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: true,
       dismissed: [
         {
@@ -470,7 +477,7 @@ describe("dismiss", () => {
     const miss = await h.run(["dismiss", "0".repeat(12), "--reason", "x"], true);
     expect(miss.code).toBe(1);
     expect(miss.json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: false,
       dismissed: [],
       errors: [`${"0".repeat(12)}: no stored finding has fingerprint ${"0".repeat(12)}`],
@@ -501,7 +508,7 @@ describe("matches and match", () => {
     expect(ok.code).toBe(0);
     expect(ok.json).toMatchObject({ ok: true, matched: 1, fixed: 0, new: 0, tickets_closed: 0 });
     expect((await h.run(["matches"], true)).json).toEqual({
-      schema_version: 1,
+      schema_version: SCAN_SCHEMA_VERSION,
       ok: true,
       question: null,
     });
@@ -1184,6 +1191,61 @@ describe("the scan's route, resolved where the login is (scanRoutePort)", () => 
     };
     return { port: scanRoutePort(w), world: w, here, docker, said };
   }
+
+  // MUTATION: drop `onBilled` from the host engineScan opens — the run bills real
+  // money after a preview that said it would not, its record says nothing of it, and
+  // this fails.
+  it("an engine's plan that begins to bill is on the run's record, and stops nothing", async () => {
+    const { world: w } = world({});
+    const noted: string[] = [];
+    const stops: string[] = [];
+    let given: { onStop?: (why: string) => void; onBilled?: (line: string) => void } = {};
+    const scan = engineScan({
+      open: async () =>
+        ({
+          ok: true,
+          engine: {
+            route: routeOn("acme-cli/m"),
+            name: { id: "acme", name: "Acme", version: "1" },
+            modelLines: [],
+            notes: ["Acme still keeps a session."],
+            subscription: true,
+            adapter: { lacks: {} },
+            capNote: () => undefined,
+            host: (o: typeof given) => {
+              given = o;
+              return { dispose: async () => {} };
+            },
+          },
+        }) as unknown as OpenedEngine,
+      engine: "acme",
+      flags: { engine: "acme", spendLimit: "none" },
+      root: w.root,
+      env: w.env,
+      tmpDir: join(dir, "tmp"),
+      onHost: true,
+      note: (line) => noted.push(line),
+    });
+    // MUTATION: leave the engine's own notes out of what engineScan's route tells.
+    expect(await scan.route({ run: true, ask: false })).toMatchObject({
+      spendLimit: "none",
+      notes: ["Acme still keeps a session."],
+    });
+    await scan.cases({
+      agentsDir: dir,
+      cwd: dir,
+      transcriptDir: dir,
+      env: w.env,
+      onExpired: () => {},
+      stop: (why) => stops.push(why),
+    });
+    given.onBilled!("Acme: paid credits are used now. The run goes on");
+    expect(noted).toEqual(["Acme: paid credits are used now. The run goes on"]);
+    expect(stops).toEqual([]);
+    given.onStop!("Acme: your usage limit is reached");
+    expect(stops).toEqual(["Acme: your usage limit is reached"]);
+    await scan.close();
+  });
 
   it("reads --model early, for the config the scan is assembled over", () => {
     expect(modelFlagOf(["preview", "--model", "p/m", "--sha", "x"])).toBe("p/m");

@@ -150,6 +150,29 @@ describe("the bin's routes", () => {
     expect(BIN_HELP).toMatch(/^ {2}qcr model \[use\|reset\] /m);
   });
 
+  // MUTATION: drop the SETUP_SCHEMA_VERBS test from binRoute's `setup`: the
+  // companion's own setup, `validate` and `commit` never reach the app.
+  it("of qcr setup only check and profile are the bin's, the rest is the app's", () => {
+    expect(binRoute(["setup", "check", "--engine", "x", "--json"])).toEqual({
+      route: "setup",
+      args: ["check", "--engine", "x"],
+      json: true,
+    });
+    expect(binRoute(["setup", "profile"])).toEqual({
+      route: "setup",
+      args: ["profile"],
+      json: false,
+    });
+    for (const argv of [
+      ["setup"],
+      ["setup", "--json"],
+      ["setup", "validate", "tok"],
+      ["setup", "commit", "tok"],
+    ])
+      expect(binRoute(argv)).toEqual({ route: "app", argv });
+    expect(BIN_HELP).toMatch(/^ {2}qcr setup check /m);
+  });
+
   // The image's `qcr` is the app's main, never this front door, and the
   // wizard and the scan sandbox ask it there.
   // MUTATION: delete `case "model"` from src/cli.ts main — in the image the

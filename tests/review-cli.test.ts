@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -261,7 +262,26 @@ describe("qcr review: the preview and the price", () => {
       stop.release();
       expect(handlers.get("SIGINT"), sig).toEqual([]);
       expect(handlers.get("SIGTERM"), sig).toEqual([]);
+      // Whoever does not ask for it ends with the terminal, as every program does.
+      expect(handlers.has("SIGHUP"), sig).toBe(false);
     }
+  });
+
+  // A shell passes on the SIGHUP of a closed terminal, so a run hears two, a moment
+  // apart. MUTATION: hand `onSignal` to SIGHUP in previewStop: the second one exits
+  // before anything is removed, and this fails.
+  it("previewStop: the end of the terminal stops the run, however often it is told", () => {
+    const exits: number[] = [];
+    const proc = Object.assign(new EventEmitter(), { exit: (code: number) => exits.push(code) });
+    const stop = previewStop(proc as never, true);
+    proc.emit("SIGHUP");
+    proc.emit("SIGHUP");
+    expect(stop.signal.aborted).toBe(true);
+    expect(exits).toEqual([]);
+    proc.emit("SIGTERM");
+    expect(exits).toEqual([130]);
+    stop.release();
+    expect(proc.eventNames()).toEqual([]);
   });
 
   it("a branch with nothing against its base is refused, exit 1", async () => {
@@ -314,7 +334,7 @@ describe("qcr review --profile", () => {
   /** The harness, able to load a profile as the terminal's own verb does. */
   const profiled = (repo: string, piBin = "false") => {
     const h = harness({ repo, piBin });
-    return { ...h, deps: { ...h.deps, profileContext: (p: string) => contextFor(root, p) } };
+    return { ...h, deps: { ...h.deps, profileContext: (p = "") => contextFor(root, p) } };
   };
   const lensesOf = (line: string): string[] =>
     (JSON.parse(line) as { preview: { lenses: string[] } }).preview.lenses.map((a) =>
@@ -736,6 +756,22 @@ describe("qcr review: the throwaway tree", () => {
     await runReviewCli([], false, h.deps);
     expect(git(repo, "worktree", "list").split("\n")).toHaveLength(1);
     expect(git(repo, "status", "--porcelain")).toBe("");
+  });
+});
+
+describe("qcr review: a context file above the run", () => {
+  // pi loads it whatever we say, so the person is told. On another engine it is not said
+  // (tests/review-engine-cli.test.ts): that one gets only the files it is handed.
+  it("is named on pi, which loads it too", async () => {
+    const h = harness({ repo: mkRepo("stray"), piBin: happyPi("stray").bin });
+    const above = join(tmp, "stray-above");
+    mkdirSync(above);
+    writeFileSync(join(above, "AGENTS.md"), "# somebody's own\n");
+    const deps = { ...h.deps, runsDir: join(above, "runs"), warn: () => {} };
+    expect(await runReviewCli(["--limit", "1000"], true, deps)).toBe(0);
+    expect(JSON.parse(h.lines[0]!).warnings).toContainEqual(
+      expect.stringMatching(/is also loaded by pi, .*stray-above\/AGENTS\.md$/),
+    );
   });
 });
 

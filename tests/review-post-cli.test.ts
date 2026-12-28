@@ -326,6 +326,28 @@ describe("qcr review --to pr", () => {
     expect(h2.text()).toMatch(/already on the PR/);
   });
 
+  // MUTATION: drop the first `keep()` in reviewapi.ts, so that a run on pi keeps its state
+  // as one on an engine does: it is not there when the post arrives. Drop both: the next
+  // review pays for the same head again.
+  it("is on record before its post is sent, and the next look finds nothing new", async () => {
+    const repo = cwdRepo("post-kept");
+    const api = stubApi();
+    const state = join(openReviewStore(repo)!.dir, "state");
+    const kept = (): string[] => (existsSync(state) ? readdirSync(state) : []);
+    let atPost: string[] = [];
+    const fetchFn = ((u, init) => {
+      if (init?.method === "POST") atPost = kept();
+      return api.fetchFn(u, init);
+    }) as typeof fetch;
+    const h = prHarness(repo, happyPi("post-kept").bin, api, { fetchFn });
+    expect(await runReviewCli(["7", "--to", "pr"], false, h.deps)).toBe(0);
+    expect(api.posts).toHaveLength(1);
+    expect(atPost).toHaveLength(1);
+    const next = prHarness(repo, happyPi("post-kept-next").bin, api);
+    expect(await runReviewCli(["7", "--preview"], true, next.deps)).toBe(0);
+    expect(JSON.parse(next.text())).toMatchObject({ ok: true, unchanged: true });
+  });
+
   it("is unavailable for a branch: refused before anything runs or is paid", async () => {
     const repo = cwdRepo("post-branch");
     const pi = happyPi("post-branch");
@@ -629,6 +651,31 @@ describe("review(): the post offered after a finished PR review", () => {
     expect(api.posts).toHaveLength(1);
     expect(api.posts[0]!.body.event).toBe("COMMENT");
     expect(r.text).toMatch(/Posted 2 comments/);
+  });
+
+  // The review is finished and on record by then: given up for the stop, all it found
+  // would be lost, and the next review would find nothing new.
+  // MUTATION: hand postAssembled `heard` for every run in reviewapi.ts: this fails.
+  it("a stop while a post that was offered looks at the PR loses nothing of the review", async () => {
+    const repo = cwdRepo("offer-stopped");
+    const api = stubApi();
+    const stop = new AbortController();
+    let offered = false;
+    const fetchFn = ((u, init) => {
+      // The post's own first request, which reads the PR's comments.
+      if (offered) stop.abort();
+      return api.fetchFn(u, init);
+    }) as typeof fetch;
+    const h = prHarness(repo, happyPi("offer-stopped").bin, api, { fetchFn });
+    const r = await coreReview({ kind: "pr", pr: "7" }, coreOpts(h), {
+      signal: stop.signal,
+      offerPost: async () => (offered = true),
+    });
+    expect(stop.signal.aborted).toBe(true);
+    expect(r.exitCode, r.text).toBe(0);
+    expect(r.text).toMatch(/b is wrong[^]*c naming/);
+    expect(r.data).toMatchObject({ ok: true, post: { ok: true, posted: 2 } });
+    expect(api.posts).toHaveLength(1);
   });
 
   // The home asks after a detached run has ended, in another process: the

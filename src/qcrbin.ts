@@ -20,8 +20,12 @@
 //   qcr github-token … the own-account route's token refresh and check
 //                      (src/githubtoken.ts): the crontab entry the wizard
 //                      installs runs it every 20 minutes through this door
+//   qcr setup check|profile
+//                      is this machine ready to review, and what sets this
+//                      repository's profile up (src/setupcli.ts); a bare
+//                      `qcr setup`, `validate` and `commit` are the app's
 //
-// `qcr --schema N review|scan|version …` is a host plugin's call: the verb
+// `qcr --schema N review|scan|version|setup …` is a host plugin's call: the verb
 // in contract N's JSON, or a refusal (src/schemaflag.ts), and no update
 // notice.
 //
@@ -37,7 +41,7 @@ import { isEntryModule } from "./entrymodule.js";
 import { isSqliteUnavailable, sqliteHint } from "./sqlitehint.js";
 import { fsDeniedLine } from "./fsdenied.js";
 import { isConfigRefusal } from "./configrefusal.js";
-import { parseSchemaFlag } from "./schemaflag.js";
+import { parseSchemaFlag, SETUP_SCHEMA_VERBS } from "./schemaflag.js";
 
 /** What QuickReview is, in one line: package.json's `description`, word for
  * word (tests/descriptions.test.ts holds the two together). */
@@ -58,8 +62,9 @@ export const BIN_HELP = [
   "  qcr pi [args]           open pi, the coding agent QuickReview runs on, with /qcr-review, /qcr-scan, /qcr-setup and /selfimprove",
   "  qcr update              update qcr with the package manager that installed it",
   "  qcr plugin <subcommand> install QuickReview into your coding-agent CLIs (`qcr plugin --help`)",
+  "  qcr setup check         is everything there for a review here; `qcr setup profile` sets this repository's profile up",
   "  qcr version [--json]    this install's version, schemas and pi pin",
-  "  qcr --schema N <verb>   review, scan or version as JSON in host-plugin contract N",
+  "  qcr --schema N <verb>   review, scan, version or setup as JSON in host-plugin contract N",
   "",
   "Every app verb:",
 ].join("\n");
@@ -75,7 +80,15 @@ export type BinRoute =
   | { route: "pi"; args: string[] }
   | {
       route:
-        "version" | "update" | "login" | "model" | "review" | "scan" | "plugin" | "github-token";
+        | "version"
+        | "update"
+        | "login"
+        | "model"
+        | "review"
+        | "scan"
+        | "plugin"
+        | "github-token"
+        | "setup";
       args: string[];
       json: boolean;
       /** The host-plugin contract a `--schema N` run asked for. */
@@ -91,7 +104,7 @@ export function binRoute(argv: readonly string[]): BinRoute {
   if (schema.kind === "ok") {
     const [verb, ...args] = schema.argv;
     return {
-      route: verb as "review" | "scan" | "version",
+      route: verb as "review" | "scan" | "version" | "setup",
       args,
       json: true,
       schema: schema.contract,
@@ -114,7 +127,9 @@ export function binRoute(argv: readonly string[]): BinRoute {
     cmd === "review" ||
     cmd === "scan" ||
     cmd === "plugin" ||
-    cmd === "github-token"
+    cmd === "github-token" ||
+    // the rest of `qcr setup` is the app's: the companion's, over the state store
+    (cmd === "setup" && SETUP_SCHEMA_VERBS.includes(args[0] ?? ""))
   )
     return { route: cmd, args, json };
   return { route: "app", argv: [...argv] };
@@ -250,6 +265,13 @@ async function route(r: BinRoute): Promise<void> {
       // A secrets dir, gh's token and GET /user: never the state store.
       const { cmdGithubToken } = await import("./githubtoken.js");
       process.exitCode = await cmdGithubToken(r.args);
+      return;
+    }
+    case "setup": {
+      // The checks and the profile's brief: homes, config and the engine's own
+      // command, never the state store.
+      const { cmdSetupEngine } = await import("./setupcli.js");
+      process.exitCode = await cmdSetupEngine(r.args, r.json);
       return;
     }
     case "refused":

@@ -48,9 +48,25 @@
 // for one run: every tier and lens the config pins to a model of its own
 // runs on it too, and the preview says how many it replaced.
 //
+// The engine. `--engine NAME` runs the review's sessions on another agent's own
+// command, on the login it has here (docs/adr/0003-cli-engines.md). Everything
+// from the target to the post stays as it is; what differs is the model side
+// (`cliRouteRun`): the engine is opened once the review has a plan, and it hands
+// the route, the words about it and the host the sessions run on. Before that,
+// and before the first `git`, the process is made ready for it
+// (src/engineflag.ts `namedEngine`). With no engine named none of this happens.
+//
 // Exit codes follow `qcr scan`: 0 done; 1 refused, declined, failed or
 // stopped short (partial); 2 usage.
-import { mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -59,6 +75,7 @@ import {
   stripPins,
   type CoreConfig,
 } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import { ENGINES_THERE } from "@quickchatai/pi-quickreview/src/contract.js";
 import { borrowedCredentials } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { readModelChoice, writeModelChoice } from "@quickchatai/pi-quickreview/src/modelchoice.js";
 import {
@@ -72,6 +89,7 @@ import {
   type SkippedLogin,
 } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import type { PiHost, PiHostOptions } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
+import type { SessionHost } from "@quickchatai/pi-quickreview/src/engine/sessionhost.js";
 import type { ReviewRuntimeOptions } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
 import type { Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { ReviewMemoryPort } from "@quickchatai/pi-quickreview/src/memoryport.js";
@@ -96,7 +114,7 @@ import { prepareHostRun } from "./hostroute.js";
 import type { Runtime } from "@quickchatai/pi-quickreview/src/engine/port.js";
 import type { EngineRouteRuntime } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import { lazyReviewRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
-import { markSdkRoute } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
+import { markSdkRoute, onLastStep } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
 import { reviewForContract } from "@quickchatai/pi-quickreview/src/localreview.js";
 import { priceKnowledge } from "@quickchatai/pi-quickreview/src/measured.js";
 import {
@@ -114,11 +132,25 @@ import {
   type ReviewTarget,
 } from "@quickchatai/pi-quickreview/src/reviewapi.js";
 import type { RunLive } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
+import { REVIEW_PRESETS } from "@quickchatai/pi-quickreview/src/plugin/args.js";
+import { seedHostAgentDir } from "@quickchatai/pi-quickreview/src/reviewhost.js";
+import type { CliAdapter } from "./engine/cli/contract.js";
+import type { OpenedEngine } from "./engine/cli/engine.js";
+import {
+  checkoutAbove,
+  engineArgv,
+  namedEngine,
+  pinsLeftOut,
+  routeFromEnv,
+  spendLimitFor,
+  type EngineHere,
+} from "./engineflag.js";
 import { reviewHome } from "./reviewhome.js";
 import { parseReviewArgs, REVIEW_USAGE, type ReviewCommand } from "./reviewargs.js";
 import { requestedContract } from "./schemaflag.js";
 
 export { parseReviewArgs, REVIEW_USAGE, type ReviewCommand } from "./reviewargs.js";
+export { routeFromEnv } from "./engineflag.js";
 
 export function reviewHelp(): string {
   return [
@@ -135,6 +167,8 @@ export function reviewHelp(): string {
     "",
     "Targets",
     "  (none), branch    the current branch against its base (default)",
+    "  --branch NAME     another branch against its base: its commits, whatever is checked out",
+    "  --with-uncommitted the current branch and its uncommitted changes, as one review",
     "  <PR number|URL>   a pull request, fetched into a scratch tree and reviewed read-only;",
     "                    a PR on another repo than this directory's needs --repo OWNER/NAME",
     "  --uncommitted     the uncommitted working tree (staged, unstaged and new files) against HEAD;\n                    never posted anywhere",
@@ -146,7 +180,10 @@ export function reviewHelp(): string {
     "  --preview         show the plan, the price and the key; start nothing",
     "  --key K           start without asking (over the limit, or with no estimate), quoting the key a\n                    preview showed",
     "  --limit USD       the limit for this run, over the repo's own. On the measured model: the estimate\n                    a review may have without asking (the hard stop stays twice the estimate).\n                    On a model with no estimate: the stop itself. In the Action: the hard stop",
-    "  --model MODEL     the model the whole review runs on, for this run: provider/id, an id pi\n                    knows, or either with a :level (as pi's own --model reads it). It replaces\n                    every tier and lens model the config pins; `qcr model use` keeps a choice",
+    "  --model MODEL     the model the whole review runs on, for this run: provider/id, an id pi\n                    knows, or either with a :level (as pi's own --model reads it). It replaces\n                    every tier and lens model the config pins; `qcr model use` keeps a choice.\n                    With --engine: a name that engine knows, instead of its default",
+    "  --preset NAME     which lenses run and how hard: quick (the usual ones, at low effort), full (every\n                    lens the change calls for, at the highest effort, over the whole target again),\n                    security or state-machines (that family of lenses alone)",
+    `  --engine NAME     what runs the review's sessions: ${ENGINES_THERE}, a\n                    coding agent you are signed in to here, by its own command and on its own\n                    login. An engine that cannot run here says why`,
+    "  --spend-limit on|none  whether this run stops at a price, over [engine] spend_limit in the config.\n                    With none nothing stops it at a price; the time limit still holds. With neither\n                    set, an engine signed in to a flat plan runs with no dollar limit, and ends\n                    when the plan starts to bill for more use; with none it goes on and is billed",
     "  --full            review the whole branch again, ignoring what an earlier review left",
     "  --security        ask for a security review on top of the plan: every lens of the security family\n                    is planned (never one the profile switched off), as /qcr-review --security asks",
     "  --state-machines  ask for a state-machine review on top of the plan: every lens of the state-machine\n                    family is planned (never one the profile switched off)",
@@ -187,6 +224,9 @@ export function reviewHelp(): string {
     "run id; `qcr review status [RUN_ID] [--wait [--timeout S]] --json` reports progress and,",
     "when done, the findings JSON; `qcr review stop [RUN_ID]` cancels. Two reviews of the same",
     "target at once are refused. Exit codes: 0 done, 1 refused, 2 usage, 3 wait timeout.",
+    "`qcr review post RUN_ID` posts a finished PR review that was not posted, as --to pr would",
+    "have: once, and only the run you name. With --record it is only recorded: it is refused,",
+    "and nothing is sent, when `dry_run` is off.",
     "",
     "The repo's limits live in `.git/qcr-review.json`: auto_limit_usd (the estimate a review may",
     "have without asking) and unmeasured_limit_usd (where a review with no estimate stops). A",
@@ -197,12 +237,6 @@ export function reviewHelp(): string {
 }
 
 export type { ReviewRoute };
-
-/** The route a process runs on: the Action sets QCR_ROUTE=action (or runs under
- * GITHUB_ACTIONS), anything else is a person at a terminal. */
-export function routeFromEnv(env: NodeJS.ProcessEnv): ReviewRoute {
-  return env["QCR_ROUTE"] === "action" || env["GITHUB_ACTIONS"] === "true" ? "action" : "laptop";
-}
 
 export interface ReviewCliDeps {
   /** The repository (or a directory in it) to review. */
@@ -226,10 +260,14 @@ export interface ReviewCliDeps {
    * examples alone. */
   profileHomes?: readonly ProfilePlace[];
   /** The review context under another profile than the config's (`--profile
-   * NAME`): the install's config with that profile's overlays and ecosystem,
-   * as `cfg` and `ecosystem` are with the config's own. Absent: `--profile`
-   * is refused. */
-  profileContext?: (profile: string) => { cfg: CoreConfig; ecosystem: Ecosystem };
+   * NAME`), under a preset's levers (`--preset NAME`), or both: the install's
+   * config with that profile's overlays and ecosystem, as `cfg` and
+   * `ecosystem` are with the config's own. No profile: the config's. Absent:
+   * both flags are refused. */
+  profileContext?: (
+    profile: string | undefined,
+    levers?: string,
+  ) => { cfg: CoreConfig; ecosystem: Ecosystem };
   /** The operator's pi agent dir (its login): only read. The run's pi gets a
    * private agent dir of its own (src/hostroute.ts). */
   agentDir: string;
@@ -250,6 +288,10 @@ export interface ReviewCliDeps {
    * says nothing of its model, and its sessions run on what the config pins
    * and the runtime resolves. */
   models?: ReviewModelDeps;
+  /** What a run on the engine `--engine` named is resolved from, in place of
+   * `models` (`cliRouteRun`), or why that engine cannot run here. Absent: the
+   * flag is refused. */
+  engine?: ReviewEngineDeps | { refused: string };
   /** Runs the round inside interactive pi (`--debug-pi`, src/engine/debugpi.ts).
    * `env` is what the run's model was resolved over (`models.env`: the model
    * env of the install's secrets dir is in it), so the pi child finds the
@@ -283,9 +325,10 @@ export interface ReviewCliDeps {
   /** The host-plugin contract the caller reads (`qcr --schema N`). Absent:
    * the code's own review schema. */
   contract?: number;
-  /** Stops the run: it ends at its next step and removes what it made (a
-   * PR's scratch repository). `qcr review --preview` is handed the process's
-   * SIGINT and SIGTERM through it (`previewStop`). */
+  /** Stops the run: it ends at its next step, records and posts nothing, and
+   * removes what it made (a PR's scratch repository, an engine's sessions).
+   * `qcr review --preview`, and a run on an engine, are handed the process's
+   * stop signals through it (`previewStop`). */
   signal?: AbortSignal;
   /** The check a detached run's driver makes of the target its review
    * resolved against the one its start locked (src/reviewdetach.ts
@@ -294,12 +337,19 @@ export interface ReviewCliDeps {
   confirmTarget?: ReviewOptions["confirmTarget"];
 }
 
-/** A preview's SIGINT and SIGTERM, what the home sends when it cancels the
- * price of the PR under its cursor (src/home/reviews.ts `qcrChild`): the
- * first stops the preview through `signal`, so it ends at its next step and
- * removes its PR's scratch repository before the process exits; a second
- * exits at once. `release` takes the handlers off again. */
-export function previewStop(proc: Pick<NodeJS.Process, "on" | "off" | "exit">): {
+/** The SIGINT and SIGTERM of a run that has something to remove before the
+ * process exits. A preview: what the home sends when it cancels the price of
+ * the PR under its cursor (src/home/reviews.ts `qcrChild`), and a PR's scratch
+ * repository is to go. A run on an engine: the engine's command keeps something
+ * of each session until the run has it deleted, and nothing else would do that.
+ * The first signal stops the run through `signal`, so it ends at its next step;
+ * a second exits at once. `hangUp`: the end of the terminal (SIGHUP) stops it
+ * too, and never exits, since a shell passes on the one it gets and a run hears
+ * two. `release` takes the handlers off again. */
+export function previewStop(
+  proc: Pick<NodeJS.Process, "on" | "off" | "exit">,
+  hangUp = false,
+): {
   signal: AbortSignal;
   release: () => void;
 } {
@@ -308,13 +358,16 @@ export function previewStop(proc: Pick<NodeJS.Process, "on" | "off" | "exit">): 
     if (stop.signal.aborted) proc.exit(130);
     else stop.abort();
   };
+  const onHangUp = (): void => stop.abort();
   proc.on("SIGINT", onSignal);
   proc.on("SIGTERM", onSignal);
+  if (hangUp) proc.on("SIGHUP", onHangUp);
   return {
     signal: stop.signal,
     release: () => {
       proc.off("SIGINT", onSignal);
       proc.off("SIGTERM", onSignal);
+      if (hangUp) proc.off("SIGHUP", onHangUp);
     },
   };
 }
@@ -347,13 +400,22 @@ export interface ReviewModelDeps {
   now?: () => number;
 }
 
+/** What `qcr review` resolves its model side from on another engine than pi. */
+export interface ReviewEngineDeps {
+  /** Open the engine, with the model the person named (src/engineflag.ts). */
+  open: (pin: string | undefined) => Promise<OpenedEngine>;
+  /** Where a run's private folder is made, and removed again: the state
+   * home's tmp. */
+  tmpDir: string;
+}
+
 /** One run's model side: what `review()` asks for the route, what the
  * runtime and the run's isolation are handed after it, and what to release. */
 interface RouteRun {
   route: () => Promise<ReviewRouted>;
   host: () => ReviewRunHost;
   prepareHost: (req: ReviewHostRequest) => ReviewHostRun;
-  close: () => void;
+  close: () => void | Promise<void>;
 }
 
 /** The route's result with pi's display names where the borrow could only
@@ -422,6 +484,10 @@ function routeRun(o: {
   ask: boolean;
   /** Lines for the preview under the model line. */
   notes: readonly string[];
+  /** The person took the dollar limit off, for this run or in the config. */
+  noLimit: boolean;
+  /** The flags of this call that a start must repeat. */
+  startFlags: readonly string[];
   say: (line: string) => void;
 }): RouteRun {
   const m = o.models;
@@ -568,6 +634,8 @@ function routeRun(o: {
         nameOf,
         ...(m.now ? { now: m.now } : {}),
       },
+      ...(o.noLimit ? { spendLimit: "none" as const } : {}),
+      ...(o.startFlags.length > 0 ? { startFlags: o.startFlags } : {}),
       notes: o.notes,
     };
   };
@@ -582,6 +650,161 @@ function routeRun(o: {
       return agentDir !== undefined
         ? prepareHostRun({ ...req, agentDir, auth: "injected", keepAgentDir: true })
         : prepareHostRun(req);
+    },
+    close,
+  };
+}
+
+/** What an engine that could not be opened, or cannot run as asked, is as a
+ * route: none, in words that name the way on. */
+function noEngineRoute(
+  refused: Extract<OpenedEngine, { ok: false }>,
+  o: { engine: string; pin?: string; notes: readonly string[] },
+): ReviewRouted {
+  const { code, text } = refused;
+  return {
+    result: {
+      ok: false,
+      refusal:
+        code === "pin-unknown"
+          ? { code, pin: o.pin ?? "", detail: text }
+          : code === "no-model"
+            ? { code, providers: [o.engine] }
+            : { code },
+    },
+    inventory: [],
+    surface: "app",
+    refusal: text,
+    notes: o.notes,
+  };
+}
+
+/**
+ * The model side of a run on another engine than pi: `routeRun`'s twin. There
+ * is one login and one model to resolve, both the engine's own, so nothing is
+ * chosen, asked or remembered. The engine is opened when the review has a plan,
+ * and answers with the route and the words about it.
+ *
+ * With `sessions`, the host the run's sessions are made on is built there too,
+ * over a private folder of the run's own; the run then fills the agent dir in it
+ * and works there, as on pi. `close` ends the host, waits until the engine kept
+ * nothing of the run, and removes the folder. A driver that is told to stop does
+ * the same on its way out. Opening an engine takes its command a few seconds, and a
+ * run that is stopped does not wait for it: a `close` that came first means that no
+ * host is built any more, since nobody would end it.
+ */
+function cliRouteRun(o: {
+  open: (pin: string | undefined) => Promise<OpenedEngine>;
+  /** The engine's name on the command line. */
+  engine: string;
+  pin: string | undefined;
+  root: string;
+  /** Where the run's private folder is made: the state home's tmp. */
+  tmpDir: string;
+  sessions: boolean;
+  /** Lenses that may run beside the main session. */
+  lensSlots: number;
+  /** Is there a dollar limit on this engine's login. */
+  limit: (engine: { subscription: boolean; hasCost: boolean }) => ReturnType<typeof spendLimitFor>;
+  /** The flags of this call that a start must repeat. */
+  startFlags: readonly string[];
+  notes: readonly string[];
+  log?: (line: string) => void;
+}): RouteRun {
+  let open: { host: SessionHost; agentDir: string; done: () => Promise<void> } | undefined;
+  /** The end of the host closed last: whoever closes again waits for it too. */
+  let closing: Promise<void> = Promise.resolve();
+  /** `close` was called: whatever comes later is for nobody. */
+  let over = false;
+  /** What the host told of the running review, for its result. */
+  const told: string[] = [];
+  const close = (): Promise<void> => {
+    over = true;
+    const was = open;
+    open = undefined;
+    if (was !== undefined) closing = was.done();
+    return closing;
+  };
+
+  const build = (engine: Extract<OpenedEngine, { ok: true }>["engine"], billed: "stop" | "go") => {
+    mkdirSync(o.tmpDir, { recursive: true, mode: 0o700 });
+    const scratch = mkdtempSync(join(o.tmpDir, "review-"));
+    const remove = (): void => rmSync(scratch, { recursive: true, force: true });
+    try {
+      const agentDir = join(scratch, "agent");
+      seedHostAgentDir({ root: o.root, srcAgentDir: engine.agentDir, agentDir });
+      const host = engine.host({
+        agentDir,
+        scratch,
+        keep: true,
+        lensSlots: o.lensSlots,
+        billed,
+        onBilled: (line) => told.push(line),
+        ...(o.log ? { log: o.log } : {}),
+      });
+      const release = onLastStep(close);
+      open = {
+        host,
+        agentDir,
+        done: async () => {
+          try {
+            await host.dispose();
+          } finally {
+            release();
+            remove();
+          }
+        },
+      };
+    } catch (e) {
+      remove();
+      throw e;
+    }
+  };
+
+  return {
+    route: async () => {
+      const none = { engine: o.engine, notes: o.notes, ...(o.pin ? { pin: o.pin } : {}) };
+      const opened = await o.open(o.pin);
+      if (over) throw new Error("the review was stopped");
+      if (!opened.ok) return noEngineRoute(opened, none);
+      const { engine } = opened;
+      const limit = o.limit({
+        subscription: engine.subscription,
+        hasCost: engine.adapter.lacks.cost === undefined,
+      });
+      if ("refused" in limit)
+        return noEngineRoute({ ok: false, code: "no-model", text: limit.refused }, none);
+      if (o.sessions) build(engine, limit.billed);
+      const capNote = engine.capNote(o.lensSlots + 1);
+      return {
+        result: { ok: true, route: engine.route },
+        inventory: engine.inventory,
+        surface: "app",
+        engine: engine.name,
+        modelLines: engine.modelLines,
+        signIn: engine.signIn,
+        ...(limit.none ? { spendLimit: "none" as const } : {}),
+        ...(engine.subscription ? { whenBilled: limit.billed } : {}),
+        ...(capNote !== undefined ? { capNote } : {}),
+        startFlags: o.startFlags,
+        notes: [...engine.notes, ...o.notes],
+        told: () => told,
+      };
+    },
+    host: () => {
+      const run = open;
+      return run === undefined
+        ? {}
+        : { prebuilt: (dir) => (dir === run.agentDir ? run.host : undefined) };
+    },
+    prepareHost: (req) => {
+      const agentDir = open?.agentDir;
+      return prepareHostRun({
+        ...req,
+        ...(agentDir !== undefined ? { agentDir, keepAgentDir: true } : {}),
+        // The engine keeps its own login: there is none to copy.
+        auth: "injected",
+      });
     },
     close,
   };
@@ -630,7 +853,12 @@ function targetOf(
     };
   }
   if (cmd.uncommitted) return { kind: "uncommitted" };
-  return { kind: "branch", ...(cmd.base !== undefined ? { base: cmd.base } : {}) };
+  return {
+    kind: "branch",
+    ...(cmd.base !== undefined ? { base: cmd.base } : {}),
+    ...(cmd.branch !== undefined ? { head: cmd.branch } : {}),
+    ...(cmd.withUncommitted ? { uncommitted: true } : {}),
+  };
 }
 
 /** Run one `qcr review`; resolves its exit code. Parses the flags, runs
@@ -674,30 +902,46 @@ export async function runReviewCli(
     return refuse(2, [
       "--debug-pi runs the round inside pi's interactive UI and needs a terminal (not --json, not a detached run)",
     ]);
+  // An engine that cannot run here is refused before anything is read for it.
+  let engine: ReviewEngineDeps | undefined;
+  if (cmd.engine !== undefined) {
+    if (deps.engine === undefined) return refuse(2, ["--engine is not available here"]);
+    if ("refused" in deps.engine) return refuse(2, [deps.engine.refused]);
+    engine = deps.engine;
+  }
+  const preset = cmd.preset !== undefined ? REVIEW_PRESETS[cmd.preset] : undefined;
   // `--profile NAME`: this run reviews under that profile, as `/qcr-review
   // --profile` does — its config, its ecosystem and so its checkpoint (the
   // review state is kept per profile, packages/pi-plugin/src/reviewstate.ts
   // `profileStateKey`), so the normal review's is neither read nor moved.
   // Nor is the config's own profile loaded: `deps.cfg` is read only without
   // `--profile`, and a config profile that cannot be built is a refusal.
+  // A preset is the same config under the preset's levers, whichever profile.
   let base: { cfg: CoreConfig; ecosystem: Ecosystem };
-  if (cmd.profile === undefined) {
+  if (cmd.profile === undefined && preset === undefined) {
     try {
       base = { cfg: deps.cfg, ecosystem: deps.ecosystem };
     } catch (err) {
       return refuse(1, [err instanceof Error ? err.message : String(err)]);
     }
   } else {
-    const unknown = unknownProfile({
-      root: deps.root,
-      profile: cmd.profile,
-      homes: deps.profileHomes ?? [],
-    });
+    const unknown =
+      cmd.profile === undefined
+        ? null
+        : unknownProfile({
+            root: deps.root,
+            profile: cmd.profile,
+            homes: deps.profileHomes ?? [],
+          });
     if (unknown !== null) return refuse(2, [unknown]);
     if (deps.profileContext === undefined)
-      return refuse(2, ["--profile is not available here: set [review] profile in the config"]);
+      return refuse(2, [
+        cmd.profile !== undefined
+          ? "--profile is not available here: set [review] profile in the config"
+          : "--preset is not available here",
+      ]);
     try {
-      base = deps.profileContext(cmd.profile);
+      base = deps.profileContext(cmd.profile, preset?.levers ?? "");
     } catch (err) {
       return refuse(1, [err instanceof Error ? err.message : String(err)]);
     }
@@ -735,7 +979,36 @@ export async function runReviewCli(
   // child that reads the flag's own text.
   let cfg = base.cfg;
   const notes: string[] = [];
-  if (cmd.model !== undefined) {
+  // Is there a dollar limit: the flag, else the config. On an engine its login
+  // has a say, so that is settled once it is open.
+  const limitOn = (
+    engine?: Parameters<typeof spendLimitFor>[0]["engine"],
+  ): ReturnType<typeof spendLimitFor> =>
+    spendLimitFor({
+      ...(cmd.spendLimit !== undefined ? { flag: cmd.spendLimit } : {}),
+      setting: base.cfg.engine.spend_limit,
+      limitNamed: cmd.limit !== undefined,
+      ...(engine !== undefined ? { engine } : {}),
+    });
+  const onPi = limitOn();
+  if ("refused" in onPi) return refuse(2, [onPi.refused]);
+  if (cmd.engine !== undefined) {
+    // The config's model pins name pi's providers: none of them is this
+    // engine's. Every tier keeps its level, and the main session the one the
+    // flag names, else the config's. The shared prompt cache edits one
+    // provider's requests, which are not ours to edit here.
+    const stripped = stripPins(base.cfg);
+    const level = [cmd.model ?? "", base.cfg.models.model]
+      .map((spec) => splitModelSpec(spec).thinking)
+      .find((t) => t !== null);
+    cfg = {
+      ...stripped.cfg,
+      models: { ...stripped.cfg.models, model: level !== undefined ? `:${level}` : "" },
+      engine: { ...stripped.cfg.engine, lens_cache_group: 0 },
+    };
+    const left = stripped.replaced + (isPinned(base.cfg.models.model) ? 1 : 0);
+    if (left > 0) notes.push(pinsLeftOut(left, "review"));
+  } else if (cmd.model !== undefined) {
     const stripped = stripPins(base.cfg);
     const level =
       splitModelSpec(cmd.model).thinking !== null
@@ -754,25 +1027,43 @@ export async function runReviewCli(
       );
   }
   const say = deps.warn ?? ((l: string) => console.error(l));
+  // What a start must repeat to be the review a preview showed.
+  const startFlags = engineArgv(cmd);
   const routed =
-    deps.models !== undefined
-      ? routeRun({
-          models: deps.models,
+    engine !== undefined && cmd.engine !== undefined
+      ? cliRouteRun({
+          open: engine.open,
+          engine: cmd.engine,
+          pin: splitModelSpec(cmd.model ?? "").model || undefined,
           root: deps.root,
-          agentDir: deps.agentDir,
-          needMs: deps.timeoutMs,
-          pin:
-            cmd.model !== undefined
-              ? { text: cmd.model, from: "flag" }
-              : isPinned(base.cfg.models.model)
-                ? { text: base.cfg.models.model, from: "config" }
-                : undefined,
-          sessions: !cmd.preview && !debug,
-          ask: !cmd.preview && !json,
+          tmpDir: engine.tmpDir,
+          sessions: !cmd.preview,
+          lensSlots: cfg.engine.lens_max_concurrency,
+          limit: limitOn,
+          startFlags,
           notes,
-          say,
+          ...(deps.log ? { log: deps.log } : {}),
         })
-      : undefined;
+      : deps.models !== undefined
+        ? routeRun({
+            models: deps.models,
+            root: deps.root,
+            agentDir: deps.agentDir,
+            needMs: deps.timeoutMs,
+            pin:
+              cmd.model !== undefined
+                ? { text: cmd.model, from: "flag" }
+                : isPinned(base.cfg.models.model)
+                  ? { text: base.cfg.models.model, from: "config" }
+                  : undefined,
+            sessions: !cmd.preview && !debug,
+            ask: !cmd.preview && !json,
+            notes,
+            noLimit: onPi.none,
+            startFlags,
+            say,
+          })
+        : undefined;
   const runtime = deps.runtime;
   const opts: ReviewOptions = {
     repoDir: deps.cwd,
@@ -797,13 +1088,17 @@ export async function runReviewCli(
     ...(deps.memory !== undefined ? { memory: deps.memory } : {}),
     destinations,
     ...(cmd.out !== undefined ? { reportFile: resolve(deps.cwd, cmd.out) } : {}),
-    full: cmd.full,
-    // `--security`: the person at the terminal asks for the whole security
-    // family, as `/qcr-review --security` does; the terminal knows no login
-    // to name, so the plan says who asked by role.
-    ...(cmd.securityRequest ? { securityRequest: { by: "", source: "operator" as const } } : {}),
-    // `--state-machines`, the same way for the state-machine family.
-    ...(cmd.stateRequest ? { stateRequest: { by: "", source: "operator" as const } } : {}),
+    full: cmd.full || preset?.full === true,
+    // `--security`, or the preset of that name: the person at the terminal asks
+    // for the whole security family, as `/qcr-review --security` does; the
+    // terminal knows no login to name, so the plan says who asked by role.
+    ...(cmd.securityRequest || preset?.securityRequest
+      ? { securityRequest: { by: "", source: "operator" as const } }
+      : {}),
+    // `--state-machines`, or its preset, the same way for the state-machine family.
+    ...(cmd.stateRequest || preset?.stateRequest
+      ? { stateRequest: { by: "", source: "operator" as const } }
+      : {}),
     limits: {
       ...(deps.route !== undefined ? { route: deps.route } : {}),
       ...(cmd.limit !== undefined ? { limitUsd: cmd.limit } : {}),
@@ -823,16 +1118,21 @@ export async function runReviewCli(
     warn: deps.warn ?? ((l) => console.error(l)),
     ...(deps.log ? { log: deps.log } : {}),
     ...(deps.signal ? { signal: deps.signal } : {}),
+    finished: print,
   };
   const target = targetOf(cmd, deps);
   let result: ReviewResult;
   try {
     result = cmd.preview ? await preview(target, opts, io) : await review(target, opts, io);
   } finally {
-    // The route's host and its private agent dir go with the run.
-    routed?.close();
+    // The route's host and its private agent dir go with the run. The result is told by
+    // now: what cannot be cleared is said, and takes nothing from it.
+    try {
+      await routed?.close();
+    } catch (err) {
+      say(`what the review kept while it ran was not all cleared: ${String(err).slice(0, 300)}`);
+    }
   }
-  print(result);
   return result.exitCode;
 }
 
@@ -876,6 +1176,70 @@ export function selectReviewRuntime(
   });
 }
 
+/** The engine a review's arguments name, with this process made ready for it, or
+ * why it cannot run here. Undefined: they name none, or do not parse, which the
+ * verb itself says. */
+async function reviewEngine(
+  rest: readonly string[],
+  contract: number | undefined,
+): Promise<
+  { ok: true; here: EngineHere<CliAdapter, OpenedEngine> } | { ok: false; why: string } | undefined
+> {
+  let cmd: ReviewCommand;
+  try {
+    cmd = parseReviewArgs(rest);
+  } catch {
+    return undefined;
+  }
+  if (cmd.help || cmd.engine === undefined) return undefined;
+  const [{ stateHome }, { sandboxRoot }, { detectInstall }, { ownProcess }] = await Promise.all([
+    import("./homes.js"),
+    import("./config.js"),
+    import("./installkind.js"),
+    import("./reviewdetach.js"),
+  ]);
+  return namedEngine({
+    engine: cmd.engine,
+    ...(contract !== undefined ? { contract } : {}),
+    debugPi: cmd.debugPi,
+    installKind: detectInstall(sandboxRoot(), process.env).kind,
+    load: () => import("./engine/cli/index.js"),
+    env: process.env,
+    cwd: process.cwd(),
+    home: homedir(),
+    stateHome: stateHome(),
+    proc: ownProcess,
+  });
+}
+
+/** Clear what a killed run on an engine left with that engine's own command,
+ * and return the lines a person must act on. Where no engine ever ran this is
+ * one look for a folder that is not there. */
+async function sweepEngineRuns(): Promise<readonly string[]> {
+  const { stateHome } = await import("./homes.js");
+  const home = stateHome();
+  if (!existsSync(join(home, "engine"))) return [];
+  const [{ cleanPath, sweepEngines }, { ownProcess }] = await Promise.all([
+    import("./engine/cli/index.js"),
+    import("./reviewdetach.js"),
+  ]);
+  const cwd = process.cwd();
+  // No engine was named on this call, so this process's own PATH stays; the
+  // command that clears is still never one the reviewed code supplies.
+  const { path, dropped } = cleanPath({
+    path: process.env["PATH"] ?? "",
+    cwd,
+    roots: checkoutAbove(cwd),
+  });
+  return sweepEngines({
+    env: { ...process.env, PATH: path },
+    dropped,
+    home: homedir(),
+    stateHome: home,
+    proc: ownProcess(),
+  });
+}
+
 /** The terminal side: the real repo, root, login and a prompt on stdin. */
 export async function cmdReview(
   rest: string[],
@@ -901,15 +1265,37 @@ export async function cmdReview(
     const verb = rest[0];
     const { randomBytes } = await import("node:crypto");
     const det = await import("./reviewdetach.js");
-    const { homeProfilePlaces, stateHome } = await import("./homes.js");
+    const { homeProfilePlaces, loadOneShotConfig, stateHome } = await import("./homes.js");
     // In the release image the host wrapper makes the run a container of its own
     //: it names the container and the id, and starts the driver itself.
     const container = containerRunEnv(process.env);
     const { assetRoot } = await import("@quickchatai/pi-quickreview/src/assetroot.js");
-    return det.runDetachedVerb(verb, rest.slice(1), json, {
+    // A start that names an engine: refused here when it cannot run at all, and
+    // ready before `identify` asks git. Whether the person is signed in to it is
+    // the driver's to find out, and `status` shows it.
+    const engine = verb === "start" ? await reviewEngine(rest.slice(1), contract) : undefined;
+    // The driver gets ready by itself, from the PATH as the person has it.
+    const driverEnv = { ...process.env };
+    if (engine?.ok === true) {
+      if (engine.here.ownPath === undefined) delete driverEnv["PATH"];
+      else driverEnv["PATH"] = engine.here.ownPath;
+    }
+    let clearing = false;
+    const code = await det.runDetachedVerb(verb, rest.slice(1), json, {
+      ...(engine?.ok === false ? { engineRefused: engine.why } : {}),
+      sweep: async () => {
+        clearing = true;
+        try {
+          return await sweepEngineRuns();
+        } finally {
+          clearing = false;
+        }
+      },
       home: join(stateHome(), "review", "detached"),
       // `start --profile NAME` refuses an unknown name where the run would.
       profiles: { root: assetRoot(), homes: homeProfilePlaces() },
+      // The file `post` reads, too.
+      config: () => loadOneShotConfig({ root: assetRoot() }).cfg,
       ...(contract !== undefined ? { contract } : {}),
       out: (l) => console.log(l),
       now: Date.now,
@@ -931,7 +1317,7 @@ export async function cmdReview(
           : det.launchDetached({
               ...det.detachedCommand(l),
               dir: l.dir,
-              env: process.env,
+              env: driverEnv,
             }),
       watch: (w) => {
         det.launchDetached({
@@ -941,6 +1327,35 @@ export async function cmdReview(
           log: "watchdog.log",
         });
       },
+    });
+    // A wait that gave up has answered, and an engine's command that still clears would
+    // hold this process. What it does not get to stays on record for the next look.
+    if (clearing) process.exit(code);
+    return code;
+  }
+  if (rest[0] === "post") {
+    // A finished review posted on the person's word, later (src/reviewdetach.ts).
+    const { assetRoot } = await import("@quickchatai/pi-quickreview/src/assetroot.js");
+    const { loadOneShotConfig, stateHome } = await import("./homes.js");
+    const det = await import("./reviewdetach.js");
+    return det.runPostVerb(rest.slice(1), json, {
+      home: join(stateHome(), "review", "detached"),
+      ...(contract !== undefined ? { contract } : {}),
+      out: io.out ?? ((l) => console.log(l)),
+      now: Date.now,
+      alive: det.processAlive,
+      liveContainers: () => det.liveContainersFromEnv(process.env),
+      own: det.ownProcess(),
+      // The install's own config, read when there is something to post: its
+      // dry_run decides whether anything is sent, and no flag moves it.
+      config: () =>
+        loadOneShotConfig({
+          root: assetRoot(),
+          warn: (l) => console.error(l),
+          secretsOverride: process.env["QC_SECRETS_DIR"],
+        }).cfg,
+      dryrunDir: join(stateHome(), "review", "dryrun"),
+      log: (l) => console.error(l),
     });
   }
   if (rest[0] === "--watchdog") {
@@ -1032,6 +1447,8 @@ export async function cmdReview(
     });
     return code;
   }
+  // Before anything else is read or started: an engine wants the process ready.
+  const engine = await reviewEngine(rest, contract);
   const { assetRoot } = await import("@quickchatai/pi-quickreview/src/assetroot.js");
   const { homeProfilePlaces, loadOneShotConfig, stateHome } = await import("./homes.js");
   const { contextFrom } = await import("@quickchatai/pi-quickreview/src/engine/context.js");
@@ -1055,18 +1472,24 @@ export async function cmdReview(
   // allowlist from that env (src/engine/debugpi.ts DEBUG_BASH_ALLOWLIST).
   const { oneShotModelEnv } = await import("./modelenv.js");
   const { sandboxRoot } = await import("./config.js");
-  const modelEnv = oneShotModelEnv(loaded.cfg.github.secrets_dir, sandboxRoot(), {
-    warn: (l) => console.warn(l),
-  });
+  // They are for pi's providers: a run on another engine does not read them.
+  const modelEnv =
+    engine !== undefined
+      ? {}
+      : oneShotModelEnv(loaded.cfg.github.secrets_dir, sandboxRoot(), {
+          warn: (l) => console.warn(l),
+        });
   const profileHomes = homeProfilePlaces();
-  const contextOf = (profile: string): { cfg: CoreConfig; ecosystem: Ecosystem } =>
-    contextFrom(root, loaded, profile, "", { homes: profileHomes });
+  const contextOf = (
+    profile: string = loaded.cfg.review.profile,
+    levers = "",
+  ): { cfg: CoreConfig; ecosystem: Ecosystem } =>
+    contextFrom(root, loaded, profile, levers, { homes: profileHomes });
   // The config profile's context is built on first read, and only a run
   // without `--profile` reads it (runReviewCli): `qcr review --profile NAME`
   // never loads the config's profile, as `/qcr-review --profile NAME` does not.
   let ofConfig: { cfg: CoreConfig; ecosystem: Ecosystem } | undefined;
-  const configContext = (): { cfg: CoreConfig; ecosystem: Ecosystem } =>
-    (ofConfig ??= contextOf(loaded.cfg.review.profile));
+  const configContext = (): { cfg: CoreConfig; ecosystem: Ecosystem } => (ofConfig ??= contextOf());
   const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
   const readStdin = async (): Promise<string> => {
     if (process.stdin.isTTY) throw new Error("standard input is a terminal: pipe a diff in");
@@ -1081,13 +1504,27 @@ export async function cmdReview(
   // A stop that arrives while the route is being resolved, before any runtime
   // is built, already ends the run as an SDK stop.
   markSdkRoute();
-  // A preview stops on SIGINT or SIGTERM and removes what it made (previewStop).
-  const stop = rest.includes("--preview") ? previewStop(process) : undefined;
+  // A preview, and a run on an engine, stop on SIGINT or SIGTERM and remove what they
+  // made (previewStop); on an engine also when their terminal is closed, but not under
+  // nohup, which takes the run off the terminal. A detached driver ends its sessions on
+  // the same signal by itself (src/reviewdetach.ts `driverSignals`): on an engine the
+  // review hears of it as well, or a session that was cut off right after its last file
+  // reads as a finished one.
+  const onEngine = engine?.ok === true;
+  const stops = onEngine || rest.includes("--preview");
+  const stop = stops ? previewStop(process, onEngine && interactive) : undefined;
   return runReviewCli(rest, json, {
     ...(stop ? { signal: stop.signal } : {}),
     cwd: process.cwd(),
     readStdin,
     route,
+    ...(engine !== undefined
+      ? {
+          engine: engine.ok
+            ? { open: engine.here.open, tmpDir: join(stateHome(), "tmp") }
+            : { refused: engine.why },
+        }
+      : {}),
     // The model: whatever pi has a credential for (the header's five steps).
     // Nothing is checked here ahead of the review: a run with no usable model
     // is refused where the route is resolved, in the route's own words.
@@ -1151,7 +1588,9 @@ export async function cmdReview(
     root,
     profileHomes,
     profileContext: contextOf,
-    agentDir,
+    // On an engine, its own folder stands where pi's does: what the person said of
+    // a model with no estimate is remembered there.
+    agentDir: engine?.ok === true ? engine.here.agentDir : agentDir,
     get cfg() {
       return configContext().cfg;
     },

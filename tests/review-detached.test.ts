@@ -1,7 +1,7 @@
 // `qcr review start | status | stop` (src/reviewdetach.ts): detached runs for
 // plugins. Time, pids, the launcher and the review itself are injected; one
 // test really spawns a detached node stub to show the run outlives its starter.
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   existsSync,
   mkdtempSync,
@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -102,11 +103,16 @@ function harness(over: Partial<DetachDeps> = {}): Harness {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const json = (h: Harness): Record<string, any> => JSON.parse(h.lines[h.lines.length - 1]!);
 
+/** Pretend the child printed its result, and has not ended yet. */
+function prints(h: Harness, result: unknown, runId = "run1"): void {
+  const output = join(h.deps.home, "runs", runId, "output.jsonl");
+  writeFileSync(output, `${JSON.stringify(result)}\n`);
+}
+
 /** Pretend the child ran to its end. */
 function finish(h: Harness, runId: string, code: number, result: unknown): void {
-  const dir = join(h.deps.home, "runs", runId);
-  writeFileSync(join(dir, "output.jsonl"), `${JSON.stringify(result)}\n`);
-  writeFileSync(join(dir, "exit.json"), JSON.stringify({ code }));
+  prints(h, result, runId);
+  writeFileSync(join(h.deps.home, "runs", runId, "exit.json"), JSON.stringify({ code }));
   h.live.clear();
 }
 
@@ -141,6 +147,19 @@ describe("start", () => {
     // a known one (shipped or local) starts as any review does
     expect(await runDetachedVerb("start", ["--profile", "mine"], true, h.deps)).toBe(0);
     expect(h.launched[0]!.argv).toEqual(["--profile", "mine"]);
+  });
+
+  // MUTATION: check `engineRefused` after the claim in reviewdetach.ts `start`: the
+  // target stays claimed by a run that never was, and this fails.
+  it("refuses an engine that cannot run here before it claims the target or launches", async () => {
+    const h = harness({ engineRefused: "--engine acme: there is no such engine" });
+    expect(await runDetachedVerb("start", ["--engine", "acme"], true, h.deps)).toBe(2);
+    expect(json(h)).toMatchObject({
+      ok: false,
+      errors: ["--engine acme: there is no such engine"],
+    });
+    expect(h.launched).toHaveLength(0);
+    expect(existsSync(h.deps.home)).toBe(false);
   });
 
   it("refuses a second concurrent review of the same target, clearly", async () => {
@@ -261,6 +280,154 @@ describe("status", () => {
     h.live.clear();
     expect(await runDetachedVerb("status", ["--wait"], true, h.deps)).toBe(1);
     expect(json(h).state).toBe("failed");
+    expect(json(h).errors[0]).toMatch(/ended without a result/);
+    // One that failed, and died while it cleared up after it, has one, and a person who
+    // reads no JSON is told so.
+    // MUTATION: say the line above whatever `o.result` is in reviewdetach.ts `endUnrecorded`,
+    // or say nothing where there is a result: this fails.
+    prints(h, { ok: false, errors: ["no findings record"] });
+    const why =
+      "the review had ended and printed its result; its process was killed while it cleared up";
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h)).toMatchObject({
+      state: "failed",
+      errors: [why],
+      result: { errors: ["no findings record"] },
+    });
+    expect(await runDetachedVerb("status", [], false, h.deps)).toBe(1);
+    expect(h.lines.at(-1)).toBe(`Review run1 (feature): failed\n${why}`);
+  });
+
+  // The result is told before the clean-up, and its target counts as reviewed from then on.
+  // MUTATION: leave `finished` out of `observe` in reviewdetach.ts: what was paid for is
+  // shown as failed or stopped, with nothing to report or to post, and this fails.
+  // MUTATION: leave `printedAt` out of it: the killed one took three days, and this fails.
+  it("a review that has printed its result is done, however its clean-up ends", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    prints(h, { ok: true, verdict: "APPROVE" });
+    await runDetachedVerb("status", [], true, h.deps);
+    expect(json(h).state).toBe("running");
+    h.live.clear();
+    // Killed, it recorded no end: it ended when it printed its result, however late one asks.
+    const told = json(h).started_at / 1000 + 60;
+    utimesSync(join(h.deps.home, "runs", "run1", "output.jsonl"), told, told);
+    h.clock.t += 3 * 24 * 3_600_000;
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    const killed = json(h);
+    expect(killed).toMatchObject({ ok: true, state: "done", result: { verdict: "APPROVE" } });
+    expect(killed).toMatchObject({ ended_at: told * 1000, elapsed_s: 60 });
+    expect(killed).not.toHaveProperty("errors");
+
+    await runDetachedVerb("start", [], true, h.deps);
+    prints(h, { ok: true, verdict: "APPROVE" }, "run2");
+    expect(await runDetachedVerb("stop", ["run2"], false, h.deps)).toBe(0);
+    expect(h.lines.at(-1)).toBe(
+      "Stopped review run2. It had finished: `qcr review status run2` shows it.",
+    );
+    expect(h.killed).toHaveLength(1);
+    expect(await runDetachedVerb("status", ["run2"], true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({ ok: true, state: "done", ended_at: h.clock.t });
+    // One that was stopped at its work has printed that it was, and is not done.
+    await runDetachedVerb("start", [], true, h.deps);
+    await runDetachedVerb("stop", ["run3"], true, h.deps);
+    expect(json(h).state).toBe("stopped");
+    prints(h, { ok: false, stopped: true, errors: ["stopped"] }, "run3");
+    expect(await runDetachedVerb("status", ["run3"], true, h.deps)).toBe(1);
+    expect(json(h).state).toBe("stopped");
+  });
+
+  // What a killed review left is not the shown run's alone: one that ran in a terminal is
+  // on no list here. MUTATION: sweep only for a run that has ended in runDetachedVerb
+  // (src/reviewdetach.ts), or only after the "no review run" refusal: this fails.
+  it("asks each time what a killed run left behind, says what is to be cleared by hand, and never fails on it", async () => {
+    let asked = 0;
+    let sweep: () => Promise<readonly string[]> = async () => ["Acme still keeps a session."];
+    const h = harness({ sweep: () => (asked++, sweep()) });
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h)).toMatchObject({
+      ok: false,
+      errors: ["no review run to report on"],
+      warnings: ["Acme still keeps a session."],
+    });
+    expect(await runDetachedVerb("status", [], false, h.deps)).toBe(1);
+    expect(h.lines.at(-1)).toBe("✗ no review run to report on\nAcme still keeps a session.");
+    sweep = async () => [];
+    await runDetachedVerb("start", [], true, h.deps);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(asked).toBe(3);
+    expect(json(h)).not.toHaveProperty("warnings");
+    // Only a look clears: a stop has its own run to end.
+    await runDetachedVerb("stop", [], true, h.deps);
+    expect(asked).toBe(3);
+    finish(h, "run1", 0, { ok: true });
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(asked).toBe(4);
+    // Nothing to say: the answer is the one it always was.
+    expect(json(h)).not.toHaveProperty("warnings");
+    sweep = async () => ["Acme still keeps a session. To delete it: acme forget"];
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({
+      ok: true,
+      state: "done",
+      warnings: ["Acme still keeps a session. To delete it: acme forget"],
+    });
+    expect(await runDetachedVerb("status", [], false, h.deps)).toBe(0);
+    expect(h.lines.at(-1)!.split("\n").at(-1)).toMatch(/To delete it: acme forget$/);
+    sweep = () => Promise.reject(new Error("no such folder"));
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h).warnings).toEqual([
+      "what an earlier run left could not be cleared: no such folder",
+    ]);
+  });
+
+  // An engine may take a minute for each session it is asked to clear.
+  // MUTATION: await `clearing` whatever the deadline is in runDetachedVerb: this never ends.
+  it("--wait gives up at its --timeout, also while what a killed run left is still being cleared", async () => {
+    const h = harness({ sweep: () => new Promise(() => {}) });
+    await runDetachedVerb("start", [], true, h.deps);
+    const wait = ["--wait", "--timeout", "1"];
+    expect(await runDetachedVerb("status", wait, true, h.deps)).toBe(3);
+    expect(json(h)).toMatchObject({ timed_out: true, state: "running" });
+    // The run is over, and only the clearing is not.
+    finish(h, "run1", 0, { ok: true });
+    expect(await runDetachedVerb("status", wait, true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({ state: "done" });
+  });
+
+  // MUTATION: drop the second `clear` in runDetachedVerb: what the run left, which was
+  // still going at the first look, stays until somebody asks again.
+  it("a run that is killed during the wait is cleared up after too", async () => {
+    let asked = 0;
+    const h = harness({
+      sweep: async () => (++asked === 1 ? [] : ["Acme still keeps a session."]),
+    });
+    await runDetachedVerb("start", [], true, h.deps);
+    h.deps.sleep = async (ms) => {
+      h.clock.t += ms;
+      h.live.clear();
+    };
+    expect(await runDetachedVerb("status", ["--wait"], true, h.deps)).toBe(1);
+    expect(asked).toBe(2);
+    expect(json(h)).toMatchObject({
+      state: "failed",
+      warnings: ["Acme still keeps a session."],
+    });
+  });
+
+  // MUTATION: drop the last `observe` in runDetachedVerb: a run that ended meanwhile is
+  // said to be running.
+  it("tells how the run is after the clearing, not before it", async () => {
+    const h = harness({
+      sweep: async () => {
+        await Promise.resolve();
+        finish(h, "run1", 0, { ok: true });
+        return [];
+      },
+    });
+    await runDetachedVerb("start", [], true, h.deps);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({ state: "done", exit_code: 0 });
   });
 
   it("exits 3 when --wait times out", async () => {
@@ -618,6 +785,13 @@ describe("stop", () => {
 });
 
 describe("a pid the system reused", () => {
+  /** A `ps` first on PATH that prints `text`, as the shell reads it. */
+  function fakePs(text: string): void {
+    const bin = mkdtempSync(join(tmp, "ps-bin-"));
+    writeFileSync(join(bin, "ps"), `#!/bin/sh\necho ${text}\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${bin}:${process.env["PATH"]}`);
+  }
+
   // MUTATION: drop `run.pid_start` from runIsAlive's alive call — the process
   // now holding the dead driver's pid reads as the driver, status says
   // running, stop signals that process's group, and this fails.
@@ -665,6 +839,55 @@ describe("a pid the system reused", () => {
     expect(processAlive(process.pid, `${start}-other`)).toBe(false);
     expect(processStart(2 ** 22 + 7)).toBeNull();
     expect(processAlive(2 ** 22 + 7)).toBe(false);
+  });
+
+  // Elsewhere than on Linux `ps` tells it, in the language and time zone of whoever asks:
+  // a terminal and an app started without either must read one text of one process, or
+  // the second takes the first one's review for dead and clears it away.
+  // MUTATION: leave LC_ALL or TZ out of the `env` of `ps` in processStart: this fails.
+  it("asks `ps` in one language and one time zone, whatever the caller's are", () => {
+    expect(processStart(process.pid, "darwin")).toMatch(/\d\d:\d\d:\d\d/);
+    fakePs('"$LC_ALL $TZ"');
+    vi.stubEnv("LC_ALL", "pl_PL.UTF-8");
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    try {
+      // as `ps` printed it, and that it is in UTC
+      expect(processStart(process.pid, "darwin")).toBe("C UTC UTC");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  // A review may be going while qcr is updated, and its record then has the text `ps` gave
+  // the older release, in the language and zone of the terminal it was started from.
+  // MUTATION: compare the two texts alone in processAlive: status calls the living review
+  // failed, stop refuses it, a second one is paid for beside it, and this fails.
+  it("knows a living process by the start an older release recorded on macOS", () => {
+    fakePs('"Thu Dec 24 14:25:16 2026"');
+    try {
+      const alive = (start: string): boolean => processAlive(process.pid, start, "darwin");
+      expect(alive(processStart(process.pid, "darwin")!)).toBe(true);
+      for (const older of [
+        "Thu Dec 24 14:25:16 2026",
+        "Do. 24 Dez. 15:25:16 2026",
+        "czw. 24 gru 15.25.16 2026",
+        "Thu 24 Dec 19:55:16 2026",
+        "Fri Dec 25 03:10:16 2026",
+        // its time cannot be read, which proves nothing
+        "2026年12月24日 15時25分16秒",
+      ])
+        expect(alive(older), older).toBe(true);
+      // A later process with the same pid is told from it by the minute within the quarter
+      // hour and the second: nearly always, and in a record of this release always.
+      for (const other of [
+        "Thu Dec 24 14:25:17 2026",
+        "Thu Dec 24 14:26:16 2026",
+        "Thu Dec 24 14:40:16 2026 UTC",
+      ])
+        expect(alive(other), other).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("reads the start time of a /proc stat line, whatever its command name holds", () => {
@@ -767,6 +990,45 @@ describe("identifyTarget", () => {
     expect(identifyTarget(["--profile", "5"], repo)).toEqual(b);
     // MUTATION: drop `[--profile NAME]` from DETACHED_USAGE — this fails.
     expect(DETACHED_USAGE).toContain("[--state-machines] [--profile NAME]");
+  });
+
+  // The key is the review's own resolution (`confirmLocked`), so a target the start
+  // reads another way than the run does is refused as one that moved.
+  // MUTATION: leave `head` out of the resolveBranch call in identifyTarget: the named
+  // branch is claimed as the one checked out, and this fails.
+  it("a named branch is claimed as itself, and a branch with its uncommitted changes as that branch", () => {
+    const repo = join(tmp, "repo-named");
+    mkdirSync(repo);
+    const g = (...a: string[]): void => {
+      execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e.x", ...a], { cwd: repo });
+    };
+    g("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "a"), "1\n");
+    g("add", "-A");
+    g("commit", "-q", "-m", "base");
+    for (const branch of ["feature", "other"]) {
+      g("checkout", "-q", "-b", branch, "main");
+      writeFileSync(join(repo, "a"), `${branch}\n`);
+      g("commit", "-q", "-am", branch);
+    }
+    const here = identifyTarget([], repo);
+    const named = identifyTarget(["--branch", "feature"], repo);
+    expect(here.ok && named.ok).toBe(true);
+    if (!here.ok || !named.ok) return;
+    expect(here.label).toMatch(/^other against /);
+    expect(named.label).toMatch(/^feature against /);
+    expect(named.key).not.toBe(here.key);
+    expect(identifyTarget(["--branch", "other"], repo)).toEqual(here);
+    writeFileSync(join(repo, "a"), "not committed\n");
+    const both = identifyTarget(["--with-uncommitted"], repo);
+    // The same branch under review twice at once would be two reviews of one thing.
+    expect(both).toEqual({
+      ok: true,
+      key: here.key,
+      label: `${here.label}, with its uncommitted changes`,
+    });
+    const none = identifyTarget(["--branch", "nobodys"], repo);
+    expect(none.ok).toBe(false);
   });
 });
 
@@ -905,6 +1167,27 @@ describe("runDetachedChild", () => {
     });
     expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8")).code).toBe(1);
     expect(readFileSync(join(dir, "output.jsonl"), "utf8")).toContain("boom");
+  });
+
+  // With `--to terminal` the review's text comes before its JSON, and the text quotes code.
+  // MUTATION: look for a line with `ok: true` anywhere in the output in reviewdetach.ts
+  // `lastPrinted`: a review that failed is done by the word of the code it read.
+  it("a line the reviewed code wrote is never the result", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const dir = join(h.deps.home, "runs", "run1");
+    await runDetachedChild({
+      dir,
+      key: "k",
+      run: async (out) => {
+        out('The review is partial. The code prints:\n{"ok":true}');
+        out(JSON.stringify({ ok: false, partial: true }));
+        throw new Error("boom");
+      },
+    });
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h)).toMatchObject({ state: "failed", exit_code: 1 });
+    expect(json(h).result.errors[0]).toMatch(/boom/);
   });
 
   it("keeps a heartbeat file while the run lasts, for the watchdog to read", async () => {
