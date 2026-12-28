@@ -52,13 +52,19 @@
 // pure and next door (../modelroute.ts). A session spec with no model runs
 // on that route, and a spec that names a provider with no credential moves by
 // the one rule there.
+//
+// A host whose sessions are not pi's (sessionhost.ts) still hands its model pi's
+// tools, behind the same fence, and keeps pi's session record. What it needs of
+// pi for that is here as functions of their own: `sessionTools`, `hostFence`,
+// `runTool` and `openSessionLog`. PiHost uses the first two itself, so there is
+// one set of tools and one fence, whatever runs the session.
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
 import { reviewAuthContext } from "./authcontext.js";
 import { createRequire } from "node:module";
 import { dirname, join, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { validateToolArguments, type Api, type Model } from "@earendil-works/pi-ai";
 import {
   type AgentSession,
   type CreateAgentSessionOptions,
@@ -100,7 +106,7 @@ import { keyOnlyCredentials } from "./auth.js";
 import { withinPriceStep } from "../pricestep.js";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../pibuiltins.js";
 import { DEFAULT_TOOLS } from "../pidefaulttools.js";
-import type { AgentsFile } from "./port.js";
+import { RuntimeUnsupportedError, type AgentsFile } from "./port.js";
 import {
   FENCED_TOOLS,
   createToolFence,
@@ -514,6 +520,10 @@ export interface HostSessionSpec {
   sessionManager?: SessionManager;
   /** Called for every extension error pi reports instead of throwing. */
   onExtensionError?: (error: ExtensionError) => void;
+  /** The dollar cap of the run this session leads. PiHost ignores it (the turn's
+   * budget holds it); a host that holds caps itself must know it before the
+   * first lens starts. */
+  capUsd?: number;
 }
 
 export { DEFAULT_TOOLS };
@@ -674,6 +684,218 @@ function sessionManagerFor(spec: HostSessionSpec): SessionManager {
   return SessionManager.inMemory(spec.cwd, { id: spec.sessionId ?? randomUUID() });
 }
 
+// ---- pi's tools and session record, for any host ---------------------------------
+
+/** What a session's own tools are built from. */
+export interface SessionToolsOptions {
+  /** Where the tools work: relative paths, and the bash commands' folder. */
+  cwd: string;
+  /** The environment the model's bash may draw from; nothing else is read. */
+  env: Readonly<Record<string, string | undefined>>;
+  /** The session's tool allowlist: which of the file tools are built. */
+  names: readonly string[];
+  /** What the file tools are kept out of. Null: no file tool is built here (pi
+   * then uses its own, unfenced ones). */
+  fence: ToolFence | null;
+  bashEnv?: BashEnvOptions;
+  /** `PiHostOptions.homeDir`. */
+  homeDir?: string;
+  /** `PiHostOptions.hostPi`. */
+  hostPi?: boolean;
+  /** `PiHostOptions.toolUid`. */
+  toolUid?: ToolIds;
+  /** `PiHostOptions.setprivBin`. */
+  setprivBin?: string;
+  /** `HostSessionSpec.inheritFds`. */
+  inheritFds?: readonly number[];
+}
+
+/** The file tools of the allowlist, behind the fence. None when there is no fence. */
+async function fileTools(o: SessionToolsOptions): Promise<ToolDefinition[]> {
+  const { cwd, fence } = o;
+  if (fence === null) return [];
+  const ops = fencedOperations(fence, o.hostPi === true ? null : await loadImageSniffer());
+  const make: Record<(typeof FENCED_TOOLS)[number], () => unknown> = {
+    read: () => createReadToolDefinition(cwd, { operations: ops.read }),
+    grep: () => createGrepToolDefinition(cwd, { operations: ops.grep }),
+    find: () => createFindToolDefinition(cwd),
+    ls: () => createLsToolDefinition(cwd, { operations: ops.ls }),
+    edit: () => createEditToolDefinition(cwd, { operations: ops.edit }),
+    write: () => createWriteToolDefinition(cwd, { operations: ops.write }),
+  };
+  return FENCED_TOOLS.filter((n) => o.names.includes(n)).map((n) =>
+    guardedTool(make[n]() as ToolDefinition, fence, cwd, o.homeDir),
+  );
+}
+
+/** bash, then the fenced file tools of `names`: what makeSession hands pi. bash
+ * is built whether or not `names` has it, as pi holds the allowlist over all it
+ * is handed: a host that serves these itself serves none that is not in `names`. */
+export async function sessionTools(o: SessionToolsOptions): Promise<ToolDefinition[]> {
+  // The model's bash: its environment from the allowlist, and, where the host
+  // has a tool uid, its command run as that uid (tooluid.ts).
+  const bash = createBashToolDefinition(o.cwd, {
+    spawnHook: (ctx) => ({
+      command: ctx.command,
+      cwd: ctx.cwd,
+      env: buildBashEnv(o.env, ctx.env, o.bashEnv),
+    }),
+    ...(o.toolUid
+      ? { operations: isolatedBashOperations(o.toolUid, o.setprivBin, o.inheritFds) }
+      : o.inheritFds?.length
+        ? { operations: inheritingBashOperations(o.inheritFds) }
+        : {}),
+  });
+  return [bash as unknown as ToolDefinition, ...(await fileTools(o))];
+}
+
+/** The fence a host has when it is given none (`PiHostOptions.fence`): the fixed
+ * paths, the host's agent dir, the home's pi dir, the login sources and
+ * credentials this process's env names, and `fenceDirs`. */
+export function hostFence(o: {
+  agentDir: string;
+  homeDir?: string;
+  fenceDirs?: readonly string[];
+}): ToolFence {
+  return createToolFence({
+    protectedWrite: isProtectedWriteTarget,
+    dirs: [
+      o.agentDir,
+      ...(o.homeDir !== undefined ? [join(o.homeDir, ".pi")] : []),
+      ...loginSourceDirs(process.env),
+      ...credentialPaths(process.env),
+      ...(o.fenceDirs ?? []),
+    ],
+  });
+}
+
+/** What a tool call gave: pi's result, less what only pi's own loop reads. */
+export interface ToolResult {
+  content: { type: string; text?: string; data?: string; mimeType?: string }[];
+  details?: unknown;
+  isError: boolean;
+}
+
+const failedCall = (e: unknown): ToolResult => ({
+  content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
+  isError: true,
+});
+
+/**
+ * Run one definition as pi's loop does: prepareArguments, validation, `before`,
+ * execute. Never throws: an aborted signal, a refusal, bad arguments or a throw
+ * is a result with isError, in pi's own words (the model reads them).
+ *
+ * `before` stands for the session's `tool_call` handlers. It is given the
+ * validated arguments, the very object the tool then runs on, so what a handler
+ * changes in them holds, as in pi. One that throws refuses the call.
+ *
+ * `execute` gets no context: the definitions hold their own cwd, and pi's bash
+ * reads a session manager from any context it is given.
+ *
+ * The order and the words are those of pi-agent-core's agent-loop.js
+ * (prepareToolCall, executePreparedToolCall). tests/session-host.test.ts gives the
+ * same calls to a real pi session and compares, so a pi that moves them fails there.
+ */
+export async function runTool(
+  tool: ToolDefinition,
+  call: { id: string; args: unknown },
+  o: {
+    signal: AbortSignal;
+    before?: (
+      args: Record<string, unknown>,
+    ) => Promise<{ block: true; reason?: string } | undefined>;
+    onUpdate?: (partial: unknown) => void;
+  },
+): Promise<ToolResult> {
+  const aborted = (): ToolResult => failedCall("Operation aborted");
+  if (o.signal.aborted) return aborted();
+  // Updates end with the call: one that comes later belongs to no running call.
+  let running = true;
+  try {
+    const given = call.args ?? {};
+    const args = validateToolArguments(tool, {
+      type: "toolCall",
+      id: call.id,
+      name: tool.name,
+      arguments: (tool.prepareArguments ? tool.prepareArguments(given) : given) as Record<
+        string,
+        never
+      >,
+    }) as Record<string, unknown>;
+    const refused = await o.before?.(args);
+    if (o.signal.aborted) return aborted();
+    if (refused?.block) return failedCall(refused.reason || "Tool execution was blocked");
+    const result = await tool.execute(
+      call.id,
+      args,
+      o.signal,
+      (partial) => {
+        if (!running) return;
+        try {
+          o.onUpdate?.(partial);
+        } catch {
+          // A listener's failure is not the tool's, and pi's bash sends updates
+          // from a timer, where a throw would end the process.
+        }
+      },
+      undefined as never,
+    );
+    return {
+      content: result.content ?? [],
+      ...(result.details !== undefined ? { details: result.details } : {}),
+      isError: result.isError === true,
+    };
+  } catch (e) {
+    return failedCall(e);
+  } finally {
+    running = false;
+  }
+}
+
+/** pi's session record, for a host whose sessions are not pi's: the same file,
+ * at the same place and under the same id, so what reads a pi session reads it. */
+export interface SessionLog {
+  readonly id: string;
+  /** Undefined until pi writes it, with the first user or assistant message, and
+   * for a session that is not kept. */
+  readonly file: string | undefined;
+  /** The session header, as it leads the file and the event stream. */
+  header(): unknown;
+  /** Every message appended so far, in order. */
+  messages(): readonly unknown[];
+  /** Append one message, in pi's shape. */
+  append(message: unknown): void;
+}
+
+/** Open the record of a new session where `spec` keeps pi's (`persist`,
+ * `sessionId`: sessionManagerFor's rules). Reopening an old one is refused: its
+ * messages are here, but the conversation is the other harness's to continue. */
+export function openSessionLog(
+  spec: Pick<HostSessionSpec, "cwd" | "persist" | "sessionId">,
+): SessionLog {
+  if (spec.persist !== undefined && "resumeFile" in spec.persist)
+    throw new RuntimeUnsupportedError("resuming a session file on a host that is not pi's");
+  const manager = sessionManagerFor({
+    cwd: spec.cwd,
+    env: {},
+    ...(spec.persist !== undefined ? { persist: spec.persist } : {}),
+    ...(spec.sessionId !== undefined ? { sessionId: spec.sessionId } : {}),
+  });
+  return {
+    id: manager.getSessionId(),
+    get file() {
+      const file = manager.getSessionFile();
+      return file !== undefined && existsSync(file) ? file : undefined;
+    },
+    header: () => manager.getHeader(),
+    messages: () => manager.getEntries().flatMap((e) => (e.type === "message" ? [e.message] : [])),
+    append: (message) => {
+      manager.appendMessage(message as Parameters<SessionManager["appendMessage"]>[0]);
+    },
+  };
+}
+
 export class PiHost {
   readonly agentDir: string;
   readonly modelRuntime: ModelRuntime;
@@ -700,20 +922,7 @@ export class PiHost {
     this.modelRuntime = modelRuntime;
     this.dispatcher = dispatcher;
     this.httpIdleTimeoutMs = httpIdleTimeoutMs;
-    this.fence =
-      options.fence === false
-        ? null
-        : (options.fence ??
-          createToolFence({
-            protectedWrite: isProtectedWriteTarget,
-            dirs: [
-              options.agentDir,
-              ...(options.homeDir !== undefined ? [join(options.homeDir, ".pi")] : []),
-              ...loginSourceDirs(process.env),
-              ...credentialPaths(process.env),
-              ...(options.fenceDirs ?? []),
-            ],
-          }));
+    this.fence = options.fence === false ? null : (options.fence ?? hostFence(options));
   }
 
   static async create(options: PiHostOptions): Promise<PiHost> {
@@ -886,27 +1095,6 @@ export class PiHost {
     );
   }
 
-  /** The file tools of the allowlist, behind the fence. None when there is no fence. */
-  private async fileTools(cwd: string, names: readonly string[]): Promise<ToolDefinition[]> {
-    const fence = this.fence;
-    if (fence === null) return [];
-    const ops = fencedOperations(
-      fence,
-      this.options.hostPi === true ? null : await loadImageSniffer(),
-    );
-    const make: Record<(typeof FENCED_TOOLS)[number], () => unknown> = {
-      read: () => createReadToolDefinition(cwd, { operations: ops.read }),
-      grep: () => createGrepToolDefinition(cwd, { operations: ops.grep }),
-      find: () => createFindToolDefinition(cwd),
-      ls: () => createLsToolDefinition(cwd, { operations: ops.ls }),
-      edit: () => createEditToolDefinition(cwd, { operations: ops.edit }),
-      write: () => createWriteToolDefinition(cwd, { operations: ops.write }),
-    };
-    return FENCED_TOOLS.filter((n) => names.includes(n)).map((n) =>
-      guardedTool(make[n]() as ToolDefinition, fence, cwd, this.options.homeDir),
-    );
-  }
-
   /**
    * One isolated, extension-bound session. The caller owns it: dispose it, or
    * dispose the host to dispose every session it made.
@@ -926,27 +1114,19 @@ export class PiHost {
       agentsFiles: spec.agentsFiles ?? this.options.agentsFiles ?? [],
     });
     await resourceLoader.reload();
-    // The model's bash: its environment from the allowlist, and, where the host
-    // has a tool uid, its command run as that uid (tooluid.ts).
-    const bash = createBashToolDefinition(spec.cwd, {
-      spawnHook: (ctx) => ({
-        command: ctx.command,
-        cwd: ctx.cwd,
-        env: buildBashEnv(spec.env, ctx.env, spec.bashEnv),
-      }),
-      ...(this.options.toolUid
-        ? {
-            operations: isolatedBashOperations(
-              this.options.toolUid,
-              this.options.setprivBin,
-              spec.inheritFds,
-            ),
-          }
-        : spec.inheritFds?.length
-          ? { operations: inheritingBashOperations(spec.inheritFds) }
-          : {}),
+    const { homeDir, hostPi, toolUid, setprivBin } = this.options;
+    const own = await sessionTools({
+      cwd: spec.cwd,
+      env: spec.env,
+      names: tools,
+      fence: this.fence,
+      ...(spec.bashEnv ? { bashEnv: spec.bashEnv } : {}),
+      ...(homeDir !== undefined ? { homeDir } : {}),
+      ...(hostPi !== undefined ? { hostPi } : {}),
+      ...(toolUid ? { toolUid } : {}),
+      ...(setprivBin !== undefined ? { setprivBin } : {}),
+      ...(spec.inheritFds ? { inheritFds: spec.inheritFds } : {}),
     });
-    const files = await this.fileTools(spec.cwd, tools);
     const { session } = await createAgentSession({
       cwd: spec.cwd,
       agentDir: this.agentDir,
@@ -959,7 +1139,7 @@ export class PiHost {
       sessionManager,
       settingsManager,
       tools,
-      customTools: [bash as unknown as ToolDefinition, ...files, ...(spec.customTools ?? [])],
+      customTools: [...own, ...(spec.customTools ?? [])],
     });
     try {
       await session.bindExtensions({ onError: spec.onExtensionError });

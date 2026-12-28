@@ -1,5 +1,5 @@
-// runLens: one lens pass as an in-process SDK session, the engine's replacement
-// for a native `subagent` child process.
+// runLens: one lens pass as a session of a host (../sessionhost.ts), the engine's
+// replacement for a native `subagent` child process.
 //
 // What a pass is, by construction:
 //   - A leaf. It gets the tools its agent file lists, the bash-guard factory
@@ -9,16 +9,17 @@
 //     customTools and refuses an agent file that names one (include.ts checks
 //     the same at build time). The runner cannot be asked to nest.
 //   - Capped. A Permits port bounds the passes in flight: one WeightedSemaphore
-//     per PiHost on a one-shot route, the daemon's central broker in a bot worker
+//     per host on a one-shot route, the daemon's central broker in a bot worker
 //    . A pass holds its permit from before its session exists until the
 //     session is read and disposed, retry included.
-//   - Isolated. The session comes from PiHost.makeSession (the fence: no
-//     other module builds an SDK session), in memory unless `sessionsDir` keeps
-//     its JSONL, under an id of its own, so
-//     disposing one pass never cuts a sibling's provider socket (canary 1).
-//     Its system prompt is pi's base plus the agent's body appended, and the
-//     context files ride as data; the pass reads the same bytes a native child
-//     reads (tests/lens-prompt-parity.test.ts).
+//   - Isolated. The session comes from the host's makeSession (the fence: the
+//     runner builds none itself), in memory unless `sessionsDir` keeps its
+//     JSONL, under an id of its own, so disposing one pass never cuts a
+//     sibling's provider socket (canary 1).
+//     The agent's body is handed over to be appended to the system prompt, and
+//     the context files ride as data. On pi's host the body follows pi's base
+//     prompt, and the pass reads the same bytes a native child reads
+//     (tests/lens-prompt-parity.test.ts); another host has no base of pi's.
 //   - Cache-grouped, when asked (config.cache). The passes of one group, per
 //     model, tool list and thinking level (cacheGroupKey: the declared tools
 //     are part of the cached prefix, and the provider keeps a cache per
@@ -42,8 +43,10 @@
 //     pack file its task names.
 //   - Staggered. Sessions are created sessionGapMs apart, per host: building a
 //     wave at once blocks the event loop for seconds (docs/cpu-gate.md, finding 4).
-//   - Bounded in time. With a deadline, an attempt the timer ends is aborted,
-//     and the pass gets one more attempt under a fresh deadline. That attempt
+//   - Bounded in time. A pass's time begins once the host can start it
+//     (SessionHost lensReady). With a deadline, an attempt the timer ends is aborted,
+//     and the pass gets one more attempt under a fresh deadline (on a host that hands
+//     out a limit, a wait for that attempt's part counts in it). That attempt
 //     continues the SAME session, which is told its time is up and asked to
 //     report what it has (deadline.ts PASS_REPORT_MESSAGE): what the pass read
 //     is not read again. It starts on a fresh session only when the first
@@ -53,7 +56,7 @@
 //     disposed once.
 //   - On the host's route, unless its agent names a model. An agent file with
 //     no `model:` (an unpinned tier's) runs on the model the host resolved for
-//     the run (PiHost.route): asked once per runner, that model's spec keys the
+//     the run (its `route`): asked once per runner, that model's spec keys the
 //     pass's cache group (with its tools) and is the model it reports, and the
 //     session is made with no model of its own. A host with no route fails the
 //     pass with the reason.
@@ -68,11 +71,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { moveToCredentialed, refusalText, splitProvider } from "../../modelroute.js";
 import { THINKING_LEVELS } from "../../reviewconfig.js";
-import type {
-  AgentSession,
-  ExtensionError,
-  ExtensionFactory,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionError, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
   isLensTool,
   ledgerLineOf,
@@ -90,8 +89,10 @@ import {
   type ProgressTransition,
 } from "../../round-progress.js";
 import type { LiveSink } from "../../live/writer.js";
-import type { BashEnvOptions, HostSessionSpec, PiHost } from "../pisdk.js";
+import { isUnpricedUsage, usedTokens } from "../../pricing.js";
+import type { BashEnvOptions, HostSessionSpec } from "../pisdk.js";
 import type { AgentsFile } from "../port.js";
+import type { HostSession, SessionHost } from "../sessionhost.js";
 import {
   CacheGroups,
   WARMUP_REPLY_TASK,
@@ -147,7 +148,7 @@ export interface LensCacheConfig {
 export const DEFAULT_SESSION_GAP_MS = 25;
 
 export interface LensRunConfig {
-  host: PiHost;
+  host: SessionHost;
   /** The cap on passes in flight for this host. The first runner on a host sets
    * it; a later runner on the same host must ask for the same number. Unused when
    * `permitPort` is given. */
@@ -235,10 +236,10 @@ export interface LensRunner {
   liveSessions(): number;
 }
 
-const semaphores = new WeakMap<PiHost, WeightedSemaphore>();
+const semaphores = new WeakMap<SessionHost, WeightedSemaphore>();
 
 /** The host's one lens cap, created on first use. */
-export function lensSemaphoreFor(host: PiHost, permits: number): WeightedSemaphore {
+export function lensSemaphoreFor(host: SessionHost, permits: number): WeightedSemaphore {
   const held = semaphores.get(host);
   if (held === undefined) {
     const made = new WeightedSemaphore(permits);
@@ -252,11 +253,15 @@ export function lensSemaphoreFor(host: PiHost, permits: number): WeightedSemapho
   return held;
 }
 
-const creationClocks = new WeakMap<PiHost, { nextFree: number }>();
+const creationClocks = new WeakMap<SessionHost, { nextFree: number }>();
 
 /** Wait for this host's next session-creation slot, `gapMs` after the last one
  * handed out. Slots are spaced on the real clock, never the injected one. */
-async function awaitCreationSlot(host: PiHost, gapMs: number, signal?: AbortSignal): Promise<void> {
+async function awaitCreationSlot(
+  host: SessionHost,
+  gapMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
   if (gapMs <= 0) return;
   let clock = creationClocks.get(host);
   if (clock === undefined) {
@@ -310,12 +315,26 @@ function failedRun(
 
 const ZERO_USAGE: LensUsage = { input: 0, output: 0, cacheRead: 0, cost: 0 };
 
-const addUsage = (a: LensUsage, b: LensUsage): LensUsage => ({
+/** What was spent, while the pass adds it up. `cost` null: not known. */
+interface Spend extends Omit<LensUsage, "cost"> {
+  cost: number | null;
+}
+
+/** Two sessions' spend as one pass's. With one side's cost unknown the sum is
+ * unknown: what the other side cost would read as the price of the whole pass. */
+const addUsage = (a: Spend, b: Spend): Spend => ({
   input: a.input + b.input,
   output: a.output + b.output,
   cacheRead: a.cacheRead + b.cacheRead,
-  cost: a.cost + b.cost,
+  cost: a.cost === null || b.cost === null ? null : a.cost + b.cost,
 });
+
+/** A spend as the pass's result and ledger line carry it. There "no price" is a
+ * cost of 0 beside tokens (pricing.ts `isUnpricedUsage`), and a cost of 0 without
+ * any says that nothing was spent. So where the cost is unknown and no token was
+ * told of either, one is written: the pass would read as free without it. */
+const usageOf = (s: Spend): LensUsage =>
+  s.cost !== null ? { ...s, cost: s.cost } : { ...s, input: usedTokens(s) ? s.input : 1, cost: 0 };
 
 /** What one attempt left behind once its session was read. */
 interface Reading {
@@ -331,7 +350,7 @@ interface Reading {
 /** A session of a pass and what is attached to it, from the moment the host
  * made it until the pass closes it. */
 interface OpenSession {
-  session: AgentSession;
+  session: HostSession;
   sessionId: string;
   /** Counted among the runner's live sessions. */
   entered: boolean;
@@ -383,9 +402,9 @@ function firstTurnOf(messages: readonly LensMessage[]): LensFirstTurn | undefine
   return undefined;
 }
 
-function readSession(session: AgentSession): {
+function readSession(session: HostSession): {
   reading: Omit<Reading, "failure">;
-  usage: LensUsage;
+  usage: Spend;
   turn1: LensFirstTurn | undefined;
 } {
   // The system message carries the whole prompt; a native child's stream never
@@ -399,7 +418,8 @@ function readSession(session: AgentSession): {
       last = messages[i];
       break;
     }
-  const stats = session.getSessionStats();
+  const { tokens, cost } = session.getSessionStats();
+  const told = { input: tokens.input, output: tokens.output, cacheRead: tokens.cacheRead, cost };
   const str = (v: unknown): string | undefined =>
     typeof v === "string" && v !== "" ? v : undefined;
   return {
@@ -410,12 +430,7 @@ function readSession(session: AgentSession): {
       stopReason: str(last?.["stopReason"]),
       errorMessage: str(last?.["errorMessage"]),
     },
-    usage: {
-      input: stats.tokens.input,
-      output: stats.tokens.output,
-      cacheRead: stats.tokens.cacheRead,
-      cost: stats.cost,
-    },
+    usage: { ...told, cost: isUnpricedUsage(told) ? null : cost },
     turn1: firstTurnOf(messages),
   };
 }
@@ -720,14 +735,14 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
     on: PassModel,
     lease: CacheLease,
     pack: string,
-    keep: (s: AgentSession) => void,
+    keep: (s: HostSession) => void,
     hardStopMs: number,
   ): Promise<void> {
     const id = newId();
     const startedAt = now();
     const stop = AbortSignal.timeout(hardStopMs);
-    let spent = ZERO_USAGE;
-    let session: AgentSession | undefined;
+    let spent: Spend = ZERO_USAGE;
+    let session: HostSession | undefined;
     let failure: string | undefined;
     let unexpected = false;
     let sent: PrefixDigest | undefined;
@@ -824,7 +839,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
       {
         agent: "warmup",
         model: reported(agent, on),
-        usage: spent,
+        usage: usageOf(spent),
         messages: [],
         exitCode: failure === undefined ? 0 : 1,
         ...(failure !== undefined ? { stopReason: "error", errorMessage: failure } : {}),
@@ -890,10 +905,10 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
     pack: string | undefined,
     activity: LensActivityTracker,
   ): Promise<LensRun> {
-    let spent = ZERO_USAGE;
+    let spent: Spend = ZERO_USAGE;
     const thinking = agent.thinking;
     const fail = (errorMessage: string, extra: Partial<LensResult> = {}): LensRun =>
-      failedRun(id, agent.name, reported(agent, on), spent, errorMessage, extra);
+      failedRun(id, agent.name, reported(agent, on), usageOf(spent), errorMessage, extra);
     // The provider error pi is retrying, across both attempts: a timeout
     // while it retries names it (`passTimeoutMessage`).
     const providerRetry = new ProviderRetryWatch();
@@ -915,7 +930,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
 
     /** Dispose a finished session: now, or with its cache group, which shares
      * its id and so its transports. */
-    const retire = (s: AgentSession): void => {
+    const retire = (s: HostSession): void => {
       if (lease !== undefined) lease.keep(s);
       else s.dispose();
     };
@@ -1012,7 +1027,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
      * `signal` aborts. Resolves once the turn has settled, so the session is
      * idle again: with undefined, or with the reason the prompt threw. */
     const turnOf = async (
-      s: AgentSession,
+      s: HostSession,
       text: string,
       signal: AbortSignal,
     ): Promise<string | undefined> => {
@@ -1111,8 +1126,11 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
     };
 
     let outcome: Reading | "timed_out";
+    let giveBack: (() => void) | undefined;
     try {
       if (lease !== undefined) await groupReady(agent, on, lease, pack, request.signal);
+      if (config.host.lensReady !== undefined)
+        giveBack = await config.host.lensReady(request.signal);
       request.signal?.throwIfAborted();
       outcome =
         config.deadlineMs !== undefined
@@ -1125,6 +1143,8 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
       kept.session = undefined;
       if (request.signal?.aborted) return fail("lens aborted", { stopReason: "aborted" });
       return fail(`lens session failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      giveBack?.();
     }
     if (outcome === "timed_out")
       return fail(
@@ -1141,7 +1161,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
         id,
         agent: agent.name,
         model: outcome.model ?? reported(agent, on),
-        usage: spent,
+        usage: usageOf(spent),
         messages: outcome.messages,
         exitCode: bad ? 1 : 0,
         ...(stopReason !== undefined ? { stopReason } : {}),

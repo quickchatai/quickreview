@@ -73,6 +73,8 @@ export class TurnBudget {
   private readonly release: () => void;
   private reason: BudgetReason | null = null;
   private over = false;
+  /** `count` was used: the sum may be past the cap with nothing to stop. */
+  private counted = false;
   private stopping: Promise<void> | null = null;
   private readonly ended: Promise<void>;
   private markEnded: () => void = () => {};
@@ -93,8 +95,22 @@ export class TurnBudget {
    * is reached the turn is stopped. With no cap nothing is metered. */
   observe(event: string | SessionEvent): void {
     if (this.opts.capUsd === undefined || this.reason !== null || this.over) return;
+    const added = this.meter.add(typeof event === "string" ? event : JSON.stringify(event));
+    // What was only counted may be past the cap already: then the event that adds
+    // to it stops the turn, not whichever comes next.
+    if (this.meter.totalUsd >= this.opts.capUsd && (added > 0 || !this.counted)) this.trip("cap");
+  }
+
+  /** Count an event's price and never stop for it: a session that holds its cap
+   * itself (sessionhost.ts `OwnCap`) tells what a turn cost when it is over, and
+   * stopping it then would only throw the answer away. A price told after a trip
+   * still counts, since that session prices the turn as it is being stopped.
+   * What is counted here does count for `observe`: a lens pass that takes the
+   * sum to the cap stops the turn. With no cap nothing is metered. */
+  count(event: string | SessionEvent): void {
+    if (this.opts.capUsd === undefined || this.over) return;
+    this.counted = true;
     this.meter.add(typeof event === "string" ? event : JSON.stringify(event));
-    if (this.meter.totalUsd >= this.opts.capUsd) this.trip("cap");
   }
 
   /** What the turn has spent, as far as the stream has said (0 with no cap).

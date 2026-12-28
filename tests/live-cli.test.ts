@@ -524,6 +524,12 @@ describe("renderLiveEvent — the transcript reads as the assistant wrote it", (
     expect(end({ input: 900, output: 40, cache_read: 0, cost_usd: 0.0123 })).toEqual([
       "10:00:00  assistant stop · $0.0123",
     ]);
+    // Nobody knows what it cost, with tokens told or without; or it did not say.
+    // MUTATION: decide by the tokens alone in `spend`: the first reads $0.0000.
+    expect(end({ input: 0, output: 0, cache_read: 0, cost_usd: null })).toEqual([
+      "10:00:00  assistant stop · cost unknown",
+    ]);
+    expect(end({ input: 900, output: 40, cache_read: 0 })).toEqual(["10:00:00  assistant stop"]);
     // No tokens, no spend: a zero that is a real zero.
     expect(end({ input: 0, output: 0, cache_read: 0, cost_usd: 0 })).toEqual([
       "10:00:00  assistant stop · $0.0000",

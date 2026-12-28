@@ -79,6 +79,7 @@ import {
 } from "../src/engine/lens/tool.js";
 import { LensWave } from "../src/engine/lens/wave.js";
 import { PiHost, type PiHostOptions } from "../src/engine/pisdk.js";
+import type { SessionHost } from "../src/engine/sessionhost.js";
 import { listPrice } from "../src/modelpick.js";
 import type { ModelRoute, SkippedLogin } from "../src/modelroute.js";
 import { reviewerStubFile } from "../src/reviewerstub.js";
@@ -186,7 +187,7 @@ function lensLedgerPath(
  * (`registry`; omitted: `lensAgentsDir`). */
 export function lensRunConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
-  host: PiHost,
+  host: SessionHost,
   cwd: string,
   registry?: AgentRegistry,
 ): LensRunConfig {

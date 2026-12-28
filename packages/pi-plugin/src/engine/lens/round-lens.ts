@@ -3,14 +3,14 @@
 // from the same env names the native tool reads (`QCR_SUBAGENT_*`), so one
 // config drives either tool. A route that hosts a round on the SDK with
 // `[pi] lens_runtime = "engine"` passes this as its `lens` (src/engine/
-// reviewsdk.ts); the passes run on the same PiHost as the main session.
+// reviewsdk.ts); the passes run on the same host as the main session.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { lensRunConfigFromEnv } from "../../../extensions/lens.js";
 import { CONTEXT_PACK_FILE } from "../../contextpack.js";
-import type { PiHost } from "../pisdk.js";
 import type { SessionSpec } from "../port.js";
 import { BASH_ENV_ALLOW } from "../roundsdk.js";
+import type { SessionHost } from "../sessionhost.js";
 import { SCOPE_ENV } from "./env.js";
 import { engineLensTools, type EngineLensTools } from "./engine-tools.js";
 import { loadBuiltAgents } from "./registry.js";
@@ -59,7 +59,7 @@ export function withRoundPack(
  * pass's bash draws from the same names as the main session's (the git
  * isolation pins, QCR_*): on proc a pass child inherits the whole env, and
  * the pins must reach it all the same. */
-export function roundLensConfig(spec: SessionSpec, host: PiHost): LensRunConfig {
+export function roundLensConfig(spec: SessionSpec, host: SessionHost): LensRunConfig {
   const registry = loadBuiltAgents(lensAgentsDir(spec.env, spec.cwd));
   return withRoundPack(
     {
@@ -71,6 +71,6 @@ export function roundLensConfig(spec: SessionSpec, host: PiHost): LensRunConfig 
 }
 
 /** `lens` and `lens_wave` for the round `spec` opens, running its passes on `host`. */
-export function roundLensTools(spec: SessionSpec, host: PiHost): EngineLensTools {
+export function roundLensTools(spec: SessionSpec, host: SessionHost): EngineLensTools {
   return engineLensTools(roundLensConfig(spec, host));
 }

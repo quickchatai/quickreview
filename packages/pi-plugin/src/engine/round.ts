@@ -175,6 +175,9 @@ export interface RoundSpec {
   security?: OneShotSecurity;
   /** Names the run in log lines (default `repo#number`). */
   label?: string;
+  /** The harness in the round's own error words: the name of what ran the
+   * session. Omitted: "pi". */
+  harness?: string;
   /** The session name pi is given (default `oneshot-<number>`). */
   sessionName?: string;
   /** When the caller's clock started, so the continuation's budget counts
@@ -201,7 +204,8 @@ export interface RoundResult {
   /** The round was stopped at `capUsd` before it finished. */
   capped: boolean;
   /** Why the round could not be read: no session to continue, or the output
-   * stream failed. */
+   * stream failed; or why the runtime runs no session any more (port.ts
+   * `Runtime.stopped`), which is said whatever files the round left. */
   error?: string;
   /** Distinct warning lines from pi's stderr, then usage and render problems. */
   warnings: string[];
@@ -463,6 +467,7 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
   let unhear: (() => void) | undefined;
   let endWave: () => Promise<void> = async () => {};
   const stopTurn = (): void => void session?.abort();
+  const runtimeStopped = (): string | null => runtime.stopped?.() ?? null;
   try {
     i.signal?.throwIfAborted();
     // Host isolation: pi discovers nothing of its own. `-ne` leaves only the
@@ -569,7 +574,7 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
       (existsSync(sessionDir) && readdirSync(sessionDir).some((f) => f.endsWith(".jsonl"))) ||
       session.sessionFile !== null;
     if (!r.timedOut && !r.streamError && !existsSync(outcomePath) && !resumable) {
-      result.error = `pi exited ${String(r.code)} before any assistant message — nothing to continue`;
+      result.error = `${i.harness ?? "pi"} exited ${String(r.code)} before any assistant message — nothing to continue`;
     }
     const stoppedShort = !existsSync(outcomePath) || broken.length > 0 || missing.length > 0;
     if (
@@ -578,7 +583,8 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
       !result.capped &&
       stoppedShort &&
       resumable &&
-      !i.signal?.aborted
+      !i.signal?.aborted &&
+      runtimeStopped() === null
     ) {
       const left = i.timeoutMs - (Date.now() - started);
       if (left > 120_000) {
@@ -615,7 +621,13 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
     }
     // The turns are over: a wave row nobody joined is not wanted any more.
     await endWave();
-    return settleRound(i, prep, result, r, session.stats().spentUsd);
+    // Read once every session of the round is over: a lens pass can be what ended
+    // the runtime, and what stopped it is why the review is partial, whichever
+    // files were written before.
+    const why = runtimeStopped();
+    const settled = settleRound(i, prep, result, r, session.stats().spentUsd);
+    if (why !== null) settled.error = why;
+    return settled;
   } finally {
     i.signal?.removeEventListener("abort", stopTurn);
     unhear?.();

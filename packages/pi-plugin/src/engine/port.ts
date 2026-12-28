@@ -165,6 +165,11 @@ export interface Runtime {
   /** Reopen a persisted session under its own id, so the next turn continues
    * it. Declared by the port; the in-process runtime implements it. */
   resume(sessionFile: string, spec: SessionSpec): Promise<RuntimeSession>;
+  /** Why no session of this runtime runs any more, in a sentence for the person
+   * (the account behind it is used up, its login is refused); null while they
+   * do. The round ends with it and sends no follow-up. Absent: a runtime that
+   * has no such state. */
+  stopped?(): string | null;
 }
 
 /** A runtime was asked for something it cannot do (and says what). */

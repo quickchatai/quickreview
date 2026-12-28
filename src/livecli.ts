@@ -78,8 +78,11 @@ export function flushLiveRender(state: RenderState): string[] {
 }
 
 /** pi stamps a cost of 0 on a call of a model it has no price for: tokens at
- * $0 are unknown spend (src/usage.ts `addLineUsage`), never free. */
+ * $0 are unknown spend (src/usage.ts `addLineUsage`), never free. A message that
+ * does not say what it cost has nothing to show. */
 function spend(u: LiveUsage): string {
+  if (u.cost_usd === undefined) return "";
+  if (u.cost_usd === null) return "cost unknown";
   const tokens = u.input > 0 || u.output > 0 || u.cache_read > 0;
   return u.cost_usd === 0 && tokens ? "cost unknown (unpriced)" : `$${u.cost_usd.toFixed(4)}`;
 }
