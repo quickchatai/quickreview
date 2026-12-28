@@ -60,18 +60,36 @@ come back by severity, each with a file and a line. A bare `/qcr:review`
 reviews your branch's commits against the default branch. Ask for your
 uncommitted changes or a pull request and it reviews those instead.
 
+**From the next release** Claude Code can run the reviews itself, on the login
+you already have there. One line then does it, with no other sign-in:
+
+```sh
+npx @quickchatai/quickreview plugin install --to claude --engine claude
+```
+
+It was tried on Linux and not yet on macOS, and how well it reviews has not
+been measured: the [benchmarks](#benchmarks) are of reviews in pi.
+[docs/plugin.md](docs/plugin.md#reviews-on-claude-code-itself) says what it
+needs, costs and leaves behind. That release also adds a fourth command,
+`selfimprove`, to every coding agent, and a bare `/qcr:review` then covers what
+you have not committed yet as well.
+
 ### What to expect
 
 - **You sign in to a model provider, separately.** QuickReview runs on
   [pi](https://github.com/earendil-works/pi), an open-source coding agent that
-  is installed with it, and never uses your coding agent's own login. Any
-  provider pi supports works, by subscription or API key. With no credential, a
-  review stops at the preview, which is free, and says what to do.
+  is installed with it. Any provider pi supports works, by subscription or API
+  key. With no credential, a review stops at the preview, which is free, and
+  says what to do. Only reviews on Claude Code itself need no such sign-in:
+  QuickReview starts your installed `claude` and never opens its login.
 - **A review is slow and costs money.** On GPT-6.1 Sol, the model we measured,
   a review took about two dollars and more than fifteen minutes per pull
   request. The six other reviewers we ran on the same pull requests each
   averaged under three minutes and under a dollar ([Benchmarks](#benchmarks)).
-  On a subscription plan a review uses quota and adds no bill.
+  On a flat subscription a review uses the plan's quota and adds no bill. Some
+  Team and Enterprise plans are billed by use, and so is extra usage you have
+  turned on. What a review costs on Claude Code has not been measured
+  ([docs/plugin.md](docs/plugin.md#what-it-may-cost)).
 - **It reads your code and runs none of it:** no build, no tests, no scripts
   from the repository ([docs/exec-boundary.md](docs/exec-boundary.md)).
 - **It posts nothing to GitHub by default.** Ask it to post and a fresh install
@@ -149,6 +167,14 @@ through a ChatGPT sign-in has a measured price: there a review shows a dollar
 estimate and stops at twice that figure. On any other model it shows no
 estimate, asks once whether to go ahead, and stops at a spend limit, fifteen
 dollars by default ([docs/llm-setup.md](docs/llm-setup.md)).
+
+Reviews on Claude Code itself (from the next release) run on the model Claude
+Code uses by default for your account, and `--model opus` picks another for one
+run. There is no price estimate yet. On a Claude Pro, Max or Ultra plan a review
+has no dollar limit, since its dollar figures are list prices and not your bill:
+it counts against your plan's usage limits, and it ends after an hour at the
+latest. On an API key, or a Team or Enterprise plan, it stops at a spend limit,
+fifteen dollars by default ([docs/plugin.md](docs/plugin.md#what-it-may-cost)).
 
 ## What a review looks like
 
@@ -396,7 +422,7 @@ in [docs/onboarding.md](docs/onboarding.md)); declining memory is supported.
 ## Acknowledgements
 
 - **[Matt Pocock's skills](https://github.com/mattpocock/skills)**: the agent skills used to plan and build this codebase.
-- **[pi](https://github.com/earendil-works/pi)**: the coding agent every review session runs on.
+- **[pi](https://github.com/earendil-works/pi)**: the coding agent reviews run on by default. The reviewer has its tools on every engine.
 - **[OpenViking](https://github.com/volcengine/OpenViking)**: the memory engine behind the reviewer's learning.
 - **[pr-agent](https://github.com/qodo-ai/pr-agent)**: studied closely in [docs/pr-agent-comparison.md](docs/pr-agent-comparison.md).
 

@@ -3,7 +3,13 @@
 // on a planted copy: a fence that cannot be made to fail is not a fence.
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { join, relative } from "node:path";
-import { CORE_PACKAGE, EXTENSION_DIRS, SRC_DIRS, sourceSpecifiers } from "./source-trees.js";
+import {
+  CORE_PACKAGE,
+  EXTENSION_DIRS,
+  SRC_DIRS,
+  escapeRe,
+  sourceSpecifiers,
+} from "./source-trees.js";
 
 /** Every .ts under a tree, recursively; [] when the tree does not exist. */
 export function tsFilesUnder(dir: string): string[] {
@@ -23,10 +29,16 @@ export function tsFilesUnder(dir: string): string[] {
  * packageability fence is about literals.
  */
 export function stripComments(text: string): string {
+  return withoutCommentLines(text.replace(/\/\*[\s\S]*?\*\//g, ""));
+}
+
+/** `text` without the lines that are comment and without the comment at the end of a
+ * line. It reads each line for itself, so a `/*` inside a text (a glob for the shell)
+ * takes no code after it away, as it does in `stripComments`. */
+function withoutCommentLines(text: string): string {
   return text
-    .replace(/\/\*[\s\S]*?\*\//g, "")
     .split("\n")
-    .filter((l) => !/^\s*(\/\/|\*)/.test(l))
+    .filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l))
     .map((l) => l.replace(/(^|[^:"'`])\/\/.*$/, "$1"))
     .join("\n");
 }
@@ -71,11 +83,22 @@ export function runtimeSdkImporters(root: string): string[] {
     .sort();
 }
 
-/** Import specifiers (static, re-export, dynamic) that resolve to a .ts under
+/** `code` without the imports and re-exports that name types alone: the build
+ * erases them, so they load nothing and are no way in. */
+function withoutTypeImports(code: string): string {
+  return code.replace(
+    /(^|[\n;])\s*(?:import|export)\s+type\b[^;]*?\bfrom\s*["'][^"']+["']\s*;?/g,
+    "$1",
+  );
+}
+
+/** Import specifiers (static, re-export, dynamic) that load a .ts under
  * `files`: relative ones, and the core's package specifiers, which name its
  * sources (`@quickchatai/pi-quickreview/src/x.js` is packages/pi-plugin/src/x.ts). */
 function importsOf(root: string, f: string, text: string, files: ReadonlySet<string>): string[] {
-  return sourceSpecifiers(root, f, stripComments(text)).filter((p) => files.has(p));
+  return sourceSpecifiers(root, f, withoutTypeImports(stripComments(text))).filter((p) =>
+    files.has(p),
+  );
 }
 
 /**
@@ -140,6 +163,216 @@ export function daemonReachesEngine(root: string): string[] {
   return hits.sort();
 }
 
+// ---- a host's own command as an engine (docs/adr/0003-cli-engines.md) ------------
+
+/** Where a host's command is driven as an engine. */
+export const CLI_ENGINE_DIR = "src/engine/cli";
+
+/** The verbs a person starts an engine with: outside CLI_ENGINE_DIR, only
+ * these load anything of it. */
+export const CLI_ENGINE_DOORS: readonly string[] = [
+  "src/reviewcli.ts",
+  "src/scancli.ts",
+  "src/setupcli.ts",
+];
+
+/** Every source outside CLI_ENGINE_DIR that loads a module of it. */
+export function cliEngineImporters(root: string): string[] {
+  const files = new Set(sourceFiles(root));
+  const dir = join(root, CLI_ENGINE_DIR) + "/";
+  return [...files]
+    .filter((f) => !f.startsWith(dir))
+    .filter((f) =>
+      importsOf(root, f, readFileSync(f, "utf8"), files).some((n) => n.startsWith(dir)),
+    )
+    .map((f) => relative(root, f))
+    .sort();
+}
+
+/** What must never start a host's command: the daemon's roots and its round
+ * worker, the home, the TUI with the companion it starts, Slack, the installer
+ * (which runs a host's plugin verbs and no engine), and every extension. */
+export function neverOpenAnEngine(root: string): string[] {
+  return [
+    ...DAEMON_ROOTS,
+    "src/botworker.ts",
+    "src/plugincli.ts",
+    ...["src/home", "src/tui", "src/slack", ...EXTENSION_DIRS].flatMap((d) =>
+      tsFilesUnder(join(root, d)).map((f) => relative(root, f)),
+    ),
+  ];
+}
+
+/** Chains "start > ... > src/engine/cli/x.ts" over imports, from any of
+ * `starts`: one for each module of the folder that is reached first. Empty when
+ * the fence holds. */
+export function reachesCliEngine(root: string, starts: readonly string[]): string[] {
+  const files = new Set(sourceFiles(root));
+  const dir = join(root, CLI_ENGINE_DIR) + "/";
+  const parent = new Map<string, string | null>();
+  const queue: string[] = [];
+  for (const s of starts) {
+    const p = join(root, s);
+    if (!files.has(p) || parent.has(p)) continue;
+    parent.set(p, null);
+    queue.push(p);
+  }
+  const hits: string[] = [];
+  while (queue.length > 0) {
+    const f = queue.shift()!;
+    if (f.startsWith(dir)) {
+      const chain: string[] = [];
+      for (let c: string | null = f; c; c = parent.get(c) ?? null) chain.unshift(relative(root, c));
+      hits.push(chain.join(" > "));
+      continue;
+    }
+    for (const n of importsOf(root, f, readFileSync(f, "utf8"), files)) {
+      if (parent.has(n)) continue;
+      parent.set(n, f);
+      queue.push(n);
+    }
+  }
+  return hits.sort();
+}
+
+/** The shared files of CLI_ENGINE_DIR: every one but the adapters. */
+export function sharedCliEngineFiles(root: string): string[] {
+  return tsFilesUnder(join(root, CLI_ENGINE_DIR))
+    .map((f) => relative(root, f))
+    .filter((f) => !f.startsWith(`${CLI_ENGINE_DIR}/adapters/`))
+    .sort();
+}
+
+/** "file: word" for each of `words` (a host's id, name or command) in the code
+ * of a shared file, in any case and inside a longer name too. A comment decides
+ * nothing and is not read. */
+export function hostNamesInSharedEngine(root: string, words: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const f of sharedCliEngineFiles(root)) {
+    const code = stripComments(readFileSync(join(root, f), "utf8")).toLowerCase();
+    for (const w of new Set(words.map((x) => x.toLowerCase())))
+      if (code.includes(w)) out.push(`${f}: ${w}`);
+  }
+  return out.sort();
+}
+
+/** The sources of the engine and of its doors whose code names `credentialPaths`
+ * (an adapter's login folders) or `loginPaths` (every adapter's, gathered). No
+ * other source can hold an adapter (`cliEngineImporters`). */
+export function loginFolderReaders(root: string): string[] {
+  return tsFilesUnder(join(root, CLI_ENGINE_DIR))
+    .concat(CLI_ENGINE_DOORS.map((d) => join(root, d)).filter((f) => existsSync(f)))
+    .filter((f) =>
+      /\b(?:credentialPaths|loginPaths)\b/.test(stripComments(readFileSync(f, "utf8"))),
+    )
+    .map((f) => relative(root, f))
+    .sort();
+}
+
+/** The TypeScript a release runs, and its bin: the app's, the core's and the extensions.
+ * Of the bench it is what package.json ships of it. */
+function shippedSources(root: string): string[] {
+  const { files } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    files: readonly string[];
+  };
+  const bench = join(root, "src", "bench") + "/";
+  const bin = join(root, "bin");
+  return [
+    ...sourceFiles(root).filter((f) => !f.startsWith(bench) || files.includes(relative(root, f))),
+    ...(existsSync(bin) ? readdirSync(bin).map((name) => join(bin, name)) : []),
+  ];
+}
+
+/** "file: login" for each place where shipped code spells a login of `logins` itself: one
+ * of its `paths` under the home folder as a whole quoted text, alone or after `~`, `$HOME`
+ * or a `${…}`, its folders joined by a slash or given one by one; or any text with one of
+ * its `files` in it. Whoever writes the path out needs no adapter for it, so
+ * `loginFolderReaders` cannot see it. Not seen here: a path put together from parts of a
+ * folder's name, and one that goes on below a login folder to a file `files` does not
+ * name. */
+export function loginsSpelledOut(
+  root: string,
+  logins: { paths: readonly string[]; files: readonly string[] },
+): string[] {
+  const between = String.raw`\1\s*,\s*\1`;
+  const paths = logins.paths.map((p) => p.split("/").map(escapeRe).join(`(?:/|${between})`));
+  const home = String.raw`(?:~|\$HOME|\$\{[^}\`]*\})`;
+  const spelled = new RegExp(
+    String.raw`(["'\`])(?:${home}?/)?(${paths.join("|")})\1|(${logins.files.map(escapeRe).join("|")})`,
+    "g",
+  );
+  return shippedSources(root)
+    .flatMap((f) =>
+      [...withoutCommentLines(readFileSync(f, "utf8")).matchAll(spelled)].map(
+        (m) => `${relative(root, f)}: ${m[2]?.replace(/["'`]\s*,\s*["'`]/g, "/") ?? m[3]}`,
+      ),
+    )
+    .sort();
+}
+
+/** `f` as it runs: no comments, no imports of types alone. */
+const runtimeCode = (f: string): string =>
+  withoutTypeImports(stripComments(readFileSync(f, "utf8")));
+
+/** What `code` loads, as it is written there: imports and re-exports, `import()`,
+ * `require()` and `process.getBuiltinModule()`. */
+function loadedBy(code: string): string[] {
+  return [
+    ...code.matchAll(/\b(?:from|import|require|getBuiltinModule)\s*\(?\s*["']([^"'\n]+)["']/g),
+  ].map((m) => m[1]!);
+}
+
+/** The sources under `dir` that can start a process. */
+export function processStarters(root: string, dir: string): string[] {
+  return tsFilesUnder(join(root, dir))
+    .filter((f) => loadedBy(runtimeCode(f)).some((s) => /^(?:node:)?child_process$/.test(s)))
+    .map((f) => relative(root, f))
+    .sort();
+}
+
+/** What reaches a file, a process or the network with no import, in code whose quoted
+ * texts are empty: Node's globals for it, and a load of a module not named in place. */
+const REACHING_GLOBALS =
+  /\bfetch\b|\bWebSocket\b|\bEventSource\b|\bglobalThis\b|\bprocess(?=\s*[.[])|(?<=[=(,]\s*)process\b|\beval\s*\(|\bimport\s*\(\s*(?!["'])|\brequire\b(?!\s*\(\s*["'])/g;
+const withoutTexts = (code: string): string => code.replace(/(["'])(?:[^"'\\\n]|\\.)*\1/g, "$1$1");
+
+/**
+ * "adapter > … > file: what" for whatever an adapter could open a file, start a
+ * process or reach the network with. An adapter says what to do and does none of it:
+ * shared code writes the files, starts the command and reads its answer.
+ *
+ * The list is of what is allowed, and it is read through everything an adapter loads:
+ * `node:path`, and sources of ours that load nothing else either. So an adapter may
+ * share a harmless helper, and cannot borrow the module that starts processes.
+ */
+export function adapterReach(root: string): string[] {
+  const files = new Set(sourceFiles(root));
+  const hits = new Set<string>();
+  const adapters = tsFilesUnder(join(root, CLI_ENGINE_DIR, "adapters"));
+  for (const entry of adapters) {
+    const seen = new Set(adapters); // each is read once, as the start of its own chain
+    const queue: string[][] = [[entry]];
+    while (queue.length > 0) {
+      const chain = queue.shift()!;
+      const f = chain.at(-1)!;
+      const code = runtimeCode(f);
+      const report = (what: string): unknown =>
+        hits.add(`${chain.map((c) => relative(root, c)).join(" > ")}: ${what}`);
+      for (const m of withoutTexts(code).matchAll(REACHING_GLOBALS)) report(m[0].trim());
+      for (const s of loadedBy(code)) {
+        if (s === "node:path") continue;
+        const ours = sourceSpecifiers(root, f, `"${s}"`).find((p) => files.has(p));
+        if (ours === undefined) report(s);
+        else if (!seen.has(ours)) {
+          seen.add(ours);
+          queue.push([...chain, ours]);
+        }
+      }
+    }
+  }
+  return [...hits].sort();
+}
+
 /**
  * The modules that host an SDK session: the builder, the runtime over it, and
  * the scan's leaf runner on it. A pi process (the companion's, the tmux bot's)
@@ -151,6 +384,8 @@ export const SDK_HOST_MODULES = [
   `${CORE_PACKAGE}/src/engine/pisdk.ts`,
   `${CORE_PACKAGE}/src/engine/sdkruntime.ts`,
   "src/engine/caserunner-sdk.ts",
+  // A session host too, whose sessions are processes of a host's command.
+  `${CLI_ENGINE_DIR}/host.ts`,
 ];
 
 /**

@@ -47,6 +47,19 @@ environment. `--print` shows the command without starting anything.
 The kept JSONL resumes under the same session id, so the provider's prompt cache
 prefix still matches (pi canary 8).
 
+### A session of another engine
+
+A review on a host's own command (`--engine claude`,
+[plugin.md](plugin.md#reviews-on-claude-code-itself)) keeps its sessions in the
+same files, in the same places: QuickReview writes them itself, with pi's own
+session writer. So `qcr open` shows such a session with its messages, its tool
+calls and their results, and `--lens` finds a lens as above.
+
+That is for reading, and it needs no login. To go on with the conversation you
+need a pi login and a model of pi's, since the model it ran on is not one that
+pi knows. The command's own copy of the session is deleted with the review, so
+it cannot be continued there either.
+
 ## `qcr open pr`
 
 ```

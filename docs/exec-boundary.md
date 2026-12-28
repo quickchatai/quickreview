@@ -679,6 +679,103 @@ The usage audit (`src/usage.ts`) shares the segment tokeniser, so it now sees a
 command's continuation after a substitution with its outer words; it imports no
 rule of the guard.
 
+## A review on a host's own command
+
+A review or a scan that a person starts with `--engine claude` runs its
+sessions as processes of the installed `claude`
+([ADR 0003](adr/0003-cli-engines.md)). The boundary is the same one: read the
+code, never run it, never write to GitHub. This section says what holds it
+there. The code is in `src/engine/cli/`, and it is the same for every command
+that is added later.
+
+From the outside in:
+
+1. **The right program is started** (`path.ts`). `npx` puts the reviewed
+   repository's own `node_modules/.bin` first on the PATH, so a repository
+   could bring its own `claude`, `git` or `rg`. An engine run first drops
+   every PATH entry that is relative, that lies in the reviewed repository or
+   in a run's tree (as written, or where it really leads), or that is the
+   `node_modules/.bin` of a folder above. The command is then looked up once,
+   to its real absolute path. If only a dropped entry had it, the run is
+   refused and says where it was. QuickReview's own `git`, the command, the
+   tool server's shim and the model's `bash` all use that PATH, and the shim
+   is started as this very Node by its absolute path.
+2. **The command has no tools of its own.** An adapter switches them off, and
+   keeps out the person's settings, plugins, hooks, skills and tool servers.
+   For Claude Code that is `--tools ""`, `--restricted`,
+   `--setting-sources ""` and `--strict-mcp-config`.
+3. **The message is text.** Claude Code reads `@file` in a prompt as "attach
+   this file", and answers a message that begins with `/` by itself, without
+   the model. A pull request's title and body are in these messages. So
+   attachments are switched off, and a message that begins with `/` gets an
+   empty line in front. Every adapter owes the same.
+4. **This is checked at every start, not assumed.** The run ends as a failure
+   when the command lists or calls a tool that is neither ours nor declared
+   by its adapter. One such call is a slip and not a hole: one of our own
+   tools, asked for by its bare name (`read` where the command lists
+   `mcp__qcr__read`), when the command listed its tools and none of its own has
+   that name. Nothing ran, and the model asks again, as on pi. A session whose
+   process never asked for our tools before
+   the model's first message fails, since a review without tools must not
+   look like a clean one. An answer the command gave without the model counts
+   as a failure too.
+5. **Each session is served its own tools and no more** (`toolserver.ts`). A
+   lens has no `lens` tool, and a scan case has what its agent file names. A
+   name outside the list does not exist.
+6. **The shell guard is the one of this page** (layer 2 above). It runs before
+   each call, as on pi, and a second copy of it also refuses a command that
+   names a login folder of any known engine. The corpus of proven bypasses
+   (`tests/helpers/exec-corpus.ts`) is replayed through this route, as real
+   tool calls.
+7. **The file tools are pi's, behind the same fence** (`tools.ts` over
+   `packages/pi-plugin/src/engine/toolfence.ts`). Out of reach are `/proc`,
+   pi's login folder (also a moved one), the login folders of every known
+   engine, our secrets, and the folders the run keeps for the command. With a
+   login go the copies a command leaves beside it, and a second account's
+   folder beside the first, known by the login file in it. The engines' own
+   records in the state home are closed too, since they say what a later run
+   deletes; one is believed only for a folder of ours there. A write is refused there and at the places the write rule names (git's
+   configuration and hooks, QuickReview's own files), and nowhere else.
+8. **The environment is a list of names** (`env.ts`). The model's `bash` gets
+   the names it gets on pi. The command gets a short list and what its adapter
+   asks for. GitHub tokens are dropped last, whatever an adapter says, so
+   nothing in that process could post.
+9. **Posting is not a tool.** Only QuickReview's own process posts, through
+   the gate.
+
+**Not claimed:**
+
+- **The model's `bash` can still reach a login file, as on pi.** The file tools
+  cannot open one, and the guard refuses a command that names it. It judges
+  the command as written and not what a program then finds on its own, so it is
+  no proof. On a laptop the model's shell is the person. A login kept in a
+  folder with a name of its own is not known at all, unless the variable that
+  moves the login there is set.
+- **The guard is a list of refusals and not a wall, as on pi.** It does not
+  close every way in which a command could send out what it has read, or
+  change a file of yours outside the repository, and reading the review
+  afterwards does not show that. So review code from people you do not trust
+  under a user account, or on a machine, that holds no login but the one the
+  review needs, and nothing you would mind losing. The text of a finding is
+  another way out: read a review before you say yes to posting it.
+- **The command is a program that runs as the person,** with their network and
+  their files. Points 2 to 4 hold because its own switches work. That is
+  proven by running the suite against a fake, and by hand with a real login on
+  Claude Code 2.1.295, the oldest it takes, and 2.1.358. A later version is let
+  in untried and rests on the checks of point 4.
+- **Settings a company manages still apply** in Claude Code, managed hooks and
+  managed tool servers among them. If they add a tool, point 4 ends the run
+  and names it. If they send Claude Code through a paid gateway, we cannot
+  see it.
+- **Before any code of ours runs, `npx` decides what it starts,** in the
+  folder it is called in. This is so on every host and with pi as well. An
+  installed `qcr` does not depend on it: install it, rather than letting a
+  skill fall back to `npx` in a checkout you do not trust.
+- **There is no second user on a laptop.** The image runs the model's tools as
+  a uid that cannot read the reviewer's process. A laptop has no such split,
+  on pi or here. Text in the code under review can still mislead a reviewer;
+  the validator, and the rules above, are there for that.
+
 ## The guarantees, stated so they can be falsified
 
 **G1 — the set of files git reads configuration from is fixed at spawn, small,
@@ -789,9 +886,16 @@ compiled `dist/` guard.
   past its instructions can publish what it reads. What IS refused (found by
   execution) is moving the scripts' host: `GITHUB_API=` as a command
   prefix pointed `mint-token.sh` — and with it the App's signed JWT — at any
-  host the session named, the one outbound channel this policy otherwise
-  leaves closed. The floor for the read is the same as for G5: a uid split or a
+  host the session named. The policy does not close every way out to the
+  network. The floor for the read is the same as for G5: a uid split or a
   mount the session cannot read, a deploy change.
+- **The guard is no proof that a login file stays unread.** It refuses a
+  command that names a login folder or a secrets folder. It judges the command
+  as written, and a program can reach a file that the command does not name.
+  This is so on every route, pi's included: on a laptop the model's bash runs
+  as the person and reads what they can. The file tools do refuse such a file,
+  for a search too, since their fence resolves each path. The floor is a uid
+  or a mount the session cannot read.
 - **A model key reaches the engine's process, and no tool.** The values under
   `<secrets dir>/model-env/` (and the older `openai_api_key`) have one loader
   (`src/modelenv.ts`), and the values under `model-env/` are never exported

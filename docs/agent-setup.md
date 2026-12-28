@@ -52,15 +52,18 @@ Your row's `--to` value goes in the install command, and its last column is
 what the person types once the plugin is in. If you cannot tell which host
 you are, ask.
 
-| You are     | `--to`        | The person types                         |
-| ----------- | ------------- | ---------------------------------------- |
-| Claude Code | `claude`      | `/qcr:review`, `/qcr:scan`, `/qcr:setup` |
-| Codex       | `codex`       | `$qcr:review`, `$qcr:scan`, `$qcr:setup` |
-| Copilot CLI | `copilot`     | `/qcr-review`, `/qcr-scan`, `/qcr-setup` |
-| Cursor      | `cursor`      | `/qcr-review`, `/qcr-scan`, `/qcr-setup` |
-| opencode    | `opencode`    | `/qcr-review`, `/qcr-scan`, `/qcr-setup` |
-| Gemini CLI  | `gemini`      | `/qcr:review`, `/qcr:scan`, `/qcr:setup` |
-| Antigravity | `antigravity` | `/qcr:review`, `/qcr:scan`, `/qcr:setup` |
+| You are     | `--to`        | The person types                                             |
+| ----------- | ------------- | ------------------------------------------------------------ |
+| Claude Code | `claude`      | `/qcr:review`, `/qcr:scan`, `/qcr:setup`, `/qcr:selfimprove` |
+| Codex       | `codex`       | `$qcr:review`, `$qcr:scan`, `$qcr:setup`, `$qcr:selfimprove` |
+| Copilot CLI | `copilot`     | `/qcr-review`, `/qcr-scan`, `/qcr-setup`, `/qcr-selfimprove` |
+| Cursor      | `cursor`      | `/qcr-review`, `/qcr-scan`, `/qcr-setup`, `/qcr-selfimprove` |
+| opencode    | `opencode`    | `/qcr-review`, `/qcr-scan`, `/qcr-setup`, `/qcr-selfimprove` |
+| Gemini CLI  | `gemini`      | `/qcr:review`, `/qcr:scan`, `/qcr:setup`, `/qcr:selfimprove` |
+| Antigravity | `antigravity` | `/qcr:review`, `/qcr:scan`, `/qcr:setup`, `/qcr:selfimprove` |
+
+The installer's own `Type …` line in step 3 is what counts: a release from
+before `selfimprove` does not name it, and does not have it.
 
 If you are pi, skip steps 3 and 4. Run
 `pi install npm:@quickchatai/pi-quickreview` instead: it needs pi 1.4.0 or a

@@ -689,7 +689,9 @@ checkout) the `[companion] reviewed_repo_dir` checkout; with
 
 #### The scan sandbox
 
-With `[scan] sandbox = "docker"` (the default) the driver runs in a throwaway
+A scan with `--engine` has no container: it runs on this machine, `--sandbox
+docker` is refused, and the preview says so. On pi, with
+`[scan] sandbox = "docker"` (the default), the driver runs in a throwaway
 container (`docker run --rm`) from `[scan] image` — by default the companion
 image, which carries the built app at `/opt/qcr` — and its pi runs on the
 companion's login. The container mounts exactly, each as a

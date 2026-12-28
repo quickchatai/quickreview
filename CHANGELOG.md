@@ -1,5 +1,83 @@
 # Release notes
 
+## Unreleased
+
+- **Reviews and scans can run on Claude Code, on the login you already have
+  there.** Until now every review ran in pi and needed a pi login or a
+  provider's API key. `qcr plugin install --to claude --engine claude` (or
+  `--engine claude` on `qcr review` and `qcr scan`) runs the same lenses, the
+  same validator and the same checks in your installed Claude Code. Its own
+  tools are off: the reviewer reads through QuickReview's tools, behind the
+  guards it has in pi. QuickReview never reads your Claude login, and what
+  Claude Code keeps of a review is deleted when the review ends. It needs
+  `claude` 2.1.295 or later. pi stays the default everywhere: without the flag,
+  reviews and scans keep running there
+  ([docs/plugin.md](docs/plugin.md#reviews-on-claude-code-itself)).
+
+- **selfimprove is a command of every host plugin.** `/qcr:selfimprove 3` scans
+  the repository, sorts the findings, fixes them, by default has each fix
+  reviewed by an agent that did not write it, and scans again, for as many
+  rounds as you say (2 when you say none). It was a folder to copy by hand. It
+  runs only when you type its name, and it asks before it pushes or opens a
+  pull request, unless you chose pull requests when it was set up. In pi,
+  `/selfimprove` stays as it is. An installed plugin gets the command with
+  `qcr plugin update`.
+
+- **In every host plugin, a review command with no target now covers what you
+  have not committed yet, together with the branch.** It was the branch's
+  commits alone; `/qcr-review` in pi always did it this way. It changes with
+  `qcr plugin update`, on pi's login too. While there are uncommitted or new
+  files, such a review reads the whole branch each time and keeps no record
+  for the next one. Ask for the branch's commits alone, and a second review
+  reads only what is new since the last.
+
+- **The commands in every host plugin do more.** After a review of a pull
+  request you are asked whether to post it, and reviews run in the background.
+  `scan` can also settle which findings only moved between two scans, dismiss
+  one on your word, read chosen files again with one special lens each (stage
+  2), and draft a threat model on its own. `setup` also checks the repository,
+  lets you choose the provider when reviews run in pi, and can write the review
+  profile. An installed plugin gets this with `qcr plugin update`.
+
+- **`[engine] spend_limit` and `--spend-limit` say whether a run stops at a
+  price.** `auto`, the default, keeps the stops there were. The one exception
+  is a run on Claude Code with a Claude Pro, Max or Ultra plan: it has no
+  dollar limit, since its dollar figures are list prices and not your bill,
+  and the preview says so. It ends when the plan starts to bill for more use;
+  with `none` it goes on, and the preview says which. `none` takes the dollar limit off every review and
+  scan you start, `on` keeps it on every login, and a `--limit` you name always
+  holds. The time limits stay, and so do the bot's own limits
+  ([docs/llm-setup.md](docs/llm-setup.md#price)).
+
+- **`qcr review` takes what `/qcr-review` takes in pi.** `--preset quick`,
+  `full`, `security` or `state-machines`; `--branch NAME` for a branch you are
+  not on; and `--with-uncommitted` for the branch and what you have not
+  committed yet, as one review. `qcr review post RUN_ID` posts a finished
+  review of a pull request that was not posted, or whose own post failed,
+  through the same gate and under the same `dry_run`.
+
+- **`qcr setup check` and `qcr setup profile` are new.** The first checks, with
+  no paid call, that a review can run here on the engine you name, and gives
+  the fix for each thing that is missing. In the release image it checks for pi
+  alone. The second prints the steps that
+  write the repository's review profile, for your coding agent to follow.
+
+- **For a script that reads `--json`:** `qcr --schema 3` is the new contract.
+  Its scan payload may say `cap_usd: null`, a run with no dollar limit, whose
+  `spent_usd` is null when nobody can tell it. So may the ledger's `cost_usd`,
+  and `unpriced_cases` then counts what a sum leaves out. Its `setup` payload
+  is new. Contracts 1 and 2 print what they did, with two additions for a
+  review of a pull request: `post_dry_run: true` while `dry_run` is on, and
+  `post_ready` also when the review's own post failed. Without `--schema`,
+  `qcr scan … --json` (and `/qcr-scan … --json` in pi) now says
+  `schema_version: 2`, and `qcr version --json` says `schemas.scan: 2`. For a
+  scan with a dollar limit whose costs are all known, nothing else moved. A
+  script that wants version 1 calls `qcr --schema 2 scan …`.
+
+- **A background review that had printed its result is `done`** in
+  `qcr review status`, and can be posted, also when it was stopped or killed
+  while it cleared up behind itself. This holds in pi as well.
+
 ## 1.8.1
 
 - **A lens pass that runs out of time is asked to report, not started
